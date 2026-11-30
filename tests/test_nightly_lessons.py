@@ -3,13 +3,16 @@
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
 import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
+from io import BytesIO
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 for extra in (ROOT / "scripts", ROOT / "tests"):
@@ -18,6 +21,7 @@ for extra in (ROOT / "scripts", ROOT / "tests"):
 
 from check_lessons_delta import compute_delta, parse_cursor_sha, write_github_outputs  # noqa: E402
 from nightly_lessons_agent import (  # noqa: E402
+    _resolve_openai_url,
     is_allowed_write_path,
     resolve_llm_config,
     update_lessons_cursor,
@@ -182,20 +186,94 @@ class NightlyLessonsTests(unittest.TestCase):
             self.assertIn("commit_count=1\n", out_text)
             self.assertIn("Nightly LESSONS Delta Check", sum_file.read_text(encoding="utf-8"))
 
-    def test_resolve_llm_config_priority_and_missing(self) -> None:
+    def test_resolve_openai_url_normalization(self) -> None:
+        self.assertEqual(
+            _resolve_openai_url("https://opencode.ai/zen/go/v1", "/chat/completions"),
+            "https://opencode.ai/zen/go/v1/chat/completions",
+        )
+        self.assertEqual(
+            _resolve_openai_url("https://opencode.ai/zen/go/v1/", "/models"),
+            "https://opencode.ai/zen/go/v1/models",
+        )
+        self.assertEqual(
+            _resolve_openai_url("https://api.deepseek.com", "/chat/completions"),
+            "https://api.deepseek.com/v1/chat/completions",
+        )
+        self.assertEqual(
+            _resolve_openai_url("https://open.bigmodel.cn/api/paas/v4", "/chat/completions"),
+            "https://open.bigmodel.cn/api/paas/v4/chat/completions",
+        )
+        self.assertEqual(
+            _resolve_openai_url("https://example.com/v1/chat/completions", "/models"),
+            "https://example.com/v1/models",
+        )
+
+    def test_resolve_llm_config_generic_and_auto_model(self) -> None:
         with self.assertRaises(RuntimeError):
             resolve_llm_config({})
+        with self.assertRaises(RuntimeError):
+            resolve_llm_config({"MIMO_API_KEY": "stale-mimo-key"})
+        with self.assertRaisesRegex(RuntimeError, "LLM_BASE_URL"):
+            resolve_llm_config({"LLM_API_KEY": "sk-generic"})
 
-        cfg_mimo = resolve_llm_config({"MIMO_API_KEY": "sk-mimo"})
-        self.assertEqual(cfg_mimo.provider, "anthropic")
-        self.assertEqual(cfg_mimo.model, "mimo-v2.5-pro")
-
-        cfg_opencode = resolve_llm_config(
-            {"MIMO_API_KEY": "sk-mimo", "OPENCODE_GO_API_KEY": "sk-go"}
+        cfg_explicit = resolve_llm_config(
+            {
+                "LLM_API_KEY": "sk-generic",
+                "LLM_BASE_URL": "https://opencode.ai/zen/go/v1",
+                "LLM_MODEL": "glm-5.1",
+            }
         )
-        self.assertEqual(cfg_opencode.provider, "openai")
-        self.assertEqual(cfg_opencode.source_env, "OPENCODE_GO_API_KEY")
-        self.assertEqual(cfg_opencode.model, "deepseek-v4.1-flash")
+        self.assertEqual(cfg_explicit.provider, "openai")
+        self.assertEqual(cfg_explicit.base_url, "https://opencode.ai/zen/go/v1")
+        self.assertEqual(cfg_explicit.model, "glm-5.1")
+        self.assertEqual(cfg_explicit.source_env, "LLM_API_KEY")
+
+        models_payload = json.dumps(
+            {
+                "data": [
+                    {"id": "kimi-k2.5"},
+                    {"id": "deepseek-v4.1-flash"},
+                    {"id": "glm-5.1"},
+                ]
+            }
+        ).encode("utf-8")
+
+        class _FakeResp(BytesIO):
+            def __enter__(self) -> "_FakeResp":
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                self.close()
+
+        captured_reqs: list[object] = []
+
+        def _fake_urlopen(req: object, timeout: int = 30) -> _FakeResp:
+            captured_reqs.append(req)
+            return _FakeResp(models_payload)
+
+        with patch("urllib.request.urlopen", side_effect=_fake_urlopen):
+            cfg_auto = resolve_llm_config(
+                {
+                    "LLM_API_KEY": "sk-generic",
+                    "LLM_BASE_URL": "https://opencode.ai/zen/go/v1",
+                }
+            )
+        self.assertEqual(cfg_auto.provider, "openai")
+        self.assertEqual(cfg_auto.model, "deepseek-v4.1-flash")
+        self.assertEqual(
+            getattr(captured_reqs[0], "full_url", ""),
+            "https://opencode.ai/zen/go/v1/models",
+        )
+
+        cfg_anthropic = resolve_llm_config(
+            {
+                "LLM_API_KEY": "sk-ant",
+                "LLM_BASE_URL": "https://gateway.example.com/anthropic",
+                "LLM_MODEL": "claude-sonnet-4-5",
+            }
+        )
+        self.assertEqual(cfg_anthropic.provider, "anthropic")
+        self.assertEqual(cfg_anthropic.model, "claude-sonnet-4-5")
 
 
 if __name__ == "__main__":

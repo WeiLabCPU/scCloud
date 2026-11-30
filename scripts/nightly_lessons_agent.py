@@ -45,48 +45,20 @@ PROTECTED_TEST_PATHS: frozenset[str] = frozenset(
 
 SECRET_ENV_KEYS: tuple[str, ...] = (
     "LLM_API_KEY",
-    "OPENCODE_GO_API_KEY",
-    "MIMO_API_KEY",
-    "ANTHROPIC_API_KEY",
     "OPENAI_API_KEY",
+    "ANTHROPIC_API_KEY",
 )
 
-PROVIDER_SPECS: tuple[dict[str, str], ...] = (
-    {
-        "env_key": "LLM_API_KEY",
-        "provider": "",
-        "base_url_env": "LLM_BASE_URL",
-        "default_base_url": "https://opencode.ai/inference/go/openai/v1",
-        "default_model": "deepseek-v4.1-flash",
-    },
-    {
-        "env_key": "OPENCODE_GO_API_KEY",
-        "provider": "openai",
-        "base_url_env": "LLM_BASE_URL",
-        "default_base_url": "https://opencode.ai/inference/go/openai/v1",
-        "default_model": "deepseek-v4.1-flash",
-    },
-    {
-        "env_key": "MIMO_API_KEY",
-        "provider": "anthropic",
-        "base_url_env": "MIMO_BASE_URL",
-        "default_base_url": "https://token-plan-cn.xiaomimimo.com/anthropic",
-        "default_model": "mimo-v2.5-pro",
-    },
-    {
-        "env_key": "ANTHROPIC_API_KEY",
-        "provider": "anthropic",
-        "base_url_env": "ANTHROPIC_BASE_URL",
-        "default_base_url": "https://api.anthropic.com",
-        "default_model": "claude-sonnet-4-5",
-    },
-    {
-        "env_key": "OPENAI_API_KEY",
-        "provider": "openai",
-        "base_url_env": "OPENAI_BASE_URL",
-        "default_base_url": "https://api.openai.com/v1",
-        "default_model": "gpt-4.1",
-    },
+PREFERRED_AUTO_MODELS: tuple[str, ...] = (
+    "deepseek-v4.1-flash",
+    "deepseek-v4-pro",
+    "glm-5.3-flash",
+    "glm-5.3",
+    "glm-5.1",
+    "kimi-k3",
+    "kimi-k2.5",
+    "deepseek-chat",
+    "gpt-4.1",
 )
 
 
@@ -129,47 +101,135 @@ def _infer_provider(base_url: str, override: str) -> str:
     norm = override.strip().lower()
     if norm in ("openai", "anthropic"):
         return norm
-    lower_url = base_url.lower()
-    if "anthropic" in lower_url or "xiaomimimo" in lower_url:
+    lower_url = base_url.strip().lower()
+    if "anthropic" in lower_url or lower_url.endswith("/messages"):
         return "anthropic"
     return "openai"
 
 
-def resolve_llm_config(env: Mapping[str, str] | None = None) -> LLMConfig:
-    """Resolve LLM endpoint, wire protocol, model, and API key from env."""
+def _resolve_openai_url(base_url: str, endpoint: str) -> str:
+    """Build a versioned OpenAI-compatible URL such as .../v1/chat/completions or .../models."""
+    clean = base_url.strip().rstrip("/")
+    for suffix in ("/chat/completions", "/models"):
+        if clean.endswith(suffix):
+            clean = clean[: -len(suffix)]
+            break
+    if re.search(r"/v\d+$", clean):
+        return f"{clean}{endpoint}"
+    return f"{clean}/v1{endpoint}"
+
+
+def _http_json(
+    url: str,
+    headers: dict[str, str],
+    env: Mapping[str, str],
+    *,
+    payload: dict[str, Any] | None = None,
+    timeout: int = 120,
+) -> dict[str, Any]:
+    """Send an HTTP GET/POST JSON request and decode response with scrubbed error details."""
+    body = None if payload is None else json.dumps(payload).encode("utf-8")
+    method = "GET" if payload is None else "POST"
+    req = urllib.request.Request(url, data=body, headers=headers, method=method)
+    parsed = urllib.parse.urlparse(url)
+    safe_target = f"{parsed.scheme}://{parsed.netloc}{parsed.path}"
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            return json.loads(raw)
+    except urllib.error.HTTPError as exc:
+        err_body = exc.read().decode("utf-8", errors="replace")[:600]
+        safe_body = _scrub_secrets(err_body, env)
+        raise RuntimeError(
+            f"LLM HTTP {exc.code} from {safe_target}: {safe_body}"
+        ) from exc
+    except urllib.error.URLError as exc:
+        raise RuntimeError(
+            f"LLM network error calling {safe_target}: {exc.reason}"
+        ) from exc
+
+
+def discover_openai_model(
+    base_url: str, api_key: str, env: Mapping[str, str] | None = None
+) -> str:
+    """Query {base_url}/models on an OpenAI-compatible gateway and pick a preferred model."""
+    env_map = os.environ if env is None else env
+    url = _resolve_openai_url(base_url, "/models")
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "User-Agent": "scCloud-Nightly-Lessons/1.0",
+    }
+    data = _http_json(url, headers, env_map, payload=None, timeout=30)
+    model_ids = [
+        str(item["id"]).strip()
+        for item in (data.get("data") or [])
+        if isinstance(item, dict) and item.get("id")
+    ]
+    if not model_ids:
+        raise RuntimeError("No models returned from /models; please set LLM_MODEL explicitly.")
+
+    for candidate in PREFERRED_AUTO_MODELS:
+        if candidate in model_ids:
+            return candidate
+        for mid in model_ids:
+            if mid.split("/")[-1] == candidate:
+                return mid
+    return model_ids[0]
+
+
+def resolve_llm_config(
+    env: Mapping[str, str] | None = None,
+    *,
+    base_url_arg: str | None = None,
+    model_arg: str | None = None,
+    provider_arg: str | None = None,
+) -> LLMConfig:
+    """Resolve generic LLM_BASE_URL + LLM_API_KEY (+ optional LLM_MODEL / LLM_PROVIDER) config."""
     env_map = os.environ if env is None else env
     _emit_github_masks(env_map)
 
-    provider_override = env_map.get("LLM_PROVIDER", "")
-    url_override = env_map.get("LLM_BASE_URL", "").strip()
-    model_override = env_map.get("LLM_MODEL", "").strip()
-
-    for spec in PROVIDER_SPECS:
-        api_key = env_map.get(spec["env_key"], "").strip()
-        if not api_key:
-            continue
-        base_url = (
-            url_override
-            or env_map.get(spec["base_url_env"], "").strip()
-            or spec["default_base_url"]
-        ).rstrip("/")
-        provider = (
-            _infer_provider(base_url, provider_override)
-            if not spec["provider"] or provider_override.strip()
-            else spec["provider"]
-        )
-        model = model_override or spec["default_model"]
-        return LLMConfig(
-            provider=provider,
-            api_key=api_key,
-            base_url=base_url,
-            model=model,
-            source_env=spec["env_key"],
+    api_key = ""
+    source_env = ""
+    for env_key in SECRET_ENV_KEYS:
+        val = env_map.get(env_key, "").strip()
+        if val:
+            api_key = val
+            source_env = env_key
+            break
+    if not api_key:
+        raise RuntimeError(
+            "Missing LLM API key: set LLM_API_KEY (recommended) in GitHub Organization/Repository Secrets."
         )
 
-    raise RuntimeError(
-        "Missing LLM API key: set one of LLM_API_KEY, OPENCODE_GO_API_KEY, "
-        "MIMO_API_KEY, ANTHROPIC_API_KEY, or OPENAI_API_KEY."
+    base_url = (base_url_arg or env_map.get("LLM_BASE_URL", "")).strip()
+    if not base_url:
+        if source_env == "OPENAI_API_KEY":
+            base_url = env_map.get("OPENAI_BASE_URL", "").strip() or "https://api.openai.com/v1"
+        elif source_env == "ANTHROPIC_API_KEY":
+            base_url = env_map.get("ANTHROPIC_BASE_URL", "").strip() or "https://api.anthropic.com"
+        else:
+            raise RuntimeError(
+                "Missing LLM_BASE_URL: set LLM_BASE_URL alongside LLM_API_KEY "
+                "(e.g. https://opencode.ai/zen/go/v1)."
+            )
+    base_url = base_url.rstrip("/")
+
+    provider = _infer_provider(base_url, provider_arg or env_map.get("LLM_PROVIDER", ""))
+    model = (model_arg or env_map.get("LLM_MODEL", "")).strip()
+    if not model:
+        if provider == "openai":
+            model = discover_openai_model(base_url, api_key, env_map)
+        else:
+            raise RuntimeError(
+                "Missing LLM_MODEL: set LLM_MODEL when using an Anthropic-protocol endpoint."
+            )
+
+    return LLMConfig(
+        provider=provider,
+        api_key=api_key,
+        base_url=base_url,
+        model=model,
+        source_env=source_env,
     )
 
 
@@ -517,24 +577,7 @@ def _http_post_json(
     url: str, headers: dict[str, str], payload: dict[str, Any], env: Mapping[str, str]
 ) -> dict[str, Any]:
     """POST JSON payload and return decoded JSON body or raise detailed RuntimeError."""
-    body = json.dumps(payload).encode("utf-8")
-    req = urllib.request.Request(url, data=body, headers=headers, method="POST")
-    parsed = urllib.parse.urlparse(url)
-    safe_target = f"{parsed.scheme}://{parsed.netloc}{parsed.path}"
-    try:
-        with urllib.request.urlopen(req, timeout=120) as resp:
-            raw = resp.read().decode("utf-8", errors="replace")
-            return json.loads(raw)
-    except urllib.error.HTTPError as exc:
-        err_body = exc.read().decode("utf-8", errors="replace")[:600]
-        safe_body = _scrub_secrets(err_body, env)
-        raise RuntimeError(
-            f"LLM HTTP {exc.code} from {safe_target}: {safe_body}"
-        ) from exc
-    except urllib.error.URLError as exc:
-        raise RuntimeError(
-            f"LLM network error calling {safe_target}: {exc.reason}"
-        ) from exc
+    return _http_json(url, headers, env, payload=payload, timeout=120)
 
 
 def _call_llm_turn(
@@ -576,7 +619,7 @@ def _call_llm_turn(
         ]
         return "\n".join(texts).strip(), calls, blocks
 
-    url = _safe_endpoint_url(cfg.base_url, "/v1/chat/completions")
+    url = _resolve_openai_url(cfg.base_url, "/chat/completions")
     headers = {
         "Content-Type": "application/json",
         "Authorization": f"Bearer {cfg.api_key}",
@@ -667,6 +710,9 @@ def run_agent(
     *,
     last_sha: str | None = None,
     new_sha: str | None = None,
+    base_url: str | None = None,
+    model: str | None = None,
+    provider: str | None = None,
     dry_run: bool = False,
     skip_checks: bool = False,
     max_turns: int = 8,
@@ -679,7 +725,9 @@ def run_agent(
     delta = compute_delta(repo_root, last_sha=resolved_last, head=new_sha or "HEAD")
     target_sha = delta["new_sha"]
 
-    cfg = resolve_llm_config()
+    cfg = resolve_llm_config(
+        base_url_arg=base_url, model_arg=model, provider_arg=provider
+    )
     print(
         f"[nightly-agent] provider={cfg.provider} model={cfg.model} "
         f"key_source={cfg.source_env} range={resolved_last}..{target_sha} dry_run={dry_run}"
@@ -784,6 +832,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--repo-root", default=".", help="Path to repository root.")
     parser.add_argument("--last-sha", default=None, help="Override starting cursor SHA.")
     parser.add_argument("--new-sha", default=None, help="Override target HEAD SHA.")
+    parser.add_argument("--base-url", default=None, help="Override LLM_BASE_URL.")
+    parser.add_argument("--model", default=None, help="Override LLM_MODEL.")
+    parser.add_argument("--provider", default=None, help="Override LLM_PROVIDER (openai|anthropic).")
     parser.add_argument("--dry-run", action="store_true", help="Do not mark as live commit run.")
     parser.add_argument("--skip-checks", action="store_true", help="Skip run-checks.sh (testing only).")
     args = parser.parse_args(argv)
@@ -792,6 +843,9 @@ def main(argv: list[str] | None = None) -> int:
         Path(args.repo_root),
         last_sha=args.last_sha,
         new_sha=args.new_sha,
+        base_url=args.base_url,
+        model=args.model,
+        provider=args.provider,
         dry_run=args.dry_run,
         skip_checks=args.skip_checks,
     )
