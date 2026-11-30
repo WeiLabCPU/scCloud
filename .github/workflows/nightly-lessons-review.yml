@@ -91,7 +91,7 @@ jobs:
         run: npm --prefix frontend ci
 
       - name: Free unused runner SDK disk space
-        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android
+        run: sudo rm -rf /usr/share/dotnet
 
       - name: Smoke-test isolated 7-container stack (WEB_PORT=18080)
         run: sh ./scripts/smoke-test-stack.sh
