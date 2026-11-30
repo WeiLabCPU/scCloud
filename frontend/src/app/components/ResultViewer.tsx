@@ -1214,6 +1214,10 @@ function ClusterResult({ data, task }: { data: Record<string, unknown> | null; t
   );
 }
 
+// 仅记录本页面会话内用户主动生成过的按需图表任务。
+// 首次进入标签页不自动恢复历史结果；切到其它步骤再回来时仍可恢复本次生成的结果。
+const markersSessionRuns = new Set<string>();
+
 /** 差异基因结果 */
 function MarkersResult({ task, data, taskCache, clusterLevels: parentClusterLevels, projectName }: { task: Task; data: Record<string, unknown> | null; taskCache?: Record<string, Task>; clusterLevels?: string[]; projectName?: string }) {
   // 动态列表方式（与 meta.data 一致），兼容 R 返回的任意字段名
@@ -1395,27 +1399,24 @@ function MarkersResult({ task, data, taskCache, clusterLevels: parentClusterLeve
   // tab3/tab4 各一把: 只算了单簇图不应连带挡住双簇表的历史恢复, 反之亦然。
   const tab3TouchedRef = useRef(false);
   const tab4TouchedRef = useRef(false);
-
-  useEffect(() => {
-    if (analyzedClusters.length > 0) {
-       if (tab3Selected.length === 0) setTab3Selected([analyzedClusters[0]]);
-       if (tab4G1.length === 0) setTab4G1([analyzedClusters[0]]);
-       if (tab4G2.length === 0) setTab4G2(analyzedClusters.length > 1 ? [analyzedClusters[1]] : [analyzedClusters[0]]);
-    }
-  }, [analyzedClusters]);
+  const markerRunKey = (step: string) => `${task.project_id}:${task.id}:${step}`;
 
   // 挂载时恢复上次"单簇特征分布图"(plot_markers) / "双簇对比表"(markers_pairwise) 的计算结果,
-  // 切走再切回来不丢。只拉一次已完成任务列表, 再分别取两个 step 的结果。
+  // 切走再切回来不丢。只恢复本页面会话内用户主动生成过的标签页；首次进入不展示历史结果。
+  // 只拉一次已完成任务列表, 再分别取两个 step 的结果。
   // tab3/tab4TouchedRef: 对应 tab 本次挂载内已手动计算则该 tab 恢复跳过(数据 + 选择项一致);
   // 每次 await 后都重新检查 alive/ref, 避免卸载或抢跑后仍 setState。
   useEffect(() => {
     if (!task?.project_id) return;
+    const restoreTab3 = markersSessionRuns.has(markerRunKey("plot_markers"));
+    const restoreTab4 = markersSessionRuns.has(markerRunKey("markers_pairwise"));
+    if (!restoreTab3 && !restoreTab4) return;
     let alive = true;
     listCompletedTasks(task.project_id)
       .then(async (tasks) => {
         if (!alive) return;
         const pm = latestOfStep(tasks, "plot_markers");
-        if (pm && !tab3TouchedRef.current) {
+        if (restoreTab3 && pm && !tab3TouchedRef.current) {
           // 各 tab 独立 try: 一个 tab 恢复失败不应阻断另一个(fetchTaskResult 现已内部吞错,
           // 此处再包一层防御, 万一日后改了其签名也不会连带挂掉另一 tab)
           try {
@@ -1434,7 +1435,7 @@ function MarkersResult({ task, data, taskCache, clusterLevels: parentClusterLeve
         }
         if (!alive) return;
         const mp = latestOfStep(tasks, "markers_pairwise");
-        if (mp && !tab4TouchedRef.current) {
+        if (restoreTab4 && mp && !tab4TouchedRef.current) {
           try {
             const res = await fetchTaskResult(mp.id);
             if (alive && !tab4TouchedRef.current && res) {
@@ -1737,6 +1738,7 @@ function MarkersResult({ task, data, taskCache, clusterLevels: parentClusterLeve
                    const clusterStr = submittedClusters.join(',');
                    const customStr = customGenes.join(',');
                    runSubTask("plot_markers", { ...task.params, cluster: clusterStr, custom_genes: customStr, group_by: !groupPrefix ? "CellType" : (task.params?.group_by ?? "Cluster") }, setTab3Loading, setTab3Error, (tid: string, res: any, completedTask: Task) => {
+                     markersSessionRuns.add(markerRunKey("plot_markers"));
                      setTab3TaskId(tid);
                      setTab3Task(completedTask);
                      setTab3Data(res);
@@ -1869,6 +1871,7 @@ function MarkersResult({ task, data, taskCache, clusterLevels: parentClusterLeve
                    const g1Str = submittedPair.g1.join(',');
                    const g2Str = submittedPair.g2.join(',');
                    runSubTask("markers_pairwise", { ...task.params, cluster_1: g1Str, cluster_2: g2Str, group_by: !groupPrefix ? "CellType" : (task.params?.group_by ?? "Cluster") }, setTab4Loading, setTab4Error, (tid: string, res: any, completedTask: Task) => {
+                       markersSessionRuns.add(markerRunKey("markers_pairwise"));
                        setTab4TaskId(tid);
                        setTab4Task(completedTask);
                        setTab4AppliedPair(submittedPair);
