@@ -31,9 +31,9 @@
 
 | 镜像 | 说明 |
 |------|------|
-| `ghcr.io/cangiolo/sccloud-frontend` | CI 推送，**只打 linux/amd64**（arm64 在 QEMU 里 Next 静态生成会 SIGILL） |
-| `ghcr.io/cangiolo/sccloud-backend` | CI 推送，**amd64 + arm64** |
-| `ghcr.io/cangiolo/sccloud-r-engine` | 不进 FE/BE 的 publish workflow；本机/GPU 有 `r-library` 再 build、push（token 要 `write:packages`） |
+| `ghcr.io/weilabcpu/sccloud-frontend` | CI 推送，**只打 linux/amd64**（arm64 在 QEMU 里 Next 静态生成会 SIGILL） |
+| `ghcr.io/weilabcpu/sccloud-backend` | CI 推送，**amd64 + arm64** |
+| `ghcr.io/weilabcpu/sccloud-r-engine` | 不进 FE/BE 的 publish workflow；本机/GPU 有 `r-library` 再 build、push（token 要 `write:packages`） |
 
 | 何时 | tag |
 |------|-----|
@@ -41,9 +41,7 @@
 | GitHub Release（Release Please 合并后） | 再加 `vX.Y.Z`、`X.Y.Z` |
 | Actions 手动 `workflow_dispatch` | FE/BE 都建 `latest` + SHA |
 
-当前**拉取默认**镜像在个人命名空间 `ghcr.io/cangiolo/...`（账号由 `zyzhou-saffron` 更名后，包仍在个人名下且已是 Public，可匿名拉取）。
-
-仓库转到组织 `WeiLabCPU` 后，`github.repository_owner` 现为 `WeiLabCPU`。CI（`.github/workflows/docker-publish.yml`）仍硬编码 `GHCR_OWNER: zyzhou-saffron`；组织仓库的 `GITHUB_TOKEN` 也不能向个人 `cangiolo` 命名空间推送。在组织 Owner 开放 Packages 并完成迁移（路线 B）之前，不要把 CI 改成跨命名空间推送；路线 B 应将 `GHCR_OWNER` 改为 `${{ github.repository_owner }}`（即 `WeiLabCPU`）。
+默认拉取与 CI 自动发布均使用组织命名空间 `ghcr.io/weilabcpu/...`（`sccloud-frontend`、`sccloud-backend`、`sccloud-r-engine` 均已设为 Public 并关联 `WeiLabCPU/scCloud`，支持匿名拉取）。`start.sh` 与 `scripts/setup-wizard.sh` 会将旧 `.env` 中的 `ghcr.io/zyzhou-saffron/*` 或 `ghcr.io/cangiolo/*` 自动迁移至 `ghcr.io/weilabcpu/*`。
 
 包建议 Public。可选 ACR：Variables/Secrets 配 `ALIYUN_ACR_*`，CI 用 `buildx imagetools` mirror（backend 多架构，frontend 仅 amd64）。
 
@@ -70,8 +68,8 @@ LABEL org.opencontainers.image.source="https://github.com/WeiLabCPU/scCloud"
 
 ```bash
 cp -r /path/to/R/library r-engine/r-library
-docker build -t ghcr.io/cangiolo/sccloud-r-engine:latest ./r-engine
-docker push ghcr.io/cangiolo/sccloud-r-engine:latest
+docker build -t ghcr.io/weilabcpu/sccloud-r-engine:latest ./r-engine
+docker push ghcr.io/weilabcpu/sccloud-r-engine:latest
 ```
 
 从零装包约两小时：Dockerfile 用 `install_packages.R` 代替 `COPY r-library/`。

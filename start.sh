@@ -24,9 +24,9 @@ if [ -n "${HOME:-}" ] && [ -d "${HOME}/bin" ]; then
   esac
 fi
 
-DEFAULT_FRONTEND_IMAGE="ghcr.io/cangiolo/sccloud-frontend:latest"
-DEFAULT_BACKEND_IMAGE="ghcr.io/cangiolo/sccloud-backend:latest"
-DEFAULT_R_ENGINE_IMAGE="ghcr.io/cangiolo/sccloud-r-engine:latest"
+DEFAULT_FRONTEND_IMAGE="ghcr.io/weilabcpu/sccloud-frontend:latest"
+DEFAULT_BACKEND_IMAGE="ghcr.io/weilabcpu/sccloud-backend:latest"
+DEFAULT_R_ENGINE_IMAGE="ghcr.io/weilabcpu/sccloud-r-engine:latest"
 DEFAULT_NGINX_IMAGE="nginx:alpine@sha256:db35bfc6b2951e7f8a72db5db120288c127ffaeeb4a6d4b95a26fead017d5913"
 DEFAULT_MARIADB_IMAGE="mariadb:11@sha256:2439dcd7d14010ecd1ff7a4e1c5abe8e208c34fe35290744deeeaac3569043c3"
 DEFAULT_REDIS_IMAGE="redis:7-alpine@sha256:ff02b58f971e7d7d156a1267e283fcbbeee91773b6aa36c49dac28ecfe28eadf"
@@ -547,22 +547,25 @@ safe_set_env_key() {
 
 migrate_legacy_ghcr_env() {
   [ -f .env ] || return 0
-  if grep -qE '^(FRONTEND_IMAGE|BACKEND_IMAGE|R_ENGINE_IMAGE)=ghcr\.io/zyzhou-saffron/sccloud-' .env 2>/dev/null; then
+  if grep -qE '^(FRONTEND_IMAGE|BACKEND_IMAGE|R_ENGINE_IMAGE)=ghcr\.io/(zyzhou-saffron|cangiolo)/sccloud-' .env 2>/dev/null; then
     if [ "$DO_DOCTOR" = "1" ]; then
-      warn ".env 中存在已失效的旧镜像地址 ghcr.io/zyzhou-saffron/sccloud-*（运行 sh ./start.sh 将自动迁移为 ghcr.io/cangiolo/sccloud-*）"
+      warn ".env 中存在旧镜像地址（ghcr.io/zyzhou-saffron/* 或 ghcr.io/cangiolo/*），运行 sh ./start.sh 将自动迁移为 ghcr.io/weilabcpu/sccloud-*"
       return 1
     fi
     (
       umask 077
       sed \
-        -e 's|^FRONTEND_IMAGE=ghcr\.io/zyzhou-saffron/sccloud-|FRONTEND_IMAGE=ghcr.io/cangiolo/sccloud-|' \
-        -e 's|^BACKEND_IMAGE=ghcr\.io/zyzhou-saffron/sccloud-|BACKEND_IMAGE=ghcr.io/cangiolo/sccloud-|' \
-        -e 's|^R_ENGINE_IMAGE=ghcr\.io/zyzhou-saffron/sccloud-|R_ENGINE_IMAGE=ghcr.io/cangiolo/sccloud-|' \
+        -e 's|^FRONTEND_IMAGE=ghcr\.io/zyzhou-saffron/sccloud-|FRONTEND_IMAGE=ghcr.io/weilabcpu/sccloud-|' \
+        -e 's|^BACKEND_IMAGE=ghcr\.io/zyzhou-saffron/sccloud-|BACKEND_IMAGE=ghcr.io/weilabcpu/sccloud-|' \
+        -e 's|^R_ENGINE_IMAGE=ghcr\.io/zyzhou-saffron/sccloud-|R_ENGINE_IMAGE=ghcr.io/weilabcpu/sccloud-|' \
+        -e 's|^FRONTEND_IMAGE=ghcr\.io/cangiolo/sccloud-|FRONTEND_IMAGE=ghcr.io/weilabcpu/sccloud-|' \
+        -e 's|^BACKEND_IMAGE=ghcr\.io/cangiolo/sccloud-|BACKEND_IMAGE=ghcr.io/weilabcpu/sccloud-|' \
+        -e 's|^R_ENGINE_IMAGE=ghcr\.io/cangiolo/sccloud-|R_ENGINE_IMAGE=ghcr.io/weilabcpu/sccloud-|' \
         .env > .env.tmp
       chmod 600 .env.tmp 2>/dev/null || true
       mv .env.tmp .env
     )
-    warn "检测到 .env 中存在旧镜像地址 ghcr.io/zyzhou-saffron/sccloud-*，已自动迁移为 ghcr.io/cangiolo/sccloud-*（权限保持 600）"
+    warn "检测到 .env 中存在旧镜像地址，已自动迁移为 ghcr.io/weilabcpu/sccloud-*（权限保持 600）"
   fi
   return 0
 }
@@ -1026,7 +1029,7 @@ EOF
 
     if grep -qiE 'denied|unauthorized|manifest unknown|pull access denied|requested access to the resource is denied' "$log_file"; then
       warn "原因判断：镜像仓库拒绝访问或 tag 不存在（denied / manifest unknown）。"
-      warn "  1) 检查 .env 中 FRONTEND_IMAGE / BACKEND_IMAGE / R_ENGINE_IMAGE 是否仍为旧命名空间（当前默认应为 ghcr.io/cangiolo/sccloud-*）。"
+      warn "  1) 检查 .env 中 FRONTEND_IMAGE / BACKEND_IMAGE / R_ENGINE_IMAGE 是否仍为旧命名空间（当前默认应为 ghcr.io/weilabcpu/sccloud-*）。"
       warn "  2) 若使用了私有镜像源，请先执行 docker login 后重试。"
     fi
 

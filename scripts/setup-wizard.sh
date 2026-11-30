@@ -122,18 +122,21 @@ sync_env_key() {
 }
 
 migrate_legacy_ghcr_env() {
-  if grep -qE '^(FRONTEND_IMAGE|BACKEND_IMAGE|R_ENGINE_IMAGE)=ghcr\.io/zyzhou-saffron/sccloud-' .env 2>/dev/null; then
+  if grep -qE '^(FRONTEND_IMAGE|BACKEND_IMAGE|R_ENGINE_IMAGE)=ghcr\.io/(zyzhou-saffron|cangiolo)/sccloud-' .env 2>/dev/null; then
     (
       umask 077
       sed \
-        -e 's|^FRONTEND_IMAGE=ghcr\.io/zyzhou-saffron/sccloud-|FRONTEND_IMAGE=ghcr.io/cangiolo/sccloud-|' \
-        -e 's|^BACKEND_IMAGE=ghcr\.io/zyzhou-saffron/sccloud-|BACKEND_IMAGE=ghcr.io/cangiolo/sccloud-|' \
-        -e 's|^R_ENGINE_IMAGE=ghcr\.io/zyzhou-saffron/sccloud-|R_ENGINE_IMAGE=ghcr.io/cangiolo/sccloud-|' \
+        -e 's|^FRONTEND_IMAGE=ghcr\.io/zyzhou-saffron/sccloud-|FRONTEND_IMAGE=ghcr.io/weilabcpu/sccloud-|' \
+        -e 's|^BACKEND_IMAGE=ghcr\.io/zyzhou-saffron/sccloud-|BACKEND_IMAGE=ghcr.io/weilabcpu/sccloud-|' \
+        -e 's|^R_ENGINE_IMAGE=ghcr\.io/zyzhou-saffron/sccloud-|R_ENGINE_IMAGE=ghcr.io/weilabcpu/sccloud-|' \
+        -e 's|^FRONTEND_IMAGE=ghcr\.io/cangiolo/sccloud-|FRONTEND_IMAGE=ghcr.io/weilabcpu/sccloud-|' \
+        -e 's|^BACKEND_IMAGE=ghcr\.io/cangiolo/sccloud-|BACKEND_IMAGE=ghcr.io/weilabcpu/sccloud-|' \
+        -e 's|^R_ENGINE_IMAGE=ghcr\.io/cangiolo/sccloud-|R_ENGINE_IMAGE=ghcr.io/weilabcpu/sccloud-|' \
         .env > .env.tmp
       chmod 600 .env.tmp 2>/dev/null || true
       mv .env.tmp .env
     )
-    warn "检测到旧版镜像地址 ghcr.io/zyzhou-saffron/sccloud-*，已自动迁移为 ghcr.io/cangiolo/sccloud-*"
+    warn "检测到旧版镜像地址，已自动迁移为 ghcr.io/weilabcpu/sccloud-*"
   fi
 }
 
