@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import uuid
 from datetime import datetime, timedelta, timezone
 from io import BytesIO
 from pathlib import Path
@@ -21,6 +22,7 @@ for extra in (ROOT / "scripts", ROOT / "tests"):
 
 from check_lessons_delta import compute_delta, parse_cursor_sha, write_github_outputs  # noqa: E402
 from nightly_lessons_agent import (  # noqa: E402
+    _call_llm_turn,
     _resolve_openai_url,
     is_allowed_write_path,
     resolve_llm_config,
@@ -274,6 +276,73 @@ class NightlyLessonsTests(unittest.TestCase):
         )
         self.assertEqual(cfg_anthropic.provider, "anthropic")
         self.assertEqual(cfg_anthropic.model, "claude-sonnet-4-5")
+
+    def test_call_llm_turn_sends_consistent_session_headers_and_preserves_reasoning(
+        self,
+    ) -> None:
+        cfg = resolve_llm_config(
+            {
+                "LLM_API_KEY": "sk-generic",
+                "LLM_BASE_URL": "https://opencode.ai/zen/go/v1",
+                "LLM_MODEL": "deepseek-v4.1-flash",
+            }
+        )
+        self.assertEqual(str(uuid.UUID(cfg.session_id)), cfg.session_id)
+
+        class _FakeResp(BytesIO):
+            def __enter__(self) -> "_FakeResp":
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                self.close()
+
+        completion_payload = json.dumps(
+            {
+                "choices": [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "reasoning_content": "step-1",
+                            "tool_calls": [
+                                {
+                                    "id": "call_1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "read_file",
+                                        "arguments": '{"path": "LESSONS.md"}',
+                                    },
+                                }
+                            ],
+                        }
+                    }
+                ]
+            }
+        ).encode("utf-8")
+
+        captured_reqs: list[object] = []
+
+        def _fake_urlopen(req: object, timeout: int = 120) -> _FakeResp:
+            captured_reqs.append(req)
+            return _FakeResp(completion_payload)
+
+        with patch("urllib.request.urlopen", side_effect=_fake_urlopen):
+            text, calls, raw_msg = _call_llm_turn(
+                cfg,
+                "system prompt",
+                [{"role": "user", "content": "review"}],
+                use_tools=True,
+                env={},
+            )
+
+        self.assertEqual(text, "")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["name"], "read_file")
+        self.assertEqual(raw_msg["reasoning_content"], "step-1")
+        req_headers = {k.lower(): v for k, v in captured_reqs[0].header_items()}  # type: ignore[attr-defined]
+        self.assertEqual(req_headers["x-opencode-session"], cfg.session_id)
+        self.assertEqual(req_headers["x-session-id"], cfg.session_id)
+        self.assertEqual(req_headers["user-agent"], "scCloud-Nightly-Lessons/1.0")
 
 
 if __name__ == "__main__":
