@@ -1,4 +1,4 @@
-<!-- reviewed-through: c4be212 (2026-11-30 15:10 +0800) -->
+<!-- reviewed-through: 79a24ca (2026-11-30 19:12 +0800) -->
 # 经验教训与防复发记录（Lessons Learned）
 
 每次改动代码或审核 PR 前请先阅读本文件；同时每晚由定时复盘 Agent 基于首行 `reviewed-through` 游标增量审查当日新增提交与 PR 评审记录，排查**二次返工**、**带病合入**与**验证过薄**问题。
@@ -23,6 +23,11 @@
 3. **线上宿主机 bind-mount 覆盖容器镜像层与单文件 inode 陷阱**
    - 现象：[docker-compose.yml](docker-compose.yml) 将宿主机 `./r-engine/plumber.R` 与 `./r-engine/R/` 挂载进运行中的 `r-engine` / `r-engine-worker` 容器；在生产目录直接切换分支会实时覆盖旧容器代码，而缺少对应 R 包的新代码会让运行中进程直接异常。
    - 约束：涉及评审、迁移或构建新分支时必须使用独立 `git worktree`，严禁在生产部署目录切换分支或触碰 bind-mount 源文件。
+   - Seen 1× (2026-11-30)
+
+4. **CI 侧 LLM 集成按单一供应商硬编码且漏传协议字段，导致同日三连返工**
+   - 现象：夜间复盘 Agent 首次合入（`e598c03` / PR #115）时把模型接入写成特定网关的专属变量并靠 `base_url` 现场猜协议，多轮工具调用循环也只在 `content`/`tool_calls` 上回填历史消息：出站请求既未带 `x-session-id` / `x-opencode-session` 会话路由头，也丢弃了 provider 返回的 `reasoning_content`，于是同一天又连开两个 PR 返工（`e8c2450` 统一为通用 `LLM_BASE_URL` / `LLM_API_KEY`，`5a8e325` 补会话头与推理字段回填）。原单测只 mock `urlopen` 断言「请求能发出、配置能解析」，对出站 payload 的必需字段与历史消息完整性零断言，属验证过薄。
+   - 约束：外部 LLM/HTTP 集成交付时，① 配置一律走通用变量 + 单一 `resolve_llm_config` 收口，禁止在脚本里写死供应商专属变量或模型名；② 多轮工具调用必须原样回填 `reasoning_content`、`tool_calls`、会话路由头等协议字段；③ [tests/test_nightly_lessons.py](tests/test_nightly_lessons.py) 须对出站请求头与回填消息做字段级断言，并按 `Break it on purpose` 反证（删掉某个字段后测试必须真实变红）。
    - Seen 1× (2026-11-30)
 
 ---
