@@ -93,14 +93,10 @@ jobs:
       - name: Run nightly LESSONS review agent
         env:
           GH_TOKEN: ${{ github.token }}
-          LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
-          OPENCODE_GO_API_KEY: ${{ secrets.OPENCODE_GO_API_KEY }}
-          MIMO_API_KEY: ${{ secrets.MIMO_API_KEY }}
-          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
-          LLM_PROVIDER: ${{ vars.LLM_PROVIDER }}
-          LLM_BASE_URL: ${{ vars.LLM_BASE_URL || vars.MIMO_BASE_URL }}
-          LLM_MODEL: ${{ vars.LLM_MODEL }}
+          LLM_API_KEY: ${{ secrets.LLM_API_KEY || secrets.OPENAI_API_KEY || secrets.ANTHROPIC_API_KEY }}
+          LLM_BASE_URL: ${{ vars.LLM_BASE_URL || secrets.LLM_BASE_URL }}
+          LLM_MODEL: ${{ vars.LLM_MODEL || secrets.LLM_MODEL }}
+          LLM_PROVIDER: ${{ vars.LLM_PROVIDER || secrets.LLM_PROVIDER }}
           LAST_SHA: ${{ needs.check-delta.outputs.last_sha }}
           NEW_SHA: ${{ needs.check-delta.outputs.new_sha }}
           DRY_RUN: ${{ inputs.dry_run == true }}
