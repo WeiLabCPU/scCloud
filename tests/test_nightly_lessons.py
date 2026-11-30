@@ -24,6 +24,7 @@ from check_lessons_delta import compute_delta, parse_cursor_sha, write_github_ou
 from nightly_lessons_agent import (  # noqa: E402
     _call_llm_turn,
     _resolve_openai_url,
+    _select_preferred_model,
     is_allowed_write_path,
     resolve_llm_config,
     update_lessons_cursor,
@@ -261,10 +262,23 @@ class NightlyLessonsTests(unittest.TestCase):
                 }
             )
         self.assertEqual(cfg_auto.provider, "openai")
-        self.assertEqual(cfg_auto.model, "deepseek-v4.1-flash")
+        self.assertEqual(cfg_auto.model, "kimi-k2.5")
         self.assertEqual(
             getattr(captured_reqs[0], "full_url", ""),
             "https://opencode.ai/zen/go/v1/models",
+        )
+
+        self.assertEqual(
+            _select_preferred_model(["deepseek-v4.1-flash", "glm-5.3", "deepseek-v4-pro"]),
+            "deepseek-v4-pro",
+        )
+        self.assertEqual(
+            _select_preferred_model(["brandnew-flash", "brandnew-pro"]),
+            "brandnew-pro",
+        )
+        self.assertEqual(
+            _select_preferred_model(["deepseek-v4.1-flash"]),
+            "deepseek-v4.1-flash",
         )
 
         cfg_anthropic = resolve_llm_config(
