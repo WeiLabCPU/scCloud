@@ -13,7 +13,8 @@ import sys
 import urllib.error
 import urllib.parse
 import urllib.request
-from dataclasses import dataclass
+import uuid
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Mapping
@@ -71,6 +72,16 @@ class LLMConfig:
     base_url: str
     model: str
     source_env: str
+    session_id: str = field(default_factory=lambda: str(uuid.uuid4()))
+
+
+def _session_headers(session_id: str) -> dict[str, str]:
+    """Build standard client and sticky-session routing headers."""
+    return {
+        "User-Agent": "scCloud-Nightly-Lessons/1.0",
+        "x-session-id": session_id,
+        "x-opencode-session": session_id,
+    }
 
 
 def _emit_github_masks(env: Mapping[str, str]) -> None:
@@ -150,14 +161,19 @@ def _http_json(
 
 
 def discover_openai_model(
-    base_url: str, api_key: str, env: Mapping[str, str] | None = None
+    base_url: str,
+    api_key: str,
+    env: Mapping[str, str] | None = None,
+    *,
+    session_id: str | None = None,
 ) -> str:
     """Query {base_url}/models on an OpenAI-compatible gateway and pick a preferred model."""
     env_map = os.environ if env is None else env
+    sid = session_id or str(uuid.uuid4())
     url = _resolve_openai_url(base_url, "/models")
     headers = {
         "Authorization": f"Bearer {api_key}",
-        "User-Agent": "scCloud-Nightly-Lessons/1.0",
+        **_session_headers(sid),
     }
     data = _http_json(url, headers, env_map, payload=None, timeout=30)
     model_ids = [
@@ -215,10 +231,13 @@ def resolve_llm_config(
     base_url = base_url.rstrip("/")
 
     provider = _infer_provider(base_url, provider_arg or env_map.get("LLM_PROVIDER", ""))
+    session_id = str(uuid.uuid4())
     model = (model_arg or env_map.get("LLM_MODEL", "")).strip()
     if not model:
         if provider == "openai":
-            model = discover_openai_model(base_url, api_key, env_map)
+            model = discover_openai_model(
+                base_url, api_key, env_map, session_id=session_id
+            )
         else:
             raise RuntimeError(
                 "Missing LLM_MODEL: set LLM_MODEL when using an Anthropic-protocol endpoint."
@@ -230,6 +249,7 @@ def resolve_llm_config(
         base_url=base_url,
         model=model,
         source_env=source_env,
+        session_id=session_id,
     )
 
 
@@ -595,7 +615,7 @@ def _call_llm_turn(
             "Content-Type": "application/json",
             "x-api-key": cfg.api_key,
             "anthropic-version": "2023-06-01",
-            "User-Agent": "scCloud-Nightly-Lessons/1.0",
+            **_session_headers(cfg.session_id),
         }
         payload: dict[str, Any] = {
             "model": cfg.model,
@@ -623,7 +643,7 @@ def _call_llm_turn(
     headers = {
         "Content-Type": "application/json",
         "Authorization": f"Bearer {cfg.api_key}",
-        "User-Agent": "scCloud-Nightly-Lessons/1.0",
+        **_session_headers(cfg.session_id),
     }
     oai_messages = [{"role": "system", "content": system_prompt}, *messages]
     payload = {
@@ -647,10 +667,12 @@ def _call_llm_turn(
         except json.JSONDecodeError:
             parsed_args = {}
         calls.append({"id": tc.get("id", ""), "name": fn.get("name", ""), "arguments": parsed_args})
-    msg_for_history = {
+    msg_for_history: dict[str, Any] = {
         "role": "assistant",
         "content": msg.get("content") or "",
     }
+    if msg.get("reasoning_content") is not None:
+        msg_for_history["reasoning_content"] = msg["reasoning_content"]
     if msg.get("tool_calls"):
         msg_for_history["tool_calls"] = msg["tool_calls"]
     return text, calls, msg_for_history
@@ -748,7 +770,10 @@ def run_agent(
             )
         except RuntimeError as exc:
             msg_lower = str(exc).lower()
-            if use_tools and ("tool" in msg_lower or "400" in msg_lower or "422" in msg_lower):
+            if use_tools and any(
+                tok in msg_lower
+                for tok in ("tool", "function", "422", "not support", "unsupported")
+            ):
                 print(f"[nightly-agent] tools unsupported by endpoint on turn {turn}; falling back to JSON mode.")
                 use_tools = False
                 text, tool_calls, raw_msg = _call_llm_turn(
