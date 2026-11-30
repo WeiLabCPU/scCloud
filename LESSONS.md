@@ -1,4 +1,4 @@
-<!-- reviewed-through: 79a24ca (2026-11-30 19:12 +0800) -->
+<!-- reviewed-through: 383cb47 (2026-11-30 21:47 +0800) -->
 # 经验教训与防复发记录（Lessons Learned）
 
 每次改动代码或审核 PR 前请先阅读本文件；同时每晚由定时复盘 Agent 基于首行 `reviewed-through` 游标增量审查当日新增提交与 PR 评审记录，排查**二次返工**、**带病合入**与**验证过薄**问题。
@@ -30,6 +30,11 @@
    - 约束：外部 LLM/HTTP 集成交付时，① 配置一律走通用变量 + 单一 `resolve_llm_config` 收口，禁止在脚本里写死供应商专属变量或模型名；② 多轮工具调用必须原样回填 `reasoning_content`、`tool_calls`、会话路由头等协议字段；③ [tests/test_nightly_lessons.py](tests/test_nightly_lessons.py) 须对出站请求头与回填消息做字段级断言，并按 `Break it on purpose` 反证（删掉某个字段后测试必须真实变红）。
    - Seen 1× (2026-11-30)
 
+5. **7 容器冒烟仅检查 HTTP 端点会漏掉 R Worker 未就绪**
+   - 现象：新增隔离 7 容器冒烟验证后，后续修正才补上 `r-engine-worker` 必须处于 `running` 且日志已进入 `BRPOP scc:heavyqueue` 的就绪判定；仅验证 `/healthz`、`/r-health` 和首页不能证明后台任务消费者已可用。
+   - 约束：完整栈冒烟测试在报告成功前，必须同时验证关键后台 Worker 的运行状态与实际消费循环就绪信号，不能用 HTTP 健康端点代替异步处理链路验证。
+   - Seen 1× (2026-11-30)
+
 ---
 
 ## 已晋升至代码标准（Moved to the code standards）
@@ -38,3 +43,4 @@
 - **前端双层鉴权存储与 API 封装唯一收口**：游客 `sessionStorage` 与正式用户 `localStorage` 键读写、401 刷新锁统一收口于 [frontend/src/app/lib/api.ts](frontend/src/app/lib/api.ts)，由 [tests/test_static_contracts.py](tests/test_static_contracts.py) 扫描拦截组件层越界直读与新增裸 `/api/` 请求。
 - **后端大临时文件严禁写入 `128MB /tmp` tmpfs**：所有上传分片、导出 ZIP 与格式转换临时目录必须落在 `get_settings().tmp_root`（`/data/projects/_tmp`），由 [tests/test_static_contracts.py](tests/test_static_contracts.py) AST 静态检查与 [backend/tests/test_tmp_storage.py](backend/tests/test_tmp_storage.py) 双重拦截。
 - **Podman 兼容健康检查 `CMD` 禁含空白字符**：`docker-compose*.yml` 健康检查参数禁止出现空格以免被 `podman.socket` 二次切分破坏，由 [tests/test_start_sh.sh](tests/test_start_sh.sh) `U26` 持续守卫。
+
