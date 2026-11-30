@@ -23,6 +23,7 @@ for extra in (ROOT / "scripts", ROOT / "tests"):
 from check_lessons_delta import compute_delta, parse_cursor_sha, write_github_outputs  # noqa: E402
 from nightly_lessons_agent import (  # noqa: E402
     _call_llm_turn,
+    _rank_candidate_models,
     _resolve_openai_url,
     _select_preferred_model,
     is_allowed_write_path,
@@ -262,7 +263,7 @@ class NightlyLessonsTests(unittest.TestCase):
                 }
             )
         self.assertEqual(cfg_auto.provider, "openai")
-        self.assertEqual(cfg_auto.model, "kimi-k2.5")
+        self.assertEqual(cfg_auto.model, "glm-5.1")
         self.assertEqual(
             getattr(captured_reqs[0], "full_url", ""),
             "https://opencode.ai/zen/go/v1/models",
@@ -270,7 +271,7 @@ class NightlyLessonsTests(unittest.TestCase):
 
         self.assertEqual(
             _select_preferred_model(["deepseek-v4.1-flash", "glm-5.3", "deepseek-v4-pro"]),
-            "deepseek-v4-pro",
+            "glm-5.3",
         )
         self.assertEqual(
             _select_preferred_model(["brandnew-flash", "brandnew-pro"]),
@@ -279,6 +280,23 @@ class NightlyLessonsTests(unittest.TestCase):
         self.assertEqual(
             _select_preferred_model(["deepseek-v4.1-flash"]),
             "deepseek-v4.1-flash",
+        )
+        ranked = _rank_candidate_models(
+            [
+                "deepseek-v4.1-flash",
+                "deepseek-v4-pro",
+                "gpt-5.6-luna",
+                "gpt-6-luna",
+                "gemini-4-argon",
+                "gpt-6-luna-decision",
+                "text-embedding-3-small",
+            ]
+        )
+        self.assertNotIn("gpt-6-luna-decision", ranked)
+        self.assertNotIn("text-embedding-3-small", ranked)
+        self.assertEqual(
+            ranked[:4],
+            ["gpt-6-luna", "gemini-4-argon", "gpt-5.6-luna", "deepseek-v4-pro"],
         )
 
         cfg_anthropic = resolve_llm_config(
@@ -357,6 +375,61 @@ class NightlyLessonsTests(unittest.TestCase):
         self.assertEqual(req_headers["x-opencode-session"], cfg.session_id)
         self.assertEqual(req_headers["x-session-id"], cfg.session_id)
         self.assertEqual(req_headers["user-agent"], "scCloud-Nightly-Lessons/1.0")
+
+    def test_openai_sse_stream_assembly(self) -> None:
+        cfg = resolve_llm_config(
+            {
+                "LLM_API_KEY": "sk-generic",
+                "LLM_BASE_URL": "https://opencode.ai/zen/go/v1",
+                "LLM_MODEL": "gpt-6-luna",
+            }
+        )
+
+        sse_lines = [
+            b'data: {"choices":[{"delta":{"role":"assistant","reasoning_content":"think-1 "}}]}\n',
+            b"\n",
+            b'data: {"choices":[{"delta":{"reasoning_content":"think-2","content":"Done: "}}]}\n',
+            b'data: {"choices":[{"delta":{"content":"checked"}}]}\n',
+            b'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_sse","type":"function","function":{"name":"read_","arguments":"{\\"path\\": "}}]}}]}\n',
+            b'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"file","arguments":"\\"LESSONS.md\\"}"}}]}}]}\n',
+            b"data: [DONE]\n",
+        ]
+
+        class _FakeSseResp(BytesIO):
+            def __init__(self, raw_bytes: bytes) -> None:
+                super().__init__(raw_bytes)
+                self.headers = {"Content-Type": "text/event-stream; charset=utf-8"}
+
+            def __enter__(self) -> "_FakeSseResp":
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                self.close()
+
+        captured_reqs: list[object] = []
+
+        def _fake_urlopen(req: object, timeout: int = 240) -> _FakeSseResp:
+            captured_reqs.append(req)
+            return _FakeSseResp(b"".join(sse_lines))
+
+        with patch("urllib.request.urlopen", side_effect=_fake_urlopen):
+            text, calls, raw_msg = _call_llm_turn(
+                cfg,
+                "system prompt",
+                [{"role": "user", "content": "review"}],
+                use_tools=True,
+                env={},
+            )
+
+        self.assertEqual(text, "Done: checked")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["id"], "call_sse")
+        self.assertEqual(calls[0]["name"], "read_file")
+        self.assertEqual(calls[0]["arguments"], {"path": "LESSONS.md"})
+        self.assertEqual(raw_msg["reasoning_content"], "think-1 think-2")
+        sent_payload = json.loads(captured_reqs[0].data.decode("utf-8"))  # type: ignore[attr-defined]
+        self.assertTrue(sent_payload["stream"])
+        self.assertNotIn("temperature", sent_payload)
 
 
 if __name__ == "__main__":
