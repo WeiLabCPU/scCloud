@@ -14,7 +14,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Mapping
@@ -51,70 +51,101 @@ SECRET_ENV_KEYS: tuple[str, ...] = (
 )
 
 PREFERRED_AUTO_MODELS: tuple[str, ...] = (
+    "gpt-6-luna",
+    "gemini-4-argon",
     "claude-opus-4-6",
     "claude-sonnet-4-6",
-    "claude-opus-4-5",
-    "claude-sonnet-4-5",
+    "gpt-5.6-luna",
     "gpt-5.4",
-    "gpt-5.3-codex",
-    "gpt-5.2",
-    "gemini-3.1-pro",
-    "gemini-2.5-pro",
-    "deepseek-v4-pro",
-    "deepseek-v4.1",
-    "deepseek-r1",
+    "grok-4.7",
     "kimi-k3.1-pro",
-    "kimi-k3-pro",
-    "kimi-k3",
-    "kimi-k2.7-code",
-    "kimi-k2.5",
+    "qwen4-max",
     "glm-5.3",
+    "deepseek-v4-pro",
+    "qwen3.8-max",
+    "mimo-v2.6-pro",
+    "minimax-m3",
+    "kimi-k3",
+    "qwen3.7-plus",
     "glm-5.2",
     "glm-5.1",
-    "glm-5",
-    "mimo-v2.6-pro",
-    "mimo-v2.5-pro",
-    "qwen3-coder-plus",
-    "qwen3-max",
-    "minimax-m2.7",
-    "minimax-m2.5",
+    "kimi-k2.7-code",
+    "kimi-k2.5",
+    "claude-haiku-5-5",
     "deepseek-chat",
     "gpt-4.1",
     "deepseek-v4.1-flash",
-    "deepseek-v4-flash",
     "glm-5.3-flash",
+    "qwen3.8-flash",
     "mimo-v2.6-flash",
+    "minimax-m3.1-flash",
 )
 
+_NON_CHAT_MODEL_RE = re.compile(r"(embedding|rerank|moderation|-decision(?=$|[-_/]))")
 _LIGHTWEIGHT_MODEL_RE = re.compile(
     r"(?:^|[-_/])(flash|mini|lite|nano|free)(?:$|[-_/])"
 )
-_FLAGSHIP_HINT_RE = re.compile(r"(opus|pro|sonnet|max|gpt-5|claude|code)")
+_FLAGSHIP_HINT_RE = re.compile(r"(opus|pro|sonnet|max|gpt-5|gpt-6|gemini-4|claude|code|luna|argon)")
 
 
-def _select_preferred_model(model_ids: list[str]) -> str:
-    """Rank flagship/pro models strictly ahead of lightweight flash models."""
-    if not model_ids:
+def _rank_candidate_models(model_ids: list[str]) -> list[str]:
+    """Filter non-chat utility models and rank frontier/flagship models ahead of flash."""
+    chat_ids = [mid for mid in model_ids if not _NON_CHAT_MODEL_RE.search(mid.lower())]
+    pool = chat_ids or list(model_ids)
+    if not pool:
         raise RuntimeError(
             "No models returned from /models; please set LLM_MODEL explicitly."
         )
 
+    preferred_non_light: list[str] = []
+    preferred_light: list[str] = []
     for candidate in PREFERRED_AUTO_MODELS:
-        if candidate in model_ids:
-            return candidate
-        for mid in model_ids:
-            if mid.split("/")[-1] == candidate:
-                return mid
+        matched: str | None = None
+        if candidate in pool:
+            matched = candidate
+        else:
+            for mid in pool:
+                if mid.split("/")[-1] == candidate:
+                    matched = mid
+                    break
+        if matched is None:
+            continue
+        if _LIGHTWEIGHT_MODEL_RE.search(matched.lower()):
+            if matched not in preferred_light:
+                preferred_light.append(matched)
+        elif matched not in preferred_non_light:
+            preferred_non_light.append(matched)
 
-    non_lightweight = [
-        mid for mid in model_ids if not _LIGHTWEIGHT_MODEL_RE.search(mid.lower())
+    seen = set(preferred_non_light) | set(preferred_light)
+    remaining_non_light = [
+        mid
+        for mid in pool
+        if mid not in seen and not _LIGHTWEIGHT_MODEL_RE.search(mid.lower())
     ]
-    if non_lightweight:
-        for mid in non_lightweight:
-            if _FLAGSHIP_HINT_RE.search(mid.lower()):
-                return mid
-        return non_lightweight[0]
-    return model_ids[0]
+    hinted_non_light = [
+        mid for mid in remaining_non_light if _FLAGSHIP_HINT_RE.search(mid.lower())
+    ]
+    other_non_light = [
+        mid for mid in remaining_non_light if mid not in set(hinted_non_light)
+    ]
+    remaining_light = [
+        mid
+        for mid in pool
+        if mid not in seen and _LIGHTWEIGHT_MODEL_RE.search(mid.lower())
+    ]
+
+    return [
+        *preferred_non_light,
+        *hinted_non_light,
+        *other_non_light,
+        *preferred_light,
+        *remaining_light,
+    ]
+
+
+def _select_preferred_model(model_ids: list[str]) -> str:
+    """Select the top-ranked chat model from model_ids."""
+    return _rank_candidate_models(model_ids)[0]
 
 
 @dataclass(frozen=True)
@@ -127,6 +158,7 @@ class LLMConfig:
     model: str
     source_env: str
     session_id: str = field(default_factory=lambda: str(uuid.uuid4()))
+    candidate_models: tuple[str, ...] = ()
 
 
 def _session_headers(session_id: str) -> dict[str, str]:
@@ -184,6 +216,28 @@ def _resolve_openai_url(base_url: str, endpoint: str) -> str:
     return f"{clean}/v1{endpoint}"
 
 
+def _safe_url_target(url: str) -> str:
+    """Return scheme://netloc/path without query parameters for safe diagnostics."""
+    parsed = urllib.parse.urlparse(url)
+    return f"{parsed.scheme}://{parsed.netloc}{parsed.path}"
+
+
+def _wrap_request_error(
+    exc: Exception, safe_target: str, timeout: int, env: Mapping[str, str]
+) -> RuntimeError:
+    """Translate urllib/socket exceptions into scrubbed RuntimeError diagnostics."""
+    if isinstance(exc, urllib.error.HTTPError):
+        err_body = exc.read().decode("utf-8", errors="replace")[:600]
+        return RuntimeError(
+            f"LLM HTTP {exc.code} from {safe_target}: {_scrub_secrets(err_body, env)}"
+        )
+    if isinstance(exc, TimeoutError):
+        return RuntimeError(f"LLM timeout calling {safe_target} after {timeout}s")
+    if isinstance(exc, urllib.error.URLError):
+        return RuntimeError(f"LLM network error calling {safe_target}: {exc.reason}")
+    return RuntimeError(f"LLM request error calling {safe_target}: {exc}")
+
+
 def _http_json(
     url: str,
     headers: dict[str, str],
@@ -196,32 +250,23 @@ def _http_json(
     body = None if payload is None else json.dumps(payload).encode("utf-8")
     method = "GET" if payload is None else "POST"
     req = urllib.request.Request(url, data=body, headers=headers, method=method)
-    parsed = urllib.parse.urlparse(url)
-    safe_target = f"{parsed.scheme}://{parsed.netloc}{parsed.path}"
+    safe_target = _safe_url_target(url)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             raw = resp.read().decode("utf-8", errors="replace")
             return json.loads(raw)
-    except urllib.error.HTTPError as exc:
-        err_body = exc.read().decode("utf-8", errors="replace")[:600]
-        safe_body = _scrub_secrets(err_body, env)
-        raise RuntimeError(
-            f"LLM HTTP {exc.code} from {safe_target}: {safe_body}"
-        ) from exc
-    except urllib.error.URLError as exc:
-        raise RuntimeError(
-            f"LLM network error calling {safe_target}: {exc.reason}"
-        ) from exc
+    except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError) as exc:
+        raise _wrap_request_error(exc, safe_target, timeout, env) from exc
 
 
-def discover_openai_model(
+def _discover_ranked_models(
     base_url: str,
     api_key: str,
     env: Mapping[str, str] | None = None,
     *,
     session_id: str | None = None,
-) -> str:
-    """Query {base_url}/models on an OpenAI-compatible gateway and pick a preferred model."""
+) -> list[str]:
+    """Query {base_url}/models and return ranked candidate chat model IDs."""
     env_map = os.environ if env is None else env
     sid = session_id or str(uuid.uuid4())
     url = _resolve_openai_url(base_url, "/models")
@@ -238,12 +283,24 @@ def discover_openai_model(
     if not model_ids:
         raise RuntimeError("No models returned from /models; please set LLM_MODEL explicitly.")
 
-    chosen = _select_preferred_model(model_ids)
+    ranked = _rank_candidate_models(model_ids)
     print(
-        f"[nightly-agent] available_models={json.dumps(model_ids)} selected_model={chosen}",
+        f"[nightly-agent] available_models={json.dumps(model_ids)} "
+        f"top_candidates={json.dumps(ranked[:4])} selected_model={ranked[0]}",
         flush=True,
     )
-    return chosen
+    return ranked
+
+
+def discover_openai_model(
+    base_url: str,
+    api_key: str,
+    env: Mapping[str, str] | None = None,
+    *,
+    session_id: str | None = None,
+) -> str:
+    """Query {base_url}/models on an OpenAI-compatible gateway and pick a preferred model."""
+    return _discover_ranked_models(base_url, api_key, env, session_id=session_id)[0]
 
 
 def resolve_llm_config(
@@ -286,15 +343,20 @@ def resolve_llm_config(
     provider = _infer_provider(base_url, provider_arg or env_map.get("LLM_PROVIDER", ""))
     session_id = str(uuid.uuid4())
     model = (model_arg or env_map.get("LLM_MODEL", "")).strip()
+    candidate_models: tuple[str, ...]
     if not model:
         if provider == "openai":
-            model = discover_openai_model(
+            ranked = _discover_ranked_models(
                 base_url, api_key, env_map, session_id=session_id
             )
+            model = ranked[0]
+            candidate_models = tuple(ranked[:4])
         else:
             raise RuntimeError(
                 "Missing LLM_MODEL: set LLM_MODEL when using an Anthropic-protocol endpoint."
             )
+    else:
+        candidate_models = (model,)
 
     return LLMConfig(
         provider=provider,
@@ -303,6 +365,7 @@ def resolve_llm_config(
         model=model,
         source_env=source_env,
         session_id=session_id,
+        candidate_models=candidate_models,
     )
 
 
@@ -646,11 +709,103 @@ class ToolExecutor:
         return f"OK: {mode} {rel} ({len(content)} chars)."
 
 
+def _consume_openai_sse(resp: Any, env: Mapping[str, str]) -> dict[str, Any]:
+    """Accumulate OpenAI SSE stream chunks into a standard chat completion response."""
+    content_parts: list[str] = []
+    reasoning_parts: list[str] = []
+    tool_slots: dict[int, dict[str, Any]] = {}
+
+    for raw_line in resp:
+        line = (
+            raw_line.decode("utf-8", errors="replace")
+            if isinstance(raw_line, (bytes, bytearray))
+            else str(raw_line)
+        ).rstrip("\r\n")
+        if not line or line.startswith(":") or not line.startswith("data:"):
+            continue
+        data_str = line[5:].strip()
+        if data_str == "[DONE]":
+            break
+        try:
+            chunk = json.loads(data_str)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(chunk, dict) and chunk.get("error"):
+            err_msg = _scrub_secrets(json.dumps(chunk["error"], ensure_ascii=False), env)
+            raise RuntimeError(f"LLM stream error: {err_msg}")
+        choices = chunk.get("choices") if isinstance(chunk, dict) else None
+        if not choices or not isinstance(choices[0], dict):
+            continue
+        delta = choices[0].get("delta") or choices[0].get("message") or {}
+        if not isinstance(delta, dict):
+            continue
+        if isinstance(delta.get("content"), str):
+            content_parts.append(delta["content"])
+        if isinstance(delta.get("reasoning_content"), str) and delta["reasoning_content"]:
+            reasoning_parts.append(delta["reasoning_content"])
+        for tc_delta in delta.get("tool_calls") or []:
+            if not isinstance(tc_delta, dict):
+                continue
+            idx = int(tc_delta.get("index", 0))
+            slot = tool_slots.setdefault(
+                idx,
+                {"id": "", "type": "function", "function": {"name": "", "arguments": ""}},
+            )
+            if tc_delta.get("id"):
+                slot["id"] = str(tc_delta["id"])
+            if tc_delta.get("type"):
+                slot["type"] = str(tc_delta["type"])
+            fn_delta = tc_delta.get("function") or {}
+            if isinstance(fn_delta, dict):
+                if fn_delta.get("name"):
+                    slot["function"]["name"] += str(fn_delta["name"])
+                if isinstance(fn_delta.get("arguments"), str):
+                    slot["function"]["arguments"] += fn_delta["arguments"]
+
+    assembled_msg: dict[str, Any] = {
+        "role": "assistant",
+        "content": "".join(content_parts),
+    }
+    if reasoning_parts:
+        assembled_msg["reasoning_content"] = "".join(reasoning_parts)
+    if tool_slots:
+        assembled_msg["tool_calls"] = [tool_slots[idx] for idx in sorted(tool_slots)]
+    return {"choices": [{"message": assembled_msg}]}
+
+
+def _http_post_openai_chat(
+    url: str,
+    headers: dict[str, str],
+    payload: dict[str, Any],
+    env: Mapping[str, str],
+    *,
+    timeout: int = 240,
+) -> dict[str, Any]:
+    """POST to an OpenAI chat endpoint, supporting both SSE streams and JSON bodies."""
+    body = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+    safe_target = _safe_url_target(url)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            resp_headers = getattr(resp, "headers", None)
+            content_type = (
+                (resp_headers.get("Content-Type") or "").lower()
+                if resp_headers is not None
+                else ""
+            )
+            if "text/event-stream" in content_type:
+                return _consume_openai_sse(resp, env)
+            raw = resp.read().decode("utf-8", errors="replace")
+            return json.loads(raw)
+    except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError) as exc:
+        raise _wrap_request_error(exc, safe_target, timeout, env) from exc
+
+
 def _http_post_json(
     url: str, headers: dict[str, str], payload: dict[str, Any], env: Mapping[str, str]
 ) -> dict[str, Any]:
     """POST JSON payload and return decoded JSON body or raise detailed RuntimeError."""
-    return _http_json(url, headers, env, payload=payload, timeout=120)
+    return _http_json(url, headers, env, payload=payload, timeout=240)
 
 
 def _call_llm_turn(
@@ -702,12 +857,12 @@ def _call_llm_turn(
     payload = {
         "model": cfg.model,
         "messages": oai_messages,
-        "temperature": 0.1,
+        "stream": True,
     }
     if use_tools:
         payload["tools"] = OPENAI_TOOLS
         payload["tool_choice"] = "auto"
-    data = _http_post_json(url, headers, payload, env)
+    data = _http_post_openai_chat(url, headers, payload, env)
     choice = (data.get("choices") or [{}])[0]
     msg = choice.get("message") or {}
     text = (msg.get("content") or "").strip()
@@ -813,34 +968,75 @@ def run_agent(
     executor = ToolExecutor(repo_root, dry_run=dry_run)
 
     messages: list[dict[str, Any]] = [{"role": "user", "content": user_prompt}]
+    active_cfg = cfg
     use_tools = True
     final_summary = ""
 
-    for turn in range(1, max_turns + 1):
+    def _invoke_with_tool_fallback(
+        target_cfg: LLMConfig, allow_tools: bool, turn_idx: int
+    ) -> tuple[str, list[dict[str, Any]], Any, bool]:
         try:
-            text, tool_calls, raw_msg = _call_llm_turn(
-                cfg, system_prompt, messages, use_tools=use_tools, env=os.environ
+            t, c, r = _call_llm_turn(
+                target_cfg, system_prompt, messages, use_tools=allow_tools, env=os.environ
             )
+            return t, c, r, allow_tools
         except RuntimeError as exc:
             msg_lower = str(exc).lower()
-            if use_tools and any(
+            if allow_tools and any(
                 tok in msg_lower
                 for tok in ("tool", "function", "422", "not support", "unsupported")
             ):
-                print(f"[nightly-agent] tools unsupported by endpoint on turn {turn}; falling back to JSON mode.")
-                use_tools = False
-                text, tool_calls, raw_msg = _call_llm_turn(
-                    cfg, system_prompt, messages, use_tools=False, env=os.environ
+                print(
+                    f"[nightly-agent] tools unsupported by {target_cfg.model} on turn {turn_idx}; falling back to JSON mode.",
+                    flush=True,
                 )
-            else:
+                t, c, r = _call_llm_turn(
+                    target_cfg, system_prompt, messages, use_tools=False, env=os.environ
+                )
+                return t, c, r, False
+            raise
+
+    for turn in range(1, max_turns + 1):
+        print(
+            f"[nightly-agent] turn={turn}/{max_turns} model={active_cfg.model}",
+            flush=True,
+        )
+        try:
+            text, tool_calls, raw_msg, use_tools = _invoke_with_tool_fallback(
+                active_cfg, use_tools, turn
+            )
+        except RuntimeError as exc:
+            if turn != 1 or len(cfg.candidate_models) <= 1:
                 raise
+            last_exc: RuntimeError = exc
+            for fallback_model in cfg.candidate_models[1:]:
+                print(
+                    f"[nightly-agent] model={active_cfg.model} failed on turn 1 ({last_exc}); "
+                    f"failing over to {fallback_model}",
+                    flush=True,
+                )
+                active_cfg = replace(cfg, model=fallback_model)
+                use_tools = True
+                try:
+                    text, tool_calls, raw_msg, use_tools = _invoke_with_tool_fallback(
+                        active_cfg, True, turn
+                    )
+                    break
+                except RuntimeError as inner_exc:
+                    last_exc = inner_exc
+            else:
+                raise last_exc
 
         if not tool_calls:
             parsed_summary = _apply_json_fallback(text, executor)
             final_summary = parsed_summary or text
             break
 
-        if cfg.provider == "anthropic":
+        print(
+            f"[nightly-agent] turn={turn} tools={[c['name'] for c in tool_calls]}",
+            flush=True,
+        )
+        if active_cfg.provider == "anthropic":
             messages.append({"role": "assistant", "content": raw_msg})
             tool_results = []
             for call in tool_calls:
@@ -882,7 +1078,7 @@ def run_agent(
             "### Nightly LESSONS Review Result",
             "",
             f"- **Range**: `{resolved_last}..{target_sha}`",
-            f"- **Provider / Model**: `{cfg.provider}` / `{cfg.model}` (`{cfg.source_env}`)",
+            f"- **Provider / Model**: `{active_cfg.provider}` / `{active_cfg.model}` (`{active_cfg.source_env}`)",
             f"- **Files Modified by Agent**: `{executor.written_files or ['LESSONS.md (cursor only)']}`",
             f"- **Dry Run**: `{dry_run}`",
             "",
@@ -896,8 +1092,8 @@ def run_agent(
     return {
         "last_sha": resolved_last,
         "new_sha": target_sha,
-        "provider": cfg.provider,
-        "model": cfg.model,
+        "provider": active_cfg.provider,
+        "model": active_cfg.model,
         "written_files": executor.written_files,
         "check_returncode": check_rc,
         "summary": final_summary,
