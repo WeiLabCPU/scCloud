@@ -84,6 +84,7 @@
 | 受控架构/CI/部署/鉴权文件未经 Maintainer 授权禁改 | Level 2 静态门禁 | [`tests/lib/protected_paths_gate.py`](../tests/lib/protected_paths_gate.py) + `.github/workflows/ci.yml`（需 `maintainer-approved` 标签） |
 | 治理文档四路导航完整性、行限与全仓相对路径零死链 | Level 2 静态门禁 | [`tests/test_static_contracts.py`](../tests/test_static_contracts.py) (`test_governance_routing_and_links`) |
 | `LESSONS.md` `reviewed-through` 游标与 `Seen 3×` 自动晋升不变量 | Level 2 静态门禁 | [`tests/test_static_contracts.py`](../tests/test_static_contracts.py) (`test_lessons_structure_and_promotion_invariant`) |
+| GitHub Actions 每晚增量检测、路径写白名单边界与游标推进契约 | Level 2/3 静态 + 行为单测 | [`scripts/check_lessons_delta.py`](../scripts/check_lessons_delta.py)、[`scripts/nightly_lessons_agent.py`](../scripts/nightly_lessons_agent.py) + [`tests/test_nightly_lessons.py`](../tests/test_nightly_lessons.py) |
 | `pull_request_target` Workflow 严禁检出 PR 头分支或合并引用 | Level 2 静态门禁 | [`tests/test_static_contracts.py`](../tests/test_static_contracts.py) (`test_workflow_pull_request_target_safety`) |
 | 前端组件禁越层直读鉴权键或新增裸 `fetch("/api/...")` | Level 2 静态门禁 | [`tests/test_static_contracts.py`](../tests/test_static_contracts.py) (`test_frontend_auth_storage_and_api_layering`) |
 | 后端禁止使用默认 `/tmp`（防撑爆 `128MB tmpfs`） | Level 2 静态 + Level 3 单测 | [`tests/test_static_contracts.py`](../tests/test_static_contracts.py) (`test_backend_tmp_storage_ast_guard`) + [`backend/tests/test_tmp_storage.py`](../backend/tests/test_tmp_storage.py) |

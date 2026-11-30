@@ -1,0 +1,202 @@
+#!/usr/bin/env python3
+"""Unit tests for the two-stage GitHub Actions nightly LESSONS review pipeline."""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+for extra in (ROOT / "scripts", ROOT / "tests"):
+    if str(extra) not in sys.path:
+        sys.path.insert(0, str(extra))
+
+from check_lessons_delta import compute_delta, parse_cursor_sha, write_github_outputs  # noqa: E402
+from nightly_lessons_agent import (  # noqa: E402
+    is_allowed_write_path,
+    resolve_llm_config,
+    update_lessons_cursor,
+)
+from test_static_contracts import check_lessons_text  # noqa: E402
+
+
+def _git(repo: Path, *args: str) -> str:
+    proc = subprocess.run(
+        ["git", "-c", "core.quotepath=false", *args],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return proc.stdout.strip()
+
+
+def _init_temp_repo(tmp_dir: str) -> tuple[Path, str]:
+    repo = Path(tmp_dir)
+    _git(repo, "init")
+    _git(repo, "config", "user.name", "Test Bot")
+    _git(repo, "config", "user.email", "test@example.com")
+    (repo / "app.py").write_text("print('ok')\n", encoding="utf-8")
+    (repo / "LESSONS.md").write_text(
+        "<!-- reviewed-through: 0000000 (2026-11-30 15:00 +0800) -->\n",
+        encoding="utf-8",
+    )
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "chore: initial baseline")
+    base_sha = _git(repo, "rev-parse", "--short=7", "HEAD")
+    return repo, base_sha
+
+
+class NightlyLessonsTests(unittest.TestCase):
+    def test_parse_cursor_sha_valid_and_invalid(self) -> None:
+        valid = "<!-- reviewed-through: c4be212 (2026-11-30 15:10 +0800) -->\n# Title\n"
+        self.assertEqual(parse_cursor_sha(valid), "c4be212")
+
+        long_sha = "<!-- reviewed-through: 0123456789abcdef0123456789abcdef01234567 (2026-11-30 15:10 -0500) -->"
+        self.assertEqual(
+            parse_cursor_sha(long_sha), "0123456789abcdef0123456789abcdef01234567"
+        )
+
+        for bad in ("", "# No cursor\n", "<!-- reviewed-through: xyz (2026-11-30 15:10 +0800) -->"):
+            with self.assertRaises(ValueError):
+                parse_cursor_sha(bad)
+
+    def test_compute_delta_skips_ignored_and_lessons_only_commits(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, base_sha = _init_temp_repo(tmp)
+
+            same_head = compute_delta(repo, last_sha=base_sha)
+            self.assertFalse(same_head["has_delta"])
+            self.assertEqual(same_head["commit_count"], 0)
+
+            (repo / "LESSONS.md").write_text(
+                f"<!-- reviewed-through: {base_sha} (2026-11-30 23:30 +0800) -->\n",
+                encoding="utf-8",
+            )
+            _git(repo, "add", "LESSONS.md")
+            _git(repo, "commit", "-m", f"docs(lessons): nightly review through {base_sha}")
+
+            (repo / "CHANGELOG.md").write_text("## 1.0.0\n", encoding="utf-8")
+            _git(repo, "add", "CHANGELOG.md")
+            _git(repo, "commit", "-m", "chore(main): release 1.0.0")
+
+            (repo / "docs").mkdir(exist_ok=True)
+            (repo / "docs" / "code-standards.md").write_text("# rules\n", encoding="utf-8")
+            _git(repo, "add", "docs/code-standards.md")
+            _git(repo, "commit", "-m", "chore(lessons): promote static rule")
+
+            delta = compute_delta(repo, last_sha=base_sha)
+            self.assertFalse(delta["has_delta"])
+            self.assertEqual(delta["commit_count"], 0)
+            self.assertEqual(delta["commits"], [])
+
+    def test_compute_delta_detects_substantive_feature_commit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, base_sha = _init_temp_repo(tmp)
+            (repo / "backend").mkdir()
+            (repo / "backend" / "api.py").write_text("x = 1\n", encoding="utf-8")
+            _git(repo, "add", "backend/api.py")
+            _git(repo, "commit", "-m", "feat(api): add health endpoint")
+            head_sha = _git(repo, "rev-parse", "--short=7", "HEAD")
+
+            delta = compute_delta(repo, last_sha=base_sha)
+            self.assertTrue(delta["has_delta"])
+            self.assertEqual(delta["last_sha"], base_sha)
+            self.assertEqual(delta["new_sha"], head_sha)
+            self.assertEqual(delta["commit_count"], 1)
+            self.assertEqual(delta["changed_files"], ["backend/api.py"])
+            self.assertTrue(delta["commits"][0].endswith("feat(api): add health endpoint"))
+
+    def test_is_allowed_write_path_allowlist_and_denylist(self) -> None:
+        allowed = (
+            "LESSONS.md",
+            "./LESSONS.md",
+            "docs/code-standards.md",
+            "docs/subsystems/README.md",
+            "docs/contributors.md",
+            "tests/test_new_guard.py",
+            "backend/tests/test_regression.py",
+        )
+        for path in allowed:
+            self.assertTrue(is_allowed_write_path(path), f"Expected allowed: {path}")
+
+        denied = (
+            "",
+            ".",
+            "/etc/passwd",
+            "../outside.py",
+            "tests/../backend/app/config.py",
+            "backend/app/config.py",
+            "tests/lib/protected_paths_gate.py",
+            "tests/test_protected_paths_gate.py",
+            "tests/test_static_contracts.py",
+            "tests/test_nightly_lessons.py",
+            ".github/workflows/ci.yml",
+            "scripts/run-checks.sh",
+            "scripts/nightly_lessons_agent.py",
+            "tests/test_start_sh.sh",
+            "tests\\test_win.py",
+        )
+        for path in denied:
+            self.assertFalse(is_allowed_write_path(path), f"Expected denied: {path}")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "tests").mkdir()
+            outside = Path(tmp).parent / "outside_target.py"
+            symlink_path = root / "tests" / "test_escape.py"
+            os.symlink(outside, symlink_path)
+            self.assertFalse(is_allowed_write_path("tests/test_escape.py", repo_root=root))
+
+    def test_update_lessons_cursor_preserves_static_contracts(self) -> None:
+        original = (ROOT / "LESSONS.md").read_text(encoding="utf-8")
+        fixed_now = datetime(2026, 11, 30, 23, 30, tzinfo=timezone(timedelta(hours=8)))
+        updated = update_lessons_cursor(original, "abcdef1", now=fixed_now)
+        self.assertTrue(
+            updated.startswith("<!-- reviewed-through: abcdef1 (2026-11-30 23:30 +0800) -->\n")
+        )
+        self.assertEqual(check_lessons_text(updated), [])
+
+    def test_write_github_outputs_writes_keys_and_summary(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out_file = Path(tmp) / "github_output.txt"
+            sum_file = Path(tmp) / "step_summary.md"
+            delta = {
+                "has_delta": True,
+                "last_sha": "c4be212",
+                "new_sha": "7203008",
+                "commit_count": 1,
+                "commits": ["31ad3b0 feat(governance): add guards"],
+                "changed_files": ["scripts/run-checks.sh"],
+            }
+            write_github_outputs(delta, str(out_file), str(sum_file))
+            out_text = out_file.read_text(encoding="utf-8")
+            self.assertIn("has_delta=true\n", out_text)
+            self.assertIn("last_sha=c4be212\n", out_text)
+            self.assertIn("new_sha=7203008\n", out_text)
+            self.assertIn("commit_count=1\n", out_text)
+            self.assertIn("Nightly LESSONS Delta Check", sum_file.read_text(encoding="utf-8"))
+
+    def test_resolve_llm_config_priority_and_missing(self) -> None:
+        with self.assertRaises(RuntimeError):
+            resolve_llm_config({})
+
+        cfg_mimo = resolve_llm_config({"MIMO_API_KEY": "sk-mimo"})
+        self.assertEqual(cfg_mimo.provider, "anthropic")
+        self.assertEqual(cfg_mimo.model, "mimo-v2.5-pro")
+
+        cfg_opencode = resolve_llm_config(
+            {"MIMO_API_KEY": "sk-mimo", "OPENCODE_GO_API_KEY": "sk-go"}
+        )
+        self.assertEqual(cfg_opencode.provider, "openai")
+        self.assertEqual(cfg_opencode.source_env, "OPENCODE_GO_API_KEY")
+        self.assertEqual(cfg_opencode.model, "deepseek-v4.1-flash")
+
+
+if __name__ == "__main__":
+    unittest.main()
