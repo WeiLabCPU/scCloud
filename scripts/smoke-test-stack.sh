@@ -83,13 +83,13 @@ curl --noproxy '*' -fsS --max-time 15 "${BASE_URL}/r-health" >/dev/null
 echo "• Verifying GET ${BASE_URL}/ ..."
 curl --noproxy '*' -fsS --max-time 10 "${BASE_URL}/" >/dev/null
 
-echo "• Waiting for r-engine-worker healthy ..."
+echo "• Waiting for r-engine-worker running and BRPOP ready ..."
 worker_ok=0
-wh=""
+ws=""
 i=0
 while [ "$i" -lt 45 ]; do
-  wh=$(COMPOSE_PROJECT_NAME="$SMOKE_PROJECT" docker compose --env-file .env ps --format '{{.Health}}' r-engine-worker 2>/dev/null | head -1 || true)
-  if [ "$wh" = "healthy" ]; then
+  ws=$(COMPOSE_PROJECT_NAME="$SMOKE_PROJECT" docker compose --env-file .env ps --format '{{.State}}' r-engine-worker 2>/dev/null | head -1 || true)
+  if [ "$ws" = "running" ] && COMPOSE_PROJECT_NAME="$SMOKE_PROJECT" docker compose --env-file .env logs --no-color r-engine-worker 2>/dev/null | grep -q 'BRPOP scc:heavyqueue'; then
     worker_ok=1
     break
   fi
@@ -97,8 +97,8 @@ while [ "$i" -lt 45 ]; do
   i=$((i + 1))
 done
 if [ "$worker_ok" != "1" ]; then
-  echo "r-engine-worker did not become healthy within 45s (last='$wh')" >&2
-  COMPOSE_PROJECT_NAME="$SMOKE_PROJECT" docker compose --env-file .env logs --tail 60 r-engine-worker >&2 || true
+  echo "r-engine-worker did not reach running+BRPOP state within 45s (last_state='$ws')" >&2
+  COMPOSE_PROJECT_NAME="$SMOKE_PROJECT" docker compose --env-file .env logs --no-color --tail 60 r-engine-worker 2>&1 | sed 's|redis://:[^@]*@|redis://:***@|g' >&2 || true
   exit 1
 fi
 
