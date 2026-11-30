@@ -51,16 +51,70 @@ SECRET_ENV_KEYS: tuple[str, ...] = (
 )
 
 PREFERRED_AUTO_MODELS: tuple[str, ...] = (
-    "deepseek-v4.1-flash",
+    "claude-opus-4-6",
+    "claude-sonnet-4-6",
+    "claude-opus-4-5",
+    "claude-sonnet-4-5",
+    "gpt-5.4",
+    "gpt-5.3-codex",
+    "gpt-5.2",
+    "gemini-3.1-pro",
+    "gemini-2.5-pro",
     "deepseek-v4-pro",
-    "glm-5.3-flash",
-    "glm-5.3",
-    "glm-5.1",
+    "deepseek-v4.1",
+    "deepseek-r1",
+    "kimi-k3.1-pro",
+    "kimi-k3-pro",
     "kimi-k3",
+    "kimi-k2.7-code",
     "kimi-k2.5",
+    "glm-5.3",
+    "glm-5.2",
+    "glm-5.1",
+    "glm-5",
+    "mimo-v2.6-pro",
+    "mimo-v2.5-pro",
+    "qwen3-coder-plus",
+    "qwen3-max",
+    "minimax-m2.7",
+    "minimax-m2.5",
     "deepseek-chat",
     "gpt-4.1",
+    "deepseek-v4.1-flash",
+    "deepseek-v4-flash",
+    "glm-5.3-flash",
+    "mimo-v2.6-flash",
 )
+
+_LIGHTWEIGHT_MODEL_RE = re.compile(
+    r"(?:^|[-_/])(flash|mini|lite|nano|free)(?:$|[-_/])"
+)
+_FLAGSHIP_HINT_RE = re.compile(r"(opus|pro|sonnet|max|gpt-5|claude|code)")
+
+
+def _select_preferred_model(model_ids: list[str]) -> str:
+    """Rank flagship/pro models strictly ahead of lightweight flash models."""
+    if not model_ids:
+        raise RuntimeError(
+            "No models returned from /models; please set LLM_MODEL explicitly."
+        )
+
+    for candidate in PREFERRED_AUTO_MODELS:
+        if candidate in model_ids:
+            return candidate
+        for mid in model_ids:
+            if mid.split("/")[-1] == candidate:
+                return mid
+
+    non_lightweight = [
+        mid for mid in model_ids if not _LIGHTWEIGHT_MODEL_RE.search(mid.lower())
+    ]
+    if non_lightweight:
+        for mid in non_lightweight:
+            if _FLAGSHIP_HINT_RE.search(mid.lower()):
+                return mid
+        return non_lightweight[0]
+    return model_ids[0]
 
 
 @dataclass(frozen=True)
@@ -184,13 +238,12 @@ def discover_openai_model(
     if not model_ids:
         raise RuntimeError("No models returned from /models; please set LLM_MODEL explicitly.")
 
-    for candidate in PREFERRED_AUTO_MODELS:
-        if candidate in model_ids:
-            return candidate
-        for mid in model_ids:
-            if mid.split("/")[-1] == candidate:
-                return mid
-    return model_ids[0]
+    chosen = _select_preferred_model(model_ids)
+    print(
+        f"[nightly-agent] available_models={json.dumps(model_ids)} selected_model={chosen}",
+        flush=True,
+    )
+    return chosen
 
 
 def resolve_llm_config(

@@ -29,11 +29,11 @@ jobs:
           REPO_OWNER: ${{ github.repository_owner }}
         run: python3 tests/lib/protected_paths_gate.py
 
-      - name: Shell syntax & ShellCheck on run-checks.sh
+      - name: Shell syntax & ShellCheck on run-checks.sh and smoke-test-stack.sh
         run: |
-          dash -n scripts/run-checks.sh
-          bash -n scripts/run-checks.sh
-          shellcheck -s sh scripts/run-checks.sh
+          dash -n scripts/run-checks.sh scripts/smoke-test-stack.sh
+          bash -n scripts/run-checks.sh scripts/smoke-test-stack.sh
+          shellcheck -s sh scripts/run-checks.sh scripts/smoke-test-stack.sh
 
       - name: Static contracts & protected-paths unit tests
         run: python3 -m unittest discover -s tests -p 'test_*.py' -v

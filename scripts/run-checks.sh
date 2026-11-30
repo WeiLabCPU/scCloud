@@ -26,8 +26,11 @@ else
 fi
 
 echo "=== [5/5] R SCENIC output & matrix contract ==="
+R_TEST_IMAGE="${R_ENGINE_IMAGE:-ghcr.io/weilabcpu/sccloud-r-engine:latest}"
 if command -v Rscript >/dev/null 2>&1 && Rscript -e "quit(status = ifelse(all(vapply(c('SCENIC', 'AUCell', 'Matrix', 'jsonlite'), requireNamespace, logical(1), quietly = TRUE)), 0L, 1L))" >/dev/null 2>&1; then
   Rscript tests/test_scenic_outputs.R
+elif command -v docker >/dev/null 2>&1 && docker image inspect "$R_TEST_IMAGE" >/dev/null 2>&1; then
+  docker run --rm -v "$REPO_ROOT:/work:ro" -w /work "$R_TEST_IMAGE" Rscript tests/test_scenic_outputs.R
 else
   echo "[SKIP] Not run: local Rscript/SCENIC not present on host; run inside ghcr.io/weilabcpu/sccloud-r-engine:latest."
 fi

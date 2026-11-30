@@ -88,7 +88,7 @@
 | `pull_request_target` Workflow 严禁检出 PR 头分支或合并引用 | Level 2 静态门禁 | [`tests/test_static_contracts.py`](../tests/test_static_contracts.py) (`test_workflow_pull_request_target_safety`) |
 | 前端组件禁越层直读鉴权键或新增裸 `fetch("/api/...")` | Level 2 静态门禁 | [`tests/test_static_contracts.py`](../tests/test_static_contracts.py) (`test_frontend_auth_storage_and_api_layering`) |
 | 后端禁止使用默认 `/tmp`（防撑爆 `128MB tmpfs`） | Level 2 静态 + Level 3 单测 | [`tests/test_static_contracts.py`](../tests/test_static_contracts.py) (`test_backend_tmp_storage_ast_guard`) + [`backend/tests/test_tmp_storage.py`](../backend/tests/test_tmp_storage.py) |
-| 一键部署 `start.sh` / `sccloud-ops.sh` POSIX 兼容与 Podman 健康检查 | Level 3 行为单测 | [`tests/test_start_sh.sh`](../tests/test_start_sh.sh) (`U1`–`U28`, `.github/workflows/deploy-scripts-test.yml`) |
+| 一键部署 `start.sh` / `sccloud-ops.sh` POSIX 兼容与 Podman / 7 容器端到端冒烟验证 | Level 3 行为单测 + 冒烟 | [`tests/test_start_sh.sh`](../tests/test_start_sh.sh) (`U1`–`U28`, `.github/workflows/deploy-scripts-test.yml`) + [`scripts/smoke-test-stack.sh`](../scripts/smoke-test-stack.sh) |
 | 后端目录归属、并发准入、任务取消与格式转换导入隔离 | Level 3 行为单测 | [`backend/tests/test_storage_paths.py`](../backend/tests/test_storage_paths.py)、`test_admission.py`、`test_finalize_cancel.py`、`test_convert_import.py` |
 | SCENIC 稀疏矩阵 `dgCMatrix` 保持、参数校验与输出归档契约 | Level 3 行为单测 | [`tests/test_scenic_outputs.R`](../tests/test_scenic_outputs.R) |
 | 跨端 JSON/UI 语义完备性、Grep 盲区穿透与 `Break it on purpose` 自觉 | Level 4 文字规范 | PR 审查判断（二次违背时强制升级进 Level 2/3 测试套件） |
