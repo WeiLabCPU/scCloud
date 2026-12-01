@@ -300,6 +300,140 @@ class PRReviewAgentTests(unittest.TestCase):
             self.assertEqual(stale_res["reason"], "head_moved")
             self.assertEqual(posted_calls, [])
 
+    def test_run_pr_review_synthesizes_final_comment_when_max_turns_exhausted(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            (repo / ".github" / "prompts").mkdir(parents=True)
+            (repo / "docs").mkdir()
+            (repo / ".github" / "prompts" / "mimo-pr-review.md").write_text(
+                "System review rules", encoding="utf-8"
+            )
+            (repo / "AGENTS.md").write_text("# agents", encoding="utf-8")
+            (repo / "LESSONS.md").write_text("# lessons", encoding="utf-8")
+            (repo / "docs" / "contributors.md").write_text("# contrib", encoding="utf-8")
+            (repo / "docs" / "code-standards.md").write_text("# std", encoding="utf-8")
+            (repo / "src").mkdir()
+            (repo / "src" / "helper.py").write_text("def ok():\n    return 1\n", encoding="utf-8")
+
+            pr_meta = {
+                "number": 126,
+                "title": "feat: add helper",
+                "user": {"login": "cangiolo"},
+                "base": {"ref": "main"},
+                "head": {"ref": "feat/helper", "sha": "head_sha_synth"},
+                "labels": [],
+                "additions": 4,
+                "deletions": 1,
+                "changed_files": 1,
+                "html_url": "https://github.com/WeiLabCPU/scCloud/pull/126",
+                "body": "Summary body",
+            }
+
+            class _FakeResp(BytesIO):
+                def __enter__(self) -> "_FakeResp":
+                    return self
+
+                def __exit__(self, *args: object) -> None:
+                    self.close()
+
+            def _tool_turn_payload(call_id: str) -> bytes:
+                return json.dumps(
+                    {
+                        "choices": [
+                            {
+                                "message": {
+                                    "role": "assistant",
+                                    "content": "",
+                                    "tool_calls": [
+                                        {
+                                            "id": call_id,
+                                            "type": "function",
+                                            "function": {
+                                                "name": "read_file",
+                                                "arguments": '{"path": "src/helper.py"}',
+                                            },
+                                        }
+                                    ],
+                                }
+                            }
+                        ]
+                    }
+                ).encode("utf-8")
+
+            final_payload = json.dumps(
+                {
+                    "choices": [
+                        {
+                            "message": {
+                                "role": "assistant",
+                                "content": "**Findings**\n- None.\n\n**Summary**\nReview mode: initial\nSynthesized cleanly.\n\n**Testing**\nNot run (automation)",
+                            }
+                        }
+                    ]
+                }
+            ).encode("utf-8")
+
+            captured_bodies: list[dict[str, object]] = []
+            responses = [
+                _tool_turn_payload("call_1"),
+                _tool_turn_payload("call_2"),
+                final_payload,
+            ]
+
+            def _fake_urlopen(req: object, timeout: int = 240) -> _FakeResp:
+                body = json.loads(req.data.decode("utf-8"))  # type: ignore[attr-defined]
+                captured_bodies.append(body)
+                return _FakeResp(responses.pop(0))
+
+            def _fake_gh_api(
+                _root: Path, endpoint: str, *, paginate: bool = False, env: object = None
+            ) -> object:
+                if endpoint == "repos/WeiLabCPU/scCloud/pulls/126":
+                    return pr_meta
+                if endpoint == "repos/WeiLabCPU/scCloud/pulls/126/reviews":
+                    return [[]]
+                if endpoint == "repos/WeiLabCPU/scCloud/pulls/126/files":
+                    return [[{"filename": "src/helper.py"}]]
+                raise AssertionError(f"Unexpected endpoint: {endpoint}")
+
+            def _fake_run_gh(
+                _root: Path, args: list[str], *, stdin_text: str | None = None, env: object = None
+            ) -> tuple[int, str, str]:
+                if args[:2] == ["pr", "diff"]:
+                    return 0, "diff --git a/src/helper.py b/src/helper.py\n+return 1\n", ""
+                raise AssertionError(f"Did not expect dry-run gh call: {args}")
+
+            env_patch = {
+                "LLM_API_KEY": "sk-test-secret",
+                "LLM_BASE_URL": "https://opencode.ai/zen/go/v1",
+                "LLM_MODEL": "gpt-6-luna",
+                "GH_TOKEN": "ghs-test-token",
+            }
+            with (
+                patch.dict("os.environ", env_patch, clear=False),
+                patch("urllib.request.urlopen", side_effect=_fake_urlopen),
+                patch("pr_review_agent._gh_api_json", side_effect=_fake_gh_api),
+                patch("pr_review_agent._run_gh", side_effect=_fake_run_gh),
+            ):
+                result = run_pr_review(
+                    repo,
+                    repo="WeiLabCPU/scCloud",
+                    pr_number=126,
+                    dry_run=True,
+                    max_turns=2,
+                )
+
+            self.assertEqual(len(captured_bodies), 3)
+            req3 = captured_bodies[2]
+            self.assertEqual(req3["tool_choice"], "none")
+            req3_tools = [t["function"]["name"] for t in req3["tools"]]  # type: ignore[index]
+            self.assertEqual(sorted(req3_tools), ["read_file", "search_code"])
+            last_msg = req3["messages"][-1]  # type: ignore[index]
+            self.assertEqual(last_msg["role"], "user")
+            self.assertIn("Tool inspection budget reached", last_msg["content"])
+            self.assertTrue(result["dry_run"])
+            self.assertGreater(result["review_length"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

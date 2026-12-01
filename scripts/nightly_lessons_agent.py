@@ -1011,6 +1011,7 @@ def _call_llm_turn(
     env: Mapping[str, str],
     openai_tools: list[dict[str, Any]] | None = None,
     anthropic_tools: list[dict[str, Any]] | None = None,
+    force_text: bool = False,
 ) -> tuple[str, list[dict[str, Any]], Any]:
     """Call OpenAI or Anthropic endpoint cleanly and return (text, tool_calls, raw_msg)."""
     if cfg.provider == "anthropic":
@@ -1029,6 +1030,8 @@ def _call_llm_turn(
         }
         if use_tools:
             payload["tools"] = ANTHROPIC_TOOLS if anthropic_tools is None else anthropic_tools
+            if force_text:
+                payload["tool_choice"] = {"type": "none"}
         data = _http_post_json(url, headers, payload, env)
         blocks = data.get("content") or []
         texts = [b.get("text", "") for b in blocks if b.get("type") == "text"]
@@ -1057,7 +1060,7 @@ def _call_llm_turn(
     }
     if use_tools:
         payload["tools"] = OPENAI_TOOLS if openai_tools is None else openai_tools
-        payload["tool_choice"] = "auto"
+        payload["tool_choice"] = "none" if force_text else "auto"
     data = _http_post_openai_chat(url, headers, payload, env)
     choice = (data.get("choices") or [{}])[0]
     msg = choice.get("message") or {}
