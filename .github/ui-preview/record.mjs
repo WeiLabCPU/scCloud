@@ -496,6 +496,36 @@ async function waitIdleAfterAction(page) {
   if (sawBusy) await sleep(350);
 }
 
+/** Format repair context with remaining steps so repairs preserve end-of-scene shots. */
+export function buildRepairPrompt({ sceneTitle, errorMessage, remainingSteps, currentOutline }) {
+  return (
+    `Failed step and remaining steps in "${sceneTitle}":\n${JSON.stringify(remainingSteps, null, 2)}\n\n` +
+    `Error on first step above: ${errorMessage}\n` +
+    `Current DOM outline:\n${currentOutline}\n` +
+    `Reply with JSON {"steps": [...]} covering from this point to the end of the scene, ` +
+    `fixing the failed step while preserving any remaining "shot" steps.`
+  );
+}
+
+/**
+ * Splice LLM replacement steps after the failed step and keep trailing `"shot"`
+ * steps from `remainingAfterFailed` when the repair omitted verification shots.
+ */
+export function mergeRepairedSteps(executedSteps, remainingAfterFailed, replacementSteps) {
+  const safeReplacement = Array.isArray(replacementSteps) ? replacementSteps.slice(0, 15) : [];
+  const hasShotInReplacement = safeReplacement.some((st) => st?.do === "shot");
+  let trailingShots = [];
+  if (!hasShotInReplacement && Array.isArray(remainingAfterFailed)) {
+    const tail = [...remainingAfterFailed];
+    const nonShotFromEnd = tail.reverse().findIndex((st) => st?.do !== "shot");
+    trailingShots =
+      nonShotFromEnd === -1
+        ? remainingAfterFailed
+        : remainingAfterFailed.slice(remainingAfterFailed.length - nonShotFromEnd);
+  }
+  return [...executedSteps, ...safeReplacement, ...trailingShots];
+}
+
 const GUIDE = `You plan a concise screen recording of scCloud v2, a single-cell RNA-seq web platform rendered in Chromium at ${VIEW.width}x${VIEW.height}.
 The app is running live inside a 7-container stack against real data seeded by seed.mjs:
 - Logged in as admin ("PBMC 免疫亚群演示分析", built from r-engine/data/datasets/demo-test-subset/demo_subset.rds: 1,000 human PBMC cells across 2 samples).
@@ -513,8 +543,8 @@ Named places ("start" of a scene):
 
 Rules:
 1. Plan ONLY from the PR diff and live DOM outlines. If the PR title/body claims UI changes not present in the diff, note that in "mismatch".
-2. Use CSS selectors matching the live outlines (or elements revealed after clicking a step/tab/button). Never click anything matching /退出|登出|删除|清空|注销/.
-3. Keep it focused: 1-3 scenes, <= 12 steps per scene. Take "shot" at key states before and after interactions.
+2. Use CSS selectors matching the live outlines (or elements revealed after clicking a step/tab/button). Custom dropdowns (MultiSelectDropdown) render a trigger <button> and <button> option items when opened (never <input type="checkbox">). Never click anything matching /退出|登出|删除|清空|注销/.
+3. Keep it focused: 1-3 scenes, <= 12 steps per scene. Take "shot" at key states before and after interactions; consecutive scenes with the same "start" stay in the live SPA page without reloading so in-memory React/session state persists.
 4. For PipelineView changes (e.g. markers, enrich, annotate, plots), start at "analysis" and click the matching left sidebar step first!
 5. Reply with JSON only:
 {
@@ -778,7 +808,7 @@ export async function recordMain() {
         break;
       }
       case "shot": {
-        const loc = step.target ? await locate(page, step) : null;
+        const loc = step.target ? await locate(page, step).catch(() => null) : null;
         if (loc) await loc.scrollIntoViewIfNeeded().catch(() => {});
         await sleep(250);
         await checkLeak(page, `before ${step.name}`);
@@ -810,17 +840,15 @@ export async function recordMain() {
   }
 
   async function go(page, where, current) {
-    if (where === "analysis" || where === "analysis-form") {
-      if (current) {
-        await setAnalysisMode(page, where);
-      }
-      await page.goto(urlFor(where));
-      await settle(page);
+    if (current && current === where) {
       await page.evaluate(([x, y]) => window.__uiPreviewAt?.(x, y), [mouse.x, mouse.y]);
       return;
     }
-    if (current && current !== "landing" && where !== "landing") {
-      const navText = { datasets: "数据集", convert: "多样本整合", settings: "设置", admin: "用户管理" }[where];
+    if (current && (where === "analysis" || where === "analysis-form")) {
+      await setAnalysisMode(page, where);
+    }
+    if (current && current !== "landing" && where !== "landing" && where !== "analysis-form" && current !== "analysis-form") {
+      const navText = { analysis: "生信分析", datasets: "数据集", convert: "多样本整合", settings: "设置", admin: "用户管理" }[where];
       if (navText) {
         const navLink = page.locator("header nav a").filter({ hasText: navText }).first();
         if (await navLink.isVisible().catch(() => false)) {
@@ -973,11 +1001,16 @@ export async function recordMain() {
                 { role: "assistant", content: JSON.stringify(plan) },
                 {
                   role: "user",
-                  content: `Step ${i + 1} of "${scene.title}" failed: ${msg}\nCurrent DOM outline:\n${currentOutline}\nReply with JSON {"steps": [...]} for the replacement steps.`,
+                  content: buildRepairPrompt({
+                    sceneTitle: scene.title,
+                    errorMessage: msg,
+                    remainingSteps: steps.slice(i),
+                    currentOutline,
+                  }),
                 },
               ]);
               if (Array.isArray(fix.steps) && fix.steps.length > 0) {
-                steps = [...steps.slice(0, i + 1), ...fix.steps.slice(0, 15)];
+                steps = mergeRepairedSteps(steps.slice(0, i + 1), steps.slice(i + 1), fix.steps);
                 manifest.repaired.push(errLabel);
                 repaired = true;
                 log("repaired scene with", fix.steps.length, "replacement steps");

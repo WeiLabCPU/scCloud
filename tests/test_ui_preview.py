@@ -433,6 +433,49 @@ console.log("OK");
             proc = _run_node(script)
             self.assertEqual(proc.stdout.strip(), "OK")
 
+    def test_repair_prompt_and_merge_preserves_trailing_shots(self) -> None:
+        script = f"""
+import assert from "node:assert/strict";
+import {{ buildRepairPrompt, mergeRepairedSteps }} from {json.dumps(RECORD_MJS.resolve().as_uri())};
+
+const remaining = [
+  {{ do: "click", target: "input[type=checkbox]" }},
+  {{ do: "click", target: "button", text: "生成表达特征图" }},
+  {{ do: "shot", name: "single-cluster-generated", caption: "单簇生成结果" }},
+];
+const prompt = buildRepairPrompt({{
+  sceneTitle: "单簇特征图",
+  errorMessage: "nothing visible matches input[type=checkbox]",
+  remainingSteps: remaining,
+  currentOutline: 'button "Cluster 0"',
+}});
+assert.ok(prompt.includes("single-cluster-generated"), "repair prompt omitted remaining shot");
+assert.ok(prompt.includes("nothing visible matches input[type=checkbox]"), "repair prompt omitted errorMessage");
+
+const executed = [{{ do: "click", target: "button", text: "差异基因" }}];
+const remainingAfterFailed = remaining.slice(1);
+const actionOnlyFix = [
+  {{ do: "click", target: "button", text: "Cluster 0" }},
+  {{ do: "click", target: "button", text: "生成表达特征图" }},
+];
+const mergedPreserved = mergeRepairedSteps(executed, remainingAfterFailed, actionOnlyFix);
+assert.deepEqual(
+  mergedPreserved.map((s) => s.name || s.text),
+  ["差异基因", "Cluster 0", "生成表达特征图", "single-cluster-generated"]
+);
+
+const fullFixWithShot = [
+  {{ do: "click", target: "button", text: "Cluster 0" }},
+  {{ do: "shot", name: "custom-shot", caption: "自定义截图" }},
+];
+const mergedNoDup = mergeRepairedSteps(executed, remainingAfterFailed, fullFixWithShot);
+assert.equal(mergedNoDup.filter((s) => s.do === "shot").length, 1);
+assert.equal(mergedNoDup[2].name, "custom-shot");
+console.log("OK");
+"""
+        proc = _run_node(script)
+        self.assertEqual(proc.stdout.strip(), "OK")
+
 
 class UiPreviewRunScriptTest(unittest.TestCase):
     def test_run_sh_syntax_and_shared_host_refusal(self) -> None:
