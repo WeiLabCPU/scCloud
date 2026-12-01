@@ -42,6 +42,7 @@ class ProtectedPathsGateTest(unittest.TestCase):
             "tests/test_static_contracts.py",
             "tests/test_nightly_lessons.py",
             "tests/test_promoted_lints.py",
+            "tests/test_pr_review_agent.py",
         ]
         for path in protected:
             with self.subTest(path=path):
