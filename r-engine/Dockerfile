@@ -42,7 +42,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 # Ubuntu 的 jags 把模块装到 /usr/lib/x86_64-linux-gnu/JAGS，rjags 编译时按 /usr/local/JAGS 找
-RUN ln -s /usr/lib/x86_64-linux-gnu/JAGS /usr/local/JAGS
+# rjags 运行时还会按 <R_HOME>/../JAGS 查找模块，本镜像 R_HOME=/usr/local/lib/R。
+RUN ln -sfn /usr/lib/x86_64-linux-gnu/JAGS /usr/local/JAGS \
+    && ln -sfn /usr/lib/x86_64-linux-gnu/JAGS /usr/local/lib/JAGS
 
 # ===== Python 依赖（reticulate 用于 H5AD/Loom 格式处理）=====
 RUN pip3 install --no-cache-dir anndata loompy
