@@ -237,9 +237,10 @@ function outlineInPage() {
   const own = (e) =>
     [...e.childNodes]
       .filter((n) => n.nodeType === 3)
-      .map((n) => n.textContent.trim())
-      .join(" ")
+      .map((n) => n.textContent)
+      .join("")
       .replace(/\s+/g, " ")
+      .trim()
       .slice(0, 70);
   const shown = (e) => {
     const r = e.getBoundingClientRect();

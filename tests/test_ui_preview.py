@@ -182,6 +182,26 @@ assert.ok(!mdFallback.includes("![exfil](https://"));
 assert.ok(!mdFallback.includes("<script>bad</script>"));
 assert.ok(!mdFallback.includes("· ![shot](https://"));
 assert.ok(!mdFallback.includes("<img src=x>"));
+assert.ok(mdFallback.includes("触发了选择器自动重试"));
+
+const mdPages = renderPrSection({{
+  repo: "WeiLabCPU/scCloud",
+  pr: 112,
+  sha: "abcdef123456",
+  manifest: {{
+    summary: "MP4 播放器卡片",
+    video: "preview.mp4",
+    webp: "preview.webp",
+    poster: "poster.png",
+    durationSec: 58,
+    scenes: [],
+  }},
+  runURL: "https://github.com/WeiLabCPU/scCloud/actions/runs/1",
+  pagesBase: "https://weilabcpu.github.io/scCloud/",
+  pagesLive: false,
+}});
+assert.ok(mdPages.includes("[![播放录屏](https://github.com/WeiLabCPU/scCloud/blob/ui-previews/pr-112/abcdef1/poster.png?raw=true)](https://weilabcpu.github.io/scCloud/pr-112/abcdef1/)"));
+assert.ok(!mdPages.includes("preview.webp?raw=true"));
 
 const gitEnv = buildGitAuthEnv("ghs_secret_tok", {{ PATH: "/usr/bin" }});
 assert.equal(gitEnv.GIT_TERMINAL_PROMPT, "0");
