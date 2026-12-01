@@ -105,7 +105,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends ffmpeg fonts-noto-cjk
           npm --prefix harness/.github/ui-preview ci
-          npx --prefix harness/.github/ui-preview playwright install --with-deps chromium
+          npx --prefix harness/.github/ui-preview playwright install --with-deps chromium || command -v google-chrome
 
       - name: Boot 7-container PR stack & warm up real dataset
         env:
