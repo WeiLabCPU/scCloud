@@ -42,6 +42,7 @@ PROTECTED_TEST_PATHS: frozenset[str] = frozenset(
         "tests/test_protected_paths_gate.py",
         "tests/test_static_contracts.py",
         "tests/test_nightly_lessons.py",
+        "tests/test_pr_review_agent.py",
     }
 )
 
@@ -50,6 +51,8 @@ SECRET_ENV_KEYS: tuple[str, ...] = (
     "OPENAI_API_KEY",
     "ANTHROPIC_API_KEY",
 )
+
+ALL_SCRUB_ENV_KEYS: tuple[str, ...] = (*SECRET_ENV_KEYS, "GH_TOKEN", "GITHUB_TOKEN")
 
 PREFERRED_AUTO_MODELS: tuple[str, ...] = (
     "gpt-6-luna",
@@ -175,7 +178,7 @@ def _emit_github_masks(env: Mapping[str, str]) -> None:
     """Register secret values as GitHub Actions log masks before any I/O."""
     if env.get("GITHUB_ACTIONS", "").lower() != "true":
         return
-    for key in SECRET_ENV_KEYS:
+    for key in ALL_SCRUB_ENV_KEYS:
         val = env.get(key, "").strip()
         if val:
             for line in val.splitlines():
@@ -184,10 +187,10 @@ def _emit_github_masks(env: Mapping[str, str]) -> None:
 
 
 def _scrub_secrets(text: str, env: Mapping[str, str] | None = None) -> str:
-    """Remove any configured API key values from diagnostic text."""
+    """Remove any configured API key or GitHub token values from diagnostic text."""
     env = os.environ if env is None else env
     cleaned = text
-    for key in SECRET_ENV_KEYS:
+    for key in ALL_SCRUB_ENV_KEYS:
         val = env.get(key, "").strip()
         if val and len(val) >= 6:
             cleaned = cleaned.replace(val, "***")
@@ -812,6 +815,16 @@ ANTHROPIC_TOOLS: list[dict[str, Any]] = [
     for item in OPENAI_TOOLS
 ]
 
+READ_ONLY_TOOL_NAMES: frozenset[str] = frozenset({"read_file", "search_code"})
+
+READ_ONLY_OPENAI_TOOLS: list[dict[str, Any]] = [
+    item for item in OPENAI_TOOLS if item["function"]["name"] in READ_ONLY_TOOL_NAMES
+]
+
+READ_ONLY_ANTHROPIC_TOOLS: list[dict[str, Any]] = [
+    item for item in ANTHROPIC_TOOLS if item["name"] in READ_ONLY_TOOL_NAMES
+]
+
 
 class ToolExecutor:
     """Scoped tool dispatcher enforcing path safety for the LLM loop."""
@@ -996,6 +1009,8 @@ def _call_llm_turn(
     *,
     use_tools: bool,
     env: Mapping[str, str],
+    openai_tools: list[dict[str, Any]] | None = None,
+    anthropic_tools: list[dict[str, Any]] | None = None,
 ) -> tuple[str, list[dict[str, Any]], Any]:
     """Call OpenAI or Anthropic endpoint cleanly and return (text, tool_calls, raw_msg)."""
     if cfg.provider == "anthropic":
@@ -1013,7 +1028,7 @@ def _call_llm_turn(
             "messages": messages,
         }
         if use_tools:
-            payload["tools"] = ANTHROPIC_TOOLS
+            payload["tools"] = ANTHROPIC_TOOLS if anthropic_tools is None else anthropic_tools
         data = _http_post_json(url, headers, payload, env)
         blocks = data.get("content") or []
         texts = [b.get("text", "") for b in blocks if b.get("type") == "text"]
@@ -1041,7 +1056,7 @@ def _call_llm_turn(
         "stream": True,
     }
     if use_tools:
-        payload["tools"] = OPENAI_TOOLS
+        payload["tools"] = OPENAI_TOOLS if openai_tools is None else openai_tools
         payload["tool_choice"] = "auto"
     data = _http_post_openai_chat(url, headers, payload, env)
     choice = (data.get("choices") or [{}])[0]
