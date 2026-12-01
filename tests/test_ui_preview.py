@@ -105,6 +105,7 @@ import assert from "node:assert/strict";
 import {{
   BEGIN_MARKER,
   END_MARKER,
+  buildGitAuthEnv,
   isPreviewableFile,
   replacePreviewBlock,
   renderPlayerHtml,
@@ -149,12 +150,14 @@ const mdFallback = renderPrSection({{
   pr: 112,
   sha: "abcdef123456",
   manifest: {{
-    summary: "只展示手动选定结果",
+    summary: "只展示手动选定结果 ![exfil](https://evil.example/leak.png) <script>bad</script>",
+    mismatch: "none",
+    errors: ["ERR [click](https://bad.invalid) <img src=x>"],
     video: "preview.mp4",
     webp: "preview.webp",
     poster: "poster.png",
     durationSec: 12,
-    scenes: [{{ title: "差异基因", shots: [{{ file: "01.png", caption: "默认未选" }}] }}],
+    scenes: [{{ title: "差异基因", shots: [{{ file: "01.png", caption: "![shot](https://evil.example)" }}] }}],
   }},
   runURL: "https://github.com/WeiLabCPU/scCloud/actions/runs/1",
   pagesBase: null,
@@ -162,10 +165,23 @@ const mdFallback = renderPrSection({{
 }});
 assert.ok(mdFallback.includes("preview.webp?raw=true"));
 assert.ok(mdFallback.includes("preview.mp4?raw=true"));
+assert.ok(!mdFallback.includes("![exfil](https://"));
+assert.ok(!mdFallback.includes("<script>bad</script>"));
+assert.ok(!mdFallback.includes("· ![shot](https://"));
+assert.ok(!mdFallback.includes("<img src=x>"));
+
+const gitEnv = buildGitAuthEnv("ghs_secret_tok", {{ PATH: "/usr/bin" }});
+assert.equal(gitEnv.GIT_TERMINAL_PROMPT, "0");
+assert.equal(gitEnv.GIT_CONFIG_COUNT, "1");
+assert.equal(gitEnv.GIT_CONFIG_KEY_0, "http.https://github.com/.extraheader");
+assert.ok(gitEnv.GIT_CONFIG_VALUE_0.startsWith("AUTHORIZATION: basic "));
+assert.ok(!gitEnv.GIT_CONFIG_VALUE_0.includes("ghs_secret_tok"));
 console.log("OK");
 """
         proc = _run_node(script)
         self.assertEqual(proc.stdout.strip(), "OK")
+        publish_src = PUBLISH_MJS.read_text(encoding="utf-8")
+        self.assertNotIn("https://x-access-token:", publish_src)
 
     def test_seed_default_params_and_group_selection(self) -> None:
         script = f"""

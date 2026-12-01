@@ -46,6 +46,26 @@ export function replacePreviewBlock(body, inner) {
 export const escapeHtml = (s) =>
   String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
 
+export const sanitizeMarkdownText = (s) =>
+  String(s ?? "")
+    .replace(/[\r\n]+/g, " ")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/([\\`*_{}\[\]()#+.!|>~-])/g, "\\$1");
+
+export function buildGitAuthEnv(token, baseEnv = process.env) {
+  const basic = Buffer.from(`x-access-token:${String(token || "")}`, "utf8").toString("base64");
+  return {
+    ...baseEnv,
+    GIT_TERMINAL_PROMPT: "0",
+    GIT_CONFIG_COUNT: "1",
+    GIT_CONFIG_KEY_0: "http.https://github.com/.extraheader",
+    GIT_CONFIG_VALUE_0: `AUTHORIZATION: basic ${basic}`,
+  };
+}
+
 export function renderPlayerHtml({ repo, pr, sha, manifest }) {
   const shortSha = String(sha || "").slice(0, 7);
   const shots = (manifest?.scenes || []).flatMap((s) =>
@@ -93,10 +113,10 @@ export function renderPrSection({ repo, pr, sha, manifest, runURL, pagesBase, pa
 
   let md = `${heading}\n`;
   if (manifest?.summary) {
-    md += `${manifest.summary}\n\n`;
+    md += `${sanitizeMarkdownText(manifest.summary)}\n\n`;
   }
   if (manifest?.video) {
-    const meta = `<sub><code>${shortSha}</code>${manifest.durationSec ? ` · ${manifest.durationSec}秒` : ""} · [下载高清 MP4](${rawUrl(manifest.video)})${site ? ` · [网页播放器](${site})` : ""}${runURL ? ` · [运行记录](${runURL})` : ""}</sub>\n`;
+    const meta = `<sub><code>${shortSha}</code>${manifest.durationSec ? ` · ${Number(manifest.durationSec)}秒` : ""} · [下载高清 MP4](${rawUrl(manifest.video)})${site ? ` · [网页播放器](${site})` : ""}${runURL ? ` · [运行记录](${runURL})` : ""}</sub>\n`;
     if (site && pagesLive && manifest.poster) {
       md += `[![播放录屏](${rawUrl(manifest.poster)})](${site})\n\n${meta}`;
     } else if (manifest.webp) {
@@ -111,19 +131,22 @@ export function renderPrSection({ repo, pr, sha, manifest, runURL, pagesBase, pa
   if (shots.length) {
     md += "\n<details>\n<summary>关键状态截图（" + shots.length + " 张）</summary>\n\n";
     for (const shot of shots) {
-      md += `- **${shot.scene ? `${shot.scene} · ` : ""}${shot.caption || shot.file}**\n  <img src="${rawUrl(shot.file)}" width="640" alt="${shot.caption || shot.file}">\n`;
+      const label = sanitizeMarkdownText(`${shot.scene ? `${shot.scene} · ` : ""}${shot.caption || shot.file}`);
+      const alt = escapeHtml(shot.caption || shot.file);
+      md += `- **${label}**\n  <img src="${rawUrl(shot.file)}" width="640" alt="${alt}">\n`;
     }
     md += "\n</details>\n";
   }
 
   if (manifest?.mismatch) {
-    md += `\n> **描述与改动差异**：${manifest.mismatch}\n`;
+    md += `\n> **描述与改动差异**：${sanitizeMarkdownText(manifest.mismatch)}\n`;
   }
   if (manifest?.unseen) {
-    md += `\n> **沙箱未覆盖部分**：${manifest.unseen}\n`;
+    md += `\n> **沙箱未覆盖部分**：${sanitizeMarkdownText(manifest.unseen)}\n`;
   }
   if (manifest?.errors?.length) {
-    md += `\n> **实跑/录制告警**：${manifest.errors.slice(0, 3).join("；")}\n`;
+    const safeErrors = manifest.errors.slice(0, 3).map((e) => sanitizeMarkdownText(e)).join("；");
+    md += `\n> **实跑/录制告警**：${safeErrors}\n`;
   }
   return md;
 }
@@ -167,8 +190,12 @@ async function listPrFiles(repo, token, pr) {
   return out;
 }
 
-async function patchPrBlock(repo, token, pr, inner) {
+async function patchPrBlock(repo, token, pr, inner, expectedSha = "") {
   const cur = await ghApi(repo, token, `/repos/${repo}/pulls/${pr}`);
+  if (expectedSha && cur.head?.sha && cur.head.sha !== expectedSha) {
+    console.log(`skipping stale PR #${pr} update (${expectedSha.slice(0, 7)} != ${cur.head.sha.slice(0, 7)})`);
+    return;
+  }
   const next = replacePreviewBlock(cur.body, inner);
   if (next !== (cur.body || "")) {
     await ghApi(repo, token, `/repos/${repo}/pulls/${pr}`, {
@@ -178,13 +205,14 @@ async function patchPrBlock(repo, token, pr, inner) {
   }
 }
 
-function git(args, cwd) {
-  return execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+function git(args, cwd, env = process.env) {
+  return execFileSync("git", args, { cwd, env, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
 }
 
 async function pushMediaOrphan({ repo, token, pr, sha, inDir }) {
   const work = await fs.mkdtemp(path.join(os.tmpdir(), "sccloud-ui-previews-"));
-  const remote = `https://x-access-token:${token}@github.com/${repo}.git`;
+  const remote = `https://github.com/${repo}.git`;
+  const authEnv = buildGitAuthEnv(token);
   git(["init", "-q"], work);
   git(["config", "user.name", "github-actions[bot]"], work);
   git(["config", "user.email", "41898282+github-actions[bot]@users.noreply.github.com"], work);
@@ -197,7 +225,7 @@ async function pushMediaOrphan({ repo, token, pr, sha, inDir }) {
     for (let attempt = 0; attempt < 6; attempt++) {
       let base = "";
       try {
-        git(["fetch", "-q", "--depth=1", remote, PREVIEW_BRANCH], work);
+        git(["fetch", "-q", "--depth=1", remote, PREVIEW_BRANCH], work, authEnv);
         base = git(["rev-parse", "FETCH_HEAD"], work);
         git(["checkout", "-q", "-f", "--detach", "FETCH_HEAD"], work);
       } catch {
@@ -230,10 +258,10 @@ async function pushMediaOrphan({ repo, token, pr, sha, inDir }) {
       git(["add", "-A"], work);
       git(["commit", "-q", "-m", `ui preview for #${pr} at ${shortSha}`], work);
       try {
-        git(["push", "-q", `--force-with-lease=${PREVIEW_BRANCH}:${base}`, remote, `HEAD:refs/heads/${PREVIEW_BRANCH}`], work);
+        git(["push", "-q", `--force-with-lease=${PREVIEW_BRANCH}:${base}`, remote, `HEAD:refs/heads/${PREVIEW_BRANCH}`], work, authEnv);
         return;
-      } catch (err) {
-        console.log(`push race (${err.message.split("\n")[0]}), retrying...`);
+      } catch {
+        console.log(`push race on attempt ${attempt + 1}; retrying...`);
         await new Promise((r) => setTimeout(r, 2000 + Math.random() * 3000));
       }
     }
@@ -302,7 +330,8 @@ async function detectCmd() {
         repo,
         token,
         pr,
-        `---\n### 🎬 界面预览\n\n<sub>⏳ 正在基于真实单细胞样本搭建 7 容器并录制 <code>${p.head.sha.slice(0, 7)}</code>…${runURL ? ` · [运行记录](${runURL})` : ""}</sub>`
+        `---\n### 🎬 界面预览\n\n<sub>⏳ 正在基于真实单细胞样本搭建 7 容器并录制 <code>${p.head.sha.slice(0, 7)}</code>…${runURL ? ` · [运行记录](${runURL})` : ""}</sub>`,
+        p.head.sha
       );
     }
   }
@@ -325,7 +354,12 @@ async function publishCmd() {
   const inDir = process.env.IN_DIR || path.join(os.tmpdir(), "ui-preview-out");
   const recordResult = process.env.RECORD_RESULT || "success";
   const p = await ghApi(repo, token, `/repos/${repo}/pulls/${pr}`);
-  const sha = process.env.HEAD_SHA || p.head.sha;
+  const expectedSha = (process.env.HEAD_SHA || "").trim();
+  const sha = expectedSha || p.head.sha;
+  if (expectedSha && p.head?.sha && p.head.sha !== expectedSha) {
+    console.log(`skipping stale publish for PR #${pr} (${expectedSha.slice(0, 7)} != ${p.head.sha.slice(0, 7)})`);
+    return;
+  }
 
   let manifest = null;
   try {
@@ -346,7 +380,8 @@ async function publishCmd() {
       repo,
       token,
       pr,
-      `---\n### 🎬 界面预览\n\n<sub><code>${sha.slice(0, 7)}</code> · ${why}${runURL ? ` · [运行记录](${runURL})` : ""}</sub>`
+      `---\n### 🎬 界面预览\n\n<sub><code>${sha.slice(0, 7)}</code> · ${why}${runURL ? ` · [运行记录](${runURL})` : ""}</sub>`,
+      sha
     );
     return;
   }
@@ -354,7 +389,7 @@ async function publishCmd() {
   await pushMediaOrphan({ repo, token, pr, sha, inDir });
   const { pagesBase, pagesLive } = await resolvePagesStatus({ repo, token, pr, sha });
   const md = renderPrSection({ repo, pr, sha, manifest, runURL, pagesBase, pagesLive });
-  await patchPrBlock(repo, token, pr, md);
+  await patchPrBlock(repo, token, pr, md, sha);
 }
 
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
