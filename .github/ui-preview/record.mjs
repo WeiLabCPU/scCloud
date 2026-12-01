@@ -231,15 +231,17 @@ export async function callLlmJson(messages, options = {}) {
 }
 
 // Compact DOM outline generator injected inside page.evaluate().
-function outlineInPage() {
+// Keep helpers inline because Playwright serializes only this function body.
+export function outlineInPage() {
   const lines = [];
   const MAX = 420;
   const own = (e) =>
     [...e.childNodes]
       .filter((n) => n.nodeType === 3)
-      .map((n) => n.textContent.trim())
-      .join(" ")
+      .map((n) => n.textContent)
+      .join("")
       .replace(/\s+/g, " ")
+      .trim()
       .slice(0, 70);
   const shown = (e) => {
     const r = e.getBoundingClientRect();
@@ -282,26 +284,216 @@ function outlineInPage() {
   return lines.join("\n");
 }
 
-async function codeContext(diff, srcDir) {
-  if (!srcDir || !diff) return "";
-  const touched = new Set();
+const FRONTEND_SRC_RE = /^frontend\/src\/.+$/;
+const FRONTEND_TEST_RE = /\.(test|spec)\.[jt]sx?$/;
+const CODE_CTX_BUDGET = 28000;
+const HUNK_CTX_BEFORE = 45;
+const HUNK_CTX_AFTER = 55;
+const ANCHOR_LOOKBACK = 220;
+const MAX_IMPORTED_LINES = 140;
+const DECL_ANCHOR_RE =
+  /^(?:export\s+(?:default\s+)?)?(?:async\s+)?function\s+\w+|^(?:export\s+)?const\s+\w+\s*[:=]\s*(?:\(|React\.FC|memo\b)/;
+const UI_ANCHOR_RE = /activeTab\s*===|setActiveTab|role=["']tab["']|<Tabs|TabsTrigger|<h[2-4]\b/;
+const IMPORT_LINE_RE =
+  /^\s*import\s+(?!type\b)(?:(\w+)(?:\s*,\s*\{([^}]+)\})?|\{([^}]+)\})\s+from\s+["']([^"']+)["']/gm;
+const BUSY_TEXT_RE = /计算中|对比计算中|生成中|正在加载|加载 Pipeline 状态中/;
+
+/** Parse unified diff hunks for non-test files under `frontend/src/`. */
+function parseFrontendDiffHunks(diff) {
+  const files = new Map();
+  let current = null;
   for (const line of diff.split("\n")) {
-    const m = /^\+\+\+ b\/(frontend\/src\/.+)$/.exec(line);
-    if (m && !/\.(test|spec)\.[jt]sx?$/.test(m[1])) touched.add(m[1]);
+    const fileMatch = /^\+\+\+ b\/([^\t\r\n]+)/.exec(line);
+    if (fileMatch) {
+      const rel = fileMatch[1];
+      current = FRONTEND_SRC_RE.test(rel) && !FRONTEND_TEST_RE.test(rel) ? rel : null;
+      if (current && !files.has(current)) files.set(current, []);
+      continue;
+    }
+    if (!current) continue;
+    const hunkMatch = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@/.exec(line);
+    if (hunkMatch) {
+      files.get(current).push({
+        start: Number(hunkMatch[1]),
+        count: hunkMatch[2] !== undefined ? Number(hunkMatch[2]) : 1,
+      });
+    }
   }
+  return files;
+}
+
+/** Merge overlapping or near-adjacent `[start, end)` line windows in sorted order. */
+function mergeRanges(ranges) {
+  const sorted = [...ranges].sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  const merged = [];
+  for (const [s, e] of sorted) {
+    if (!merged.length || s > merged[merged.length - 1][1] + 4) {
+      merged.push([s, e]);
+    } else {
+      merged[merged.length - 1][1] = Math.max(merged[merged.length - 1][1], e);
+    }
+  }
+  return merged;
+}
+
+/**
+ * Extract hunk-centered source snippets plus enclosing component declarations
+ * and tab/heading landmark lines within 220 lines above each hunk.
+ */
+function extractHunkRegions(content, hunks) {
+  const lines = content.split("\n");
+  if (!hunks.length) {
+    return lines.slice(0, 120).join("\n");
+  }
+  const windows = mergeRanges(
+    hunks.map(({ start, count }) => [
+      Math.max(0, start - 1 - HUNK_CTX_BEFORE),
+      Math.min(lines.length, start - 1 + Math.max(count, 1) + HUNK_CTX_AFTER),
+    ])
+  );
+  const inWindow = (idx) => windows.some(([s, e]) => idx >= s && idx < e);
+  const chunks = [];
+  for (const [winStart, winEnd] of windows) {
+    const lookFrom = Math.max(0, winStart - ANCHOR_LOOKBACK);
+    let lastDecl = -1;
+    const tabAnchors = [];
+    for (let i = lookFrom; i < winStart; i++) {
+      if (inWindow(i)) continue;
+      const trimmed = lines[i].trim();
+      if (DECL_ANCHOR_RE.test(trimmed)) lastDecl = i;
+      else if (UI_ANCHOR_RE.test(trimmed)) tabAnchors.push(i);
+    }
+    const anchorIndices = [];
+    if (lastDecl >= 0) anchorIndices.push(lastDecl);
+    for (const idx of tabAnchors.slice(-4)) {
+      if (!anchorIndices.includes(idx)) anchorIndices.push(idx);
+    }
+    anchorIndices.sort((a, b) => a - b);
+    const anchorBlock = anchorIndices.map((idx) => `// L${idx + 1}: ${lines[idx].trim()}`).join("\n");
+    const body = `// lines ${winStart + 1}-${winEnd}\n` + lines.slice(winStart, winEnd).join("\n");
+    chunks.push(anchorBlock ? `${anchorBlock}\n${body}` : body);
+  }
+  return chunks.join("\n...\n");
+}
+
+/** Resolve relative (`./`, `../`) or `@/` import paths safely inside `srcDir`. */
+async function resolveLocalImportPath(srcDir, fromRel, spec) {
+  const rootAbs = path.resolve(srcDir);
+  let baseAbs;
+  if (spec.startsWith("@/")) {
+    baseAbs = path.resolve(rootAbs, "frontend/src", spec.slice(2));
+  } else if (spec.startsWith("./") || spec.startsWith("../")) {
+    baseAbs = path.resolve(path.dirname(path.resolve(rootAbs, fromRel)), spec);
+  } else {
+    return null;
+  }
+  if (!baseAbs.startsWith(rootAbs + path.sep)) return null;
+  const candidates = [
+    baseAbs,
+    `${baseAbs}.tsx`,
+    `${baseAbs}.ts`,
+    `${baseAbs}.jsx`,
+    `${baseAbs}.js`,
+    path.join(baseAbs, "index.tsx"),
+    path.join(baseAbs, "index.ts"),
+  ];
+  for (const cand of candidates) {
+    const stat = await fs.stat(cand).catch(() => null);
+    if (stat?.isFile()) {
+      return path.relative(rootAbs, cand).split(path.sep).join("/");
+    }
+  }
+  return null;
+}
+
+/** Resolve local JSX/TS component imports referenced inside extracted `hunkText`. */
+async function collectImportedComponentSnippets(content, srcDir, relFile, hunkText, seenRel) {
+  const header = content.split("\n").slice(0, 160).join("\n");
+  const imports = [];
+  IMPORT_LINE_RE.lastIndex = 0;
+  let m;
+  while ((m = IMPORT_LINE_RE.exec(header)) !== null) {
+    const names = [];
+    if (m[1]) names.push(m[1]);
+    const namedBlock = m[2] || m[3] || "";
+    for (const part of namedBlock.split(",")) {
+      const cleaned = part.trim().replace(/\s+as\s+\w+/, "").trim();
+      const alias = /\s+as\s+(\w+)/.exec(part)?.[1] || cleaned;
+      if (alias) names.push(alias);
+    }
+    imports.push({ spec: m[4], names });
+  }
+  const referenced = imports.filter((imp) =>
+    imp.names.some((name) => new RegExp(`\\b${name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`).test(hunkText))
+  );
+  const snippets = [];
+  for (const imp of referenced) {
+    const resolvedRel = await resolveLocalImportPath(srcDir, relFile, imp.spec);
+    if (!resolvedRel || seenRel.has(resolvedRel)) continue;
+    if (!/\.[jt]sx?$/.test(resolvedRel) || FRONTEND_TEST_RE.test(resolvedRel)) continue;
+    seenRel.add(resolvedRel);
+    const full = path.join(srcDir, resolvedRel);
+    const impContent = await fs.readFile(full, "utf8").catch(() => "");
+    if (!impContent) continue;
+    const impLines = impContent.split("\n");
+    const head = impLines.slice(0, MAX_IMPORTED_LINES).join("\n");
+    const note = impLines.length > MAX_IMPORTED_LINES ? `\n// ... (${impLines.length - MAX_IMPORTED_LINES} more lines)` : "";
+    snippets.push(`=== ${resolvedRel} (imported by ${relFile}) ===\n${head}${note}\n`);
+  }
+  return snippets;
+}
+
+/**
+ * Extract hunk-centered frontend source context plus referenced local component
+ * files so large TSX files expose their actual DOM controls to the planner LLM.
+ */
+export async function extractCodeContext(diff, srcDir) {
+  if (!srcDir || !diff) return "";
+  const touched = parseFrontendDiffHunks(diff);
+  if (!touched.size) return "";
   let out = "";
-  for (const rel of touched) {
+  const seenRel = new Set(touched.keys());
+  const pendingImports = [];
+  for (const [rel, hunks] of touched.entries()) {
     const full = path.join(srcDir, rel);
     const content = await fs.readFile(full, "utf8").catch(() => "");
     if (!content) continue;
-    const snippet = `=== ${rel} ===\n${content.slice(0, 7500)}\n`;
-    if (out.length + snippet.length > 26000) {
+    const regions = extractHunkRegions(content, hunks);
+    const snippet = `=== ${rel} ===\n${regions}\n`;
+    if (out.length + snippet.length > CODE_CTX_BUDGET) {
+      out += "… (cut)\n";
+      return out;
+    }
+    out += snippet;
+    const imported = await collectImportedComponentSnippets(content, srcDir, rel, regions, seenRel);
+    pendingImports.push(...imported);
+  }
+  for (const impSnippet of pendingImports) {
+    if (out.length + impSnippet.length > CODE_CTX_BUDGET) {
       out += "… (cut)\n";
       break;
     }
-    out += snippet;
+    out += impSnippet;
   }
   return out;
+}
+
+/** Wait up to 45s while the page shows async R / API computation indicators. */
+async function waitIdleAfterAction(page) {
+  const deadline = Date.now() + 45000;
+  let sawBusy = false;
+  while (Date.now() < deadline) {
+    const busy = await page
+      .evaluate((src) => new RegExp(src).test(document.body?.innerText || ""), BUSY_TEXT_RE.source)
+      .catch(() => false);
+    if (busy) {
+      sawBusy = true;
+      await sleep(300);
+      continue;
+    }
+    break;
+  }
+  if (sawBusy) await sleep(350);
 }
 
 const GUIDE = `You plan a concise screen recording of scCloud v2, a single-cell RNA-seq web platform rendered in Chromium at ${VIEW.width}x${VIEW.height}.
@@ -366,6 +558,7 @@ export async function recordMain() {
     webp: null,
     poster: null,
     durationSec: 0,
+    repaired: [],
     errors: [],
     leak: false,
     skipped: null,
@@ -537,6 +730,7 @@ export async function recordMain() {
         await sleep(90);
         await page.mouse.up();
         await sleep(750);
+        await waitIdleAfterAction(page);
         break;
       }
       case "hover": {
@@ -678,7 +872,7 @@ export async function recordMain() {
   await inspectCtx.close();
 
   // Phase 2: plan walkthrough scenes with LLM (or explicit PLAN_FILE).
-  const srcCtx = await codeContext(diff, process.env.SRC_DIR);
+  const srcCtx = await extractCodeContext(diff, process.env.SRC_DIR);
   const ask = [
     { role: "system", content: GUIDE },
     {
@@ -738,7 +932,7 @@ export async function recordMain() {
 
     const began = Date.now();
     let at = null;
-    let repairs = 0;
+    let totalRepairs = 0;
     let interactive = false;
     let lead = 0;
 
@@ -757,6 +951,7 @@ export async function recordMain() {
       }
 
       let steps = (s.steps || []).slice(0, 20);
+      let sceneRepairs = 0;
       for (let i = 0; i < steps.length; i++) {
         const step = steps[i];
         if (["click", "hover", "type", "select", "press", "scroll"].includes(step.do)) interactive = true;
@@ -765,26 +960,36 @@ export async function recordMain() {
         } catch (err) {
           if (manifest.leak) break;
           const msg = err.message.split("\n")[0];
-          manifest.errors.push(`${scene.title} · ${step.do} ${step.target || step.name || ""}: ${msg}`);
+          const errLabel = `${scene.title} · ${step.do} ${step.target || step.name || ""}: ${msg}`;
           log("step failed:", msg);
-          if (repairs >= 3 || !resolveLlmConfig().apiKey) continue;
-          repairs++;
-          try {
-            const currentOutline = await page.evaluate(outlineInPage);
-            const fix = await callLlmJson([
-              ...ask,
-              { role: "assistant", content: JSON.stringify(plan) },
-              {
-                role: "user",
-                content: `Step ${i + 1} of "${scene.title}" failed: ${msg}\nCurrent DOM outline:\n${currentOutline}\nReply with JSON {"steps": [...]} for the replacement steps.`,
-              },
-            ]);
-            if (Array.isArray(fix.steps)) {
-              steps = [...steps.slice(0, i + 1), ...fix.steps.slice(0, 15)];
-              log("repaired scene with", fix.steps.length, "replacement steps");
+          let repaired = false;
+          if (sceneRepairs < 4 && totalRepairs < 10 && resolveLlmConfig().apiKey) {
+            sceneRepairs++;
+            totalRepairs++;
+            try {
+              const currentOutline = await page.evaluate(outlineInPage);
+              const fix = await callLlmJson([
+                ...ask,
+                { role: "assistant", content: JSON.stringify(plan) },
+                {
+                  role: "user",
+                  content: `Step ${i + 1} of "${scene.title}" failed: ${msg}\nCurrent DOM outline:\n${currentOutline}\nReply with JSON {"steps": [...]} for the replacement steps.`,
+                },
+              ]);
+              if (Array.isArray(fix.steps) && fix.steps.length > 0) {
+                steps = [...steps.slice(0, i + 1), ...fix.steps.slice(0, 15)];
+                manifest.repaired.push(errLabel);
+                repaired = true;
+                log("repaired scene with", fix.steps.length, "replacement steps");
+              }
+            } catch (err2) {
+              manifest.errors.push(`repair: ${err2.message}`);
             }
-          } catch (err2) {
-            manifest.errors.push(`repair: ${err2.message}`);
+          }
+          if (!repaired) {
+            manifest.errors.push(errLabel);
+            // Abort scene on unrecoverable interactive step so later shots never capture un-clicked views.
+            if (step.do !== "shot") break;
           }
         }
       }

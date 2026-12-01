@@ -101,7 +101,7 @@ export function renderPlayerHtml({ repo, pr, sha, manifest }) {
 `;
 }
 
-export function renderPrSection({ repo, pr, sha, manifest, runURL, pagesBase, pagesLive }) {
+export function renderPrSection({ repo, pr, sha, manifest, runURL, pagesBase }) {
   const shortSha = String(sha || "").slice(0, 7);
   const heading = "---\n### 🎬 界面预览\n";
   const rawBase = `https://github.com/${repo}/blob/${PREVIEW_BRANCH}/pr-${pr}/${shortSha}/`;
@@ -116,13 +116,17 @@ export function renderPrSection({ repo, pr, sha, manifest, runURL, pagesBase, pa
     md += `${sanitizeMarkdownText(manifest.summary)}\n\n`;
   }
   if (manifest?.video) {
-    const meta = `<sub><code>${shortSha}</code>${manifest.durationSec ? ` · ${Number(manifest.durationSec)}秒` : ""} · [下载高清 MP4](${rawUrl(manifest.video)})${site ? ` · [网页播放器](${site})` : ""}${runURL ? ` · [运行记录](${runURL})` : ""}</sub>\n`;
-    if (site && pagesLive && manifest.poster) {
-      md += `[![播放录屏](${rawUrl(manifest.poster)})](${site})\n\n${meta}`;
-    } else if (manifest.webp) {
-      md += `<img src="${rawUrl(manifest.webp)}" width="720" alt="界面预览动图">\n\n${meta}`;
-    } else if (manifest.poster) {
-      md += `<img src="${rawUrl(manifest.poster)}" width="720" alt="界面预览">\n\n${meta}`;
+    const durPart = manifest.durationSec ? `（可暂停、拖动，${Number(manifest.durationSec)}秒）` : "";
+    if (site && manifest.poster) {
+      md += `[![播放录屏](${rawUrl(manifest.poster)})](${site})\n\n`;
+      md += `<sub>▶️ 点图打开高清 MP4 录屏${durPart} · [直接下载 MP4](${rawUrl(manifest.video)})${runURL ? ` · [运行记录](${runURL})` : ""}</sub>\n`;
+    } else {
+      const meta = `<sub><code>${shortSha}</code>${manifest.durationSec ? ` · ${Number(manifest.durationSec)}秒` : ""} · [下载高清 MP4](${rawUrl(manifest.video)})${site ? ` · [网页播放器](${site})` : ""}${runURL ? ` · [运行记录](${runURL})` : ""}</sub>\n`;
+      if (manifest.webp) {
+        md += `<img src="${rawUrl(manifest.webp)}" width="720" alt="界面预览动图">\n\n${meta}`;
+      } else if (manifest.poster) {
+        md += `<img src="${rawUrl(manifest.poster)}" width="720" alt="界面预览">\n\n${meta}`;
+      }
     }
   } else if (shots.length) {
     md += `<img src="${rawUrl(shots[0].file)}" width="720" alt="界面预览">\n\n<sub><code>${shortSha}</code>${runURL ? ` · [运行记录](${runURL})` : ""}</sub>\n`;
@@ -145,8 +149,11 @@ export function renderPrSection({ repo, pr, sha, manifest, runURL, pagesBase, pa
     md += `\n> **沙箱未覆盖部分**：${sanitizeMarkdownText(manifest.unseen)}\n`;
   }
   if (manifest?.errors?.length) {
-    const safeErrors = manifest.errors.slice(0, 3).map((e) => sanitizeMarkdownText(e)).join("；");
-    md += `\n> **实跑/录制告警**：${safeErrors}\n`;
+    const safeErrors = manifest.errors
+      .slice(0, 6)
+      .map((e) => `- ${sanitizeMarkdownText(e)}`)
+      .join("\n");
+    md += `\n<details>\n<summary>⚠️ 实跑/录制告警（${manifest.errors.length}）</summary>\n\n${safeErrors}\n\n</details>\n`;
   }
   return md;
 }

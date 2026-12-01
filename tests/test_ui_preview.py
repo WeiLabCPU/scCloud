@@ -182,6 +182,26 @@ assert.ok(!mdFallback.includes("![exfil](https://"));
 assert.ok(!mdFallback.includes("<script>bad</script>"));
 assert.ok(!mdFallback.includes("· ![shot](https://"));
 assert.ok(!mdFallback.includes("<img src=x>"));
+assert.ok(mdFallback.includes("实跑/录制告警（1）"));
+
+const mdPages = renderPrSection({{
+  repo: "WeiLabCPU/scCloud",
+  pr: 112,
+  sha: "abcdef123456",
+  manifest: {{
+    summary: "MP4 播放器卡片",
+    video: "preview.mp4",
+    webp: "preview.webp",
+    poster: "poster.png",
+    durationSec: 58,
+    scenes: [],
+  }},
+  runURL: "https://github.com/WeiLabCPU/scCloud/actions/runs/1",
+  pagesBase: "https://weilabcpu.github.io/scCloud/",
+  pagesLive: false,
+}});
+assert.ok(mdPages.includes("[![播放录屏](https://github.com/WeiLabCPU/scCloud/blob/ui-previews/pr-112/abcdef1/poster.png?raw=true)](https://weilabcpu.github.io/scCloud/pr-112/abcdef1/)"));
+assert.ok(!mdPages.includes("preview.webp?raw=true"));
 
 const gitEnv = buildGitAuthEnv("ghs_secret_tok", {{ PATH: "/usr/bin" }});
 assert.equal(gitEnv.GIT_TERMINAL_PROMPT, "0");
@@ -307,6 +327,111 @@ console.log("OK");
         self.assertEqual(post["body"].get("model"), "gpt-6-luna")
         self.assertIs(post["body"].get("stream"), True)
         self.assertNotIn("temperature", post["body"])
+
+    def test_extract_code_context_hunks_and_component_imports(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ui-preview-ctx-") as tmp:
+            root = Path(tmp)
+            comp_dir = root / "frontend" / "src" / "app" / "components"
+            comp_dir.mkdir(parents=True)
+
+            rv_lines = [
+                'import MultiSelectDropdown from "./MultiSelectDropdown";',
+                'import UnusedHelper from "./UnusedHelper";',
+                "",
+                "export function ResultViewer({ activeTab }: { activeTab: number }) {",
+            ]
+            while len(rv_lines) < 200:
+                rv_lines.append(f"// filler {len(rv_lines) + 1}")
+            rv_lines.append('const UNRELATED_EARLY_MARKER = "early-noise-marker";')
+            while len(rv_lines) < 1819:
+                rv_lines.append(f"// padding {len(rv_lines) + 1}")
+            rv_lines.append("  {activeTab === 3 && (")
+            while len(rv_lines) < 1851:
+                rv_lines.append(f"// tab3 filler {len(rv_lines) + 1}")
+            rv_lines.extend([
+                '    <MultiSelectDropdown label="Cluster 1" options={[]} selected={[]} />',
+                '    <button type="button">进行分组差异分析</button>',
+                "  )}",
+                "}",
+            ])
+            while len(rv_lines) < 2200:
+                rv_lines.append(f"// tail {len(rv_lines) + 1}")
+            (comp_dir / "ResultViewer.tsx").write_text("\n".join(rv_lines), encoding="utf-8")
+
+            ms_lines = [
+                "export default function MultiSelectDropdown() {",
+                '  return <button type="button">请选择分组</button>;',
+                "}",
+            ] + [f"// extra line {i}" for i in range(160)]
+            (comp_dir / "MultiSelectDropdown.tsx").write_text("\n".join(ms_lines), encoding="utf-8")
+            (comp_dir / "UnusedHelper.tsx").write_text('export const UNUSED = "should-not-inline";\n', encoding="utf-8")
+
+            diff_text = "\n".join([
+                "diff --git a/frontend/src/app/components/ResultViewer.tsx b/frontend/src/app/components/ResultViewer.tsx",
+                "--- a/frontend/src/app/components/ResultViewer.tsx",
+                "+++ b/frontend/src/app/components/ResultViewer.tsx",
+                "@@ -1850,4 +1850,6 @@",
+                '+    <MultiSelectDropdown label="Cluster 1" options={[]} selected={[]} />',
+            ])
+
+            script = f"""
+import assert from "node:assert/strict";
+import {{ extractCodeContext, outlineInPage }} from {json.dumps(RECORD_MJS.resolve().as_uri())};
+
+const mkEl = (tagName, {{ childNodes = [], children = [] }} = {{}}) => ({{
+  tagName,
+  id: "",
+  classList: [],
+  attributes: [],
+  childNodes,
+  children,
+  scrollHeight: 36,
+  clientHeight: 36,
+  hasAttribute: () => false,
+  getAttribute: () => null,
+  getBoundingClientRect: () => ({{ width: 180, height: 36, top: 20, bottom: 56 }}),
+}});
+const stepLabel = mkEl("DIV", {{
+  childNodes: [
+    {{ nodeType: 3, textContent: "4" }},
+    {{ nodeType: 3, textContent: ". " }},
+    {{ nodeType: 3, textContent: "差异基因" }},
+  ],
+}});
+const stepButton = mkEl("BUTTON", {{ children: [stepLabel] }});
+const body = mkEl("BODY", {{ children: [stepButton] }});
+const prevWindow = globalThis.window;
+const prevDocument = globalThis.document;
+globalThis.window = {{
+  innerHeight: 800,
+  getComputedStyle: () => ({{ visibility: "visible", display: "block", opacity: "1", overflowY: "visible" }}),
+}};
+globalThis.document = {{ body }};
+let outline = "";
+try {{
+  outline = outlineInPage();
+}} finally {{
+  if (prevWindow === undefined) delete globalThis.window;
+  else globalThis.window = prevWindow;
+  if (prevDocument === undefined) delete globalThis.document;
+  else globalThis.document = prevDocument;
+}}
+assert.ok(outline.includes('div "4. 差异基因"'), `unexpected outline: ${{outline}}`);
+assert.ok(!outline.includes("4 . 差异基因"), "outline inserted space between adjacent text nodes");
+
+const ctx = await extractCodeContext({json.dumps(diff_text)}, {json.dumps(str(root))});
+assert.ok(ctx.includes("进行分组差异分析"), "missing hunk body");
+assert.ok(ctx.includes("activeTab === 3"), "missing tab anchor within 220 lines above hunk");
+assert.ok(ctx.includes("MultiSelectDropdown.tsx (imported by frontend/src/app/components/ResultViewer.tsx)"), "missing imported component");
+assert.ok(ctx.includes("请选择分组"), "missing imported component DOM control");
+assert.ok(ctx.includes("more lines"), "imported component should be capped at 140 lines");
+assert.ok(!ctx.includes("extra line 150"), "imported component exceeded 140-line cap");
+assert.ok(!ctx.includes("early-noise-marker"), "unrelated early file lines leaked into hunk context");
+assert.ok(!ctx.includes("should-not-inline"), "unreferenced import should not be inlined");
+console.log("OK");
+"""
+            proc = _run_node(script)
+            self.assertEqual(proc.stdout.strip(), "OK")
 
 
 class UiPreviewRunScriptTest(unittest.TestCase):
