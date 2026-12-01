@@ -492,9 +492,53 @@ def run_pr_review(
                     {"role": "tool", "tool_call_id": call["id"], "content": result}
                 )
     else:
-        raise RuntimeError(
-            f"PR review agent did not produce a final comment within {max_turns} turns."
+        synthesis_prompt = (
+            "Tool inspection budget reached. Do not call any more tools; using the PR diff "
+            "and all repository context gathered above, output ONLY the final PR review Markdown "
+            "following the exact Response Format."
         )
+        if (
+            active_cfg.provider == "anthropic"
+            and messages
+            and messages[-1].get("role") == "user"
+            and isinstance(messages[-1].get("content"), list)
+        ):
+            messages[-1]["content"].append({"type": "text", "text": synthesis_prompt})
+        else:
+            messages.append({"role": "user", "content": synthesis_prompt})
+        print(
+            f"[pr-review] turn=final-synthesis model={active_cfg.model} (tool_choice=none)",
+            flush=True,
+        )
+        try:
+            text, _calls, _raw = _call_llm_turn(
+                active_cfg,
+                system_prompt,
+                messages,
+                use_tools=use_tools,
+                force_text=True,
+                env=env,
+                openai_tools=READ_ONLY_OPENAI_TOOLS,
+                anthropic_tools=READ_ONLY_ANTHROPIC_TOOLS,
+            )
+        except RuntimeError as exc:
+            msg_lower = str(exc).lower()
+            if use_tools and any(
+                tok in msg_lower for tok in ("tool_choice", "400", "422", "none")
+            ):
+                text, _calls, _raw = _call_llm_turn(
+                    active_cfg,
+                    system_prompt,
+                    messages,
+                    use_tools=False,
+                    force_text=False,
+                    env=env,
+                    openai_tools=READ_ONLY_OPENAI_TOOLS,
+                    anthropic_tools=READ_ONLY_ANTHROPIC_TOOLS,
+                )
+            else:
+                raise
+        raw_final_text = text
 
     scrubbed_text = _scrub_secrets(raw_final_text, env).strip()
     if not scrubbed_text:
