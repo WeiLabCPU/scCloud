@@ -20,6 +20,7 @@ jobs:
   # Trusted control-plane job: runs ONLY main branch code to inspect changed paths,
   # post a placeholder block on the PR description, and pass the target commit SHA.
   detect:
+    if: github.event.action != 'labeled' || github.event.label.name == 'ui-preview'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -41,7 +42,7 @@ jobs:
       - name: Detect previewable changes & initialize PR marker
         id: detect
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           EVENT_NAME: ${{ github.event_name }}
           EVENT_ACTION: ${{ github.event.action || '' }}
@@ -63,13 +64,10 @@ jobs:
   # Trusted harness scripts still come from default_branch so PRs cannot alter leak checks.
   record:
     needs: detect
-    if: >-
-      needs.detect.outputs.run == 'true'
-      && !(github.event_name == 'pull_request_target'
-           && github.event.action == 'labeled'
-           && github.event.label.name != 'ui-preview')
+    if: needs.detect.outputs.run == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 35
+    environment: ui-preview
     permissions:
       contents: read
     steps:
@@ -87,6 +85,7 @@ jobs:
           ref: ${{ needs.detect.outputs.sha }}
           path: pr
           persist-credentials: false
+          allow-unsafe-pr-checkout: true
 
       - name: Download PR metadata
         uses: actions/download-artifact@v4
@@ -97,7 +96,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: "20"
+          node-version: "22"
           cache: npm
           cache-dependency-path: harness/.github/ui-preview/package-lock.json
 
@@ -119,7 +118,6 @@ jobs:
           LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
           LLM_BASE_URL: ${{ vars.LLM_BASE_URL || 'https://opencode.ai/zen/go/v1' }}
           LLM_MODEL: ${{ vars.LLM_MODEL || '' }}
-          SECRETS: ${{ toJSON(secrets) }}
         run: sh harness/.github/ui-preview/run.sh
 
       - name: Upload preview media artifact
@@ -134,13 +132,7 @@ jobs:
   # Trusted publisher job: runs ONLY main branch code and never touches PR code.
   publish:
     needs: [detect, record]
-    if: >-
-      always()
-      && needs.detect.outputs.run == 'true'
-      && needs.record.result != 'skipped'
-      && !(github.event_name == 'pull_request_target'
-           && github.event.action == 'labeled'
-           && github.event.label.name != 'ui-preview')
+    if: always() && needs.detect.outputs.run == 'true' && needs.record.result != 'skipped'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -163,7 +155,7 @@ jobs:
 
       - name: Publish preview media & update PR description
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           PR_NUMBER: ${{ needs.detect.outputs.pr }}
           HEAD_SHA: ${{ needs.detect.outputs.sha }}

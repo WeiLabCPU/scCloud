@@ -77,6 +77,8 @@ class UiPreviewWorkflowContractTest(unittest.TestCase):
             {"contents": "read"},
             "record job must hold ONLY contents: read (zero repo/PR write permissions)",
         )
+        self.assertEqual(record_job.get("environment"), "ui-preview")
+        self.assertNotIn("toJSON(secrets)", raw_text)
         record_checkouts = [s for s in record_job["steps"] if s.get("uses", "").startswith("actions/checkout@")]
         self.assertEqual(len(record_checkouts), 2)
         self.assertEqual(record_checkouts[0]["with"].get("path"), "harness")
@@ -85,6 +87,7 @@ class UiPreviewWorkflowContractTest(unittest.TestCase):
         self.assertEqual(record_checkouts[1]["with"].get("path"), "pr")
         self.assertEqual(record_checkouts[1]["with"].get("ref"), "${{ needs.detect.outputs.sha }}")
         self.assertIs(record_checkouts[1]["with"].get("persist-credentials"), False)
+        self.assertIs(record_checkouts[1]["with"].get("allow-unsafe-pr-checkout"), True)
 
         # Untrusted PR metadata must NEVER be interpolated directly into run: scripts.
         for job_name, job_cfg in jobs.items():
