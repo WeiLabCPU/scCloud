@@ -11,7 +11,7 @@ on:
         type: string
 
 concurrency:
-  group: ui-preview-${{ github.event.pull_request.number || inputs.pr }}
+  group: ui-preview-${{ (github.event.action == 'labeled' && github.event.label.name != 'ui-preview') && format('noop-{0}', github.run_id) || github.event.pull_request.number || inputs.pr }}
   cancel-in-progress: true
 
 permissions: {}
@@ -105,7 +105,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends ffmpeg fonts-noto-cjk
           npm --prefix harness/.github/ui-preview ci
-          npx --prefix harness/.github/ui-preview playwright install --with-deps chromium
+          npx --prefix harness/.github/ui-preview playwright install --with-deps chromium || command -v google-chrome
 
       - name: Boot 7-container PR stack & warm up real dataset
         env:

@@ -381,7 +381,9 @@ export async function recordMain() {
   });
 
   await fs.mkdir(OUT, { recursive: true });
-  const browser = await chromium.launch({ headless: true });
+  const browser = await chromium.launch({ headless: true }).catch(() =>
+    chromium.launch({ headless: true, channel: "chrome" })
+  );
 
   const urlFor = (where) => {
     const rel = VIEWS[where] || VIEWS.analysis;
