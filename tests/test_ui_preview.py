@@ -163,9 +163,12 @@ const html = renderPlayerHtml({{
     scenes: [{{ title: "差异基因<b>场景</b>", shots: [{{ file: "01.png", caption: "测试<svg>" }}] }}],
   }},
 }});
-assert.ok(!html.includes("<script>alert(1)"));
-assert.ok(html.includes("&lt;script&gt;alert(1)&lt;/script&gt;"));
+assert.ok(html.includes('<p class="meta">commit abcdef1 · <a href="https://github.com/WeiLabCPU/scCloud/pull/112">返回 PR</a></p>'));
+assert.ok(!html.includes("alert(1)"));
+assert.ok(!html.includes("红线为鼠标轨迹"));
+assert.ok(html.includes('poster="poster.png"></video></figure>'));
 assert.ok(html.includes("&lt;img src=x onerror=alert(2)&gt;"));
+assert.ok(html.includes("差异基因&lt;b&gt;场景&lt;/b&gt; · 测试&lt;svg&gt;"));
 
 const mdFallback = renderPrSection({{
   repo: "WeiLabCPU/scCloud",
