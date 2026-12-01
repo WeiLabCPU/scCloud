@@ -77,6 +77,8 @@ class UiPreviewWorkflowContractTest(unittest.TestCase):
             {"contents": "read"},
             "record job must hold ONLY contents: read (zero repo/PR write permissions)",
         )
+        self.assertEqual(record_job.get("environment"), "ui-preview")
+        self.assertNotIn("toJSON(secrets)", raw_text)
         record_checkouts = [s for s in record_job["steps"] if s.get("uses", "").startswith("actions/checkout@")]
         self.assertEqual(len(record_checkouts), 2)
         self.assertEqual(record_checkouts[0]["with"].get("path"), "harness")
@@ -85,8 +87,10 @@ class UiPreviewWorkflowContractTest(unittest.TestCase):
         self.assertEqual(record_checkouts[1]["with"].get("path"), "pr")
         self.assertEqual(record_checkouts[1]["with"].get("ref"), "${{ needs.detect.outputs.sha }}")
         self.assertIs(record_checkouts[1]["with"].get("persist-credentials"), False)
+        self.assertIs(record_checkouts[1]["with"].get("allow-unsafe-pr-checkout"), True)
 
-        # Untrusted PR metadata must NEVER be interpolated directly into run: scripts.
+        # Untrusted PR metadata must NEVER be interpolated directly into run: scripts,
+        # and secrets.* inside record must ONLY be passed to trusted record.mjs (not run.sh).
         for job_name, job_cfg in jobs.items():
             for step in job_cfg.get("steps", []):
                 run_body = step.get("run", "")
@@ -95,6 +99,14 @@ class UiPreviewWorkflowContractTest(unittest.TestCase):
                         re.search(r"\$\{\{\s*github\.event\.pull_request\.", run_body),
                         f"unsafe pull_request interpolation inside {job_name} run script",
                     )
+                if job_name == "record":
+                    env_vals = " ".join(str(v) for v in (step.get("env") or {}).values())
+                    if "secrets." in env_vals:
+                        self.assertEqual(
+                            run_body.strip(),
+                            "node harness/.github/ui-preview/record.mjs",
+                            "only trusted record.mjs may receive secrets in record job",
+                        )
 
 
 @unittest.skipUnless(shutil.which("node") is not None, "Node.js required for ui-preview JS helpers")
