@@ -503,7 +503,7 @@ export function buildRepairPrompt({ sceneTitle, errorMessage, remainingSteps, cu
     `Error on first step above: ${errorMessage}\n` +
     `Current DOM outline:\n${currentOutline}\n` +
     `Reply with JSON {"steps": [...]} covering from this point to the end of the scene, ` +
-    `fixing the failed step while preserving any remaining "shot" steps.`
+    `fixing the failed step while preserving any remaining "shot" steps, keeping captions neutral (what is done or looked at, never claiming the outcome).`
   );
 }
 
@@ -526,7 +526,7 @@ export function mergeRepairedSteps(executedSteps, remainingAfterFailed, replacem
   return [...executedSteps, ...safeReplacement, ...trailingShots];
 }
 
-const GUIDE = `You plan a concise screen recording of scCloud v2, a single-cell RNA-seq web platform rendered in Chromium at ${VIEW.width}x${VIEW.height}.
+export const GUIDE = `You plan a concise screen recording of scCloud v2, a single-cell RNA-seq web platform rendered in Chromium at ${VIEW.width}x${VIEW.height}.
 The app is running live inside a 7-container stack against real data seeded by seed.mjs:
 - Logged in as admin ("PBMC 免疫亚群演示分析", built from r-engine/data/datasets/demo-test-subset/demo_subset.rds: 1,000 human PBMC cells across 2 samples).
 - Real Phase 1 (QC -> Normalize -> Reduce -> Cluster -> Annotate) and Phase 2 (Differential Markers) finished on the live R engine, so UMAP plots, cluster tables, cell annotations, and markers charts are real computed outputs.
@@ -546,15 +546,16 @@ Rules:
 2. Use CSS selectors matching the live outlines (or elements revealed after clicking a step/tab/button). Custom dropdowns (MultiSelectDropdown) render a trigger <button> and <button> option items when opened (never <input type="checkbox">). Never click anything matching /退出|登出|删除|清空|注销/.
 3. Keep it focused: 1-3 scenes, <= 12 steps per scene. Take "shot" at key states before and after interactions; consecutive scenes with the same "start" stay in the live SPA page without reloading so in-memory React/session state persists.
 4. For PipelineView changes (e.g. markers, enrich, annotate, plots), start at "analysis" and click the matching left sidebar step first!
-5. Reply with JSON only:
+5. Captions and scene titles say only what action is being taken or what area to look at (e.g. "首次打开「单簇特征分布图」标签页", "点击「生成表达特征图」后的结果区"), never what the result is or should be — the reviewer judges correctness from the picture, and the sandbox may differ from what you expect; never name anything the diff does not add.
+6. Reply with JSON only:
 {
   "ui_change": true,
-  "summary": "1-2 Chinese sentences summarizing the UI/pipeline changes verified",
+  "summary": "1-2 Chinese sentences on what the diff changes in the UI (never claim it is verified)",
   "mismatch": "",
   "unseen": "",
   "scenes": [
     {
-      "title": "short Chinese scene title",
+      "title": "short neutral Chinese scene title (where/action, never outcome)",
       "start": "analysis",
       "steps": [
         { "do": "click", "target": "button", "text": "差异基因", "caption": "切换到差异基因步骤" },
@@ -563,7 +564,7 @@ Rules:
         { "do": "select", "target": "select", "value": "...", "caption": "..." },
         { "do": "scroll", "to": "...", "caption": "..." },
         { "do": "wait", "ms": 800 },
-        { "do": "shot", "name": "kebab-case-name", "caption": "Chinese description", "target": "optional css selector" }
+        { "do": "shot", "name": "kebab-case-name", "caption": "Chinese: what action was taken or what area to look at (never claim the expected outcome)", "target": "optional css selector" }
       ]
     }
   ]

@@ -448,7 +448,10 @@ console.log("OK");
     def test_repair_prompt_and_merge_preserves_trailing_shots(self) -> None:
         script = f"""
 import assert from "node:assert/strict";
-import {{ buildRepairPrompt, mergeRepairedSteps }} from {json.dumps(RECORD_MJS.resolve().as_uri())};
+import {{ GUIDE, buildRepairPrompt, mergeRepairedSteps }} from {json.dumps(RECORD_MJS.resolve().as_uri())};
+
+assert.ok(GUIDE.includes("never what the result is or should be"), "GUIDE missing neutral caption rule");
+assert.ok(!GUIDE.includes("changes verified"), "GUIDE should not encourage claiming changes are verified");
 
 const remaining = [
   {{ do: "click", target: "input[type=checkbox]" }},
@@ -463,6 +466,7 @@ const prompt = buildRepairPrompt({{
 }});
 assert.ok(prompt.includes("single-cluster-generated"), "repair prompt omitted remaining shot");
 assert.ok(prompt.includes("nothing visible matches input[type=checkbox]"), "repair prompt omitted errorMessage");
+assert.ok(prompt.includes("never claiming the outcome"), "repair prompt omitted neutral caption reminder");
 
 const executed = [{{ do: "click", target: "button", text: "差异基因" }}];
 const remainingAfterFailed = remaining.slice(1);
