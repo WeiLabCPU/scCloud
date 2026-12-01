@@ -1,0 +1,25 @@
+# scCloud PR 界面与端到端实跑预览（UI Preview）
+
+本目录实现与 `yetone/magpie` / `cangiolo/yuejuba-miniprogram` 对齐的三段式隔离 PR 界面实跑与录屏预览系统，使审阅者在审查前端或分析链路 PR 时，能直接看到「PR 真实编译的 7 容器 + 内置单细胞数据集实跑结果 + Playwright 2x 动态走查视频与关键状态截图」。
+
+## 三 Job 物理隔离架构
+
+1. **`detect`（受信任主干，写 PR 占位标记）**
+   - 仅检出 `main` 分支的 `.github/ui-preview/`；
+   - 命中前端代码（`frontend/src/**`、`frontend/public/**` 等）、`nginx/`、`.github/ui-preview/`，或手动打上 **`ui-preview` 标签** / 通过 `workflow_dispatch` 指定 PR 号时触发；
+   - 在 PR 描述底部写入/更新固定标记块 `<!-- sccloud-ui-preview:begin --> ... <!-- sccloud-ui-preview:end -->` 并上传 `pr-info` 工件。
+2. **`record`（隔离沙箱，`permissions: { contents: read }`，零仓库写权限）**
+   - `run.sh`、`seed.mjs`、`record.mjs` 与 `cursor.js` 仍从受信任 `main` 检出，防止恶意 Fork PR 篡改防泄密熔断逻辑；
+   - PR 代码在独立临时目录编译并拉起完整 7 容器栈（`127.0.0.1:18080`）：若 Diff 涉及 `frontend/` 则现场 `docker build` PR 前端镜像，若涉及 `backend/` 则现场 `docker build` PR 后端镜像，R 脚本变更通过 Compose bind-mount 即时生效；
+   - [`seed.mjs`](./seed.mjs) 登录 `admin`，创建演示项目并将内置 [`demo_subset.rds`](../../r-engine/data/datasets/demo-test-subset/demo_subset.rds)（1,000 个细胞）按真实分片上传 + R 引擎解析 + 全流程 Phase 1（质控、标准化、PCA/Harmony/UMAP 聚类、细胞注释）与 Phase 2（`markers` 差异基因）完整跑通；
+   - [`record.mjs`](./record.mjs) 调用通用 `LLM_BASE_URL` + `LLM_API_KEY`（携带 `x-opencode-session` 路由头）结合 `pr.diff` 与真实页面 DOM 大纲动态编排操作步骤，使用 Chromium 2x + 红色鼠标轨迹/点击波纹 + 中文步骤字幕录制高清 MP4、WebP 动图与分步截图；任意截图前及操作后运行 `checkLeak()` 屏幕防泄密熔断扫描，发现密钥立即中止并清空所有产物。
+3. **`publish`（受信任主干，绝不执行 PR 代码）**
+   - 将产物及静态播放器页面以 `--orphan` 孤儿提交方式推送到 `ui-previews` 分支，并自动清理已关闭 PR 的旧目录；
+   - 更新 PR 描述底部标记块，展示摘要、实跑/录制告警（如有）、网页播放器链接、MP4 下载以及分步高清截图。
+
+## 手动触发与排查
+
+- 为任意 PR（包括非前端/R/后端 PR）触发实跑预览：
+  - 给 PR 添加标签 `ui-preview`；或
+  - 运行 `gh workflow run ui-preview.yml -R WeiLabCPU/scCloud -f pr=<PR号>`。
+- 回归与契约测试：由 [`tests/test_ui_preview.py`](../../tests/test_ui_preview.py) 与 [`tests/test_static_contracts.py`](../../tests/test_static_contracts.py) 覆盖。

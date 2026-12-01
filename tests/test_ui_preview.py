@@ -1,0 +1,297 @@
+"""Contract and unit tests for the 3-stage PR UI preview pipeline."""
+
+from __future__ import annotations
+
+import base64
+import json
+import os
+import re
+import shutil
+import stat
+import subprocess
+import tempfile
+import threading
+import unittest
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+from urllib.parse import urlparse
+
+import yaml
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "ui-preview.yml"
+UI_PREVIEW_DIR = REPO_ROOT / ".github" / "ui-preview"
+PUBLISH_MJS = UI_PREVIEW_DIR / "publish.mjs"
+RECORD_MJS = UI_PREVIEW_DIR / "record.mjs"
+SEED_MJS = UI_PREVIEW_DIR / "seed.mjs"
+RUN_SH = UI_PREVIEW_DIR / "run.sh"
+
+
+def _run_node(script: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+    merged_env = os.environ.copy()
+    if env:
+        merged_env.update(env)
+    return subprocess.run(
+        ["node", "--input-type=module", "-e", script],
+        cwd=str(REPO_ROOT),
+        env=merged_env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+
+
+class UiPreviewWorkflowContractTest(unittest.TestCase):
+    def test_workflow_three_job_isolation_and_no_shell_interpolation(self) -> None:
+        raw_text = WORKFLOW_PATH.read_text(encoding="utf-8")
+        workflow = yaml.safe_load(raw_text)
+        triggers = workflow.get("on", workflow.get(True))
+        self.assertIn("pull_request_target", triggers)
+        self.assertIn("workflow_dispatch", triggers)
+        self.assertEqual(workflow.get("permissions"), {})
+
+        jobs = workflow.get("jobs", {})
+        self.assertEqual(set(jobs.keys()), {"detect", "record", "publish"})
+
+        detect_steps = jobs["detect"]["steps"]
+        publish_steps = jobs["publish"]["steps"]
+        for job_name, steps in (("detect", detect_steps), ("publish", publish_steps)):
+            for step in steps:
+                uses = step.get("uses", "")
+                if uses.startswith("actions/checkout@"):
+                    with_cfg = step.get("with", {})
+                    self.assertIn(
+                        "default_branch",
+                        str(with_cfg.get("ref", "")),
+                        f"{job_name} checkout must pin trusted default_branch",
+                    )
+                    self.assertIs(
+                        with_cfg.get("persist-credentials"),
+                        False,
+                        f"{job_name} checkout must set persist-credentials: false",
+                    )
+
+        record_job = jobs["record"]
+        self.assertEqual(
+            record_job.get("permissions"),
+            {"contents": "read"},
+            "record job must hold ONLY contents: read (zero repo/PR write permissions)",
+        )
+        record_checkouts = [s for s in record_job["steps"] if s.get("uses", "").startswith("actions/checkout@")]
+        self.assertEqual(len(record_checkouts), 2)
+        self.assertEqual(record_checkouts[0]["with"].get("path"), "harness")
+        self.assertIn("default_branch", str(record_checkouts[0]["with"].get("ref", "")))
+        self.assertIs(record_checkouts[0]["with"].get("persist-credentials"), False)
+        self.assertEqual(record_checkouts[1]["with"].get("path"), "pr")
+        self.assertEqual(record_checkouts[1]["with"].get("ref"), "${{ needs.detect.outputs.sha }}")
+        self.assertIs(record_checkouts[1]["with"].get("persist-credentials"), False)
+
+        # Untrusted PR metadata must NEVER be interpolated directly into run: scripts.
+        for job_name, job_cfg in jobs.items():
+            for step in job_cfg.get("steps", []):
+                run_body = step.get("run", "")
+                if run_body:
+                    self.assertIsNone(
+                        re.search(r"\$\{\{\s*github\.event\.pull_request\.", run_body),
+                        f"unsafe pull_request interpolation inside {job_name} run script",
+                    )
+
+
+@unittest.skipUnless(shutil.which("node") is not None, "Node.js required for ui-preview JS helpers")
+class UiPreviewNodeHelpersTest(unittest.TestCase):
+    def test_publish_helpers_detect_and_xss_escape(self) -> None:
+        script = f"""
+import assert from "node:assert/strict";
+import {{
+  BEGIN_MARKER,
+  END_MARKER,
+  isPreviewableFile,
+  replacePreviewBlock,
+  renderPlayerHtml,
+  renderPrSection,
+}} from {json.dumps(PUBLISH_MJS.resolve().as_uri())};
+
+assert.equal(isPreviewableFile("frontend/src/app/dashboard/analysis/page.tsx"), true);
+assert.equal(isPreviewableFile("nginx/nginx.bridge.conf"), true);
+assert.equal(isPreviewableFile(".github/ui-preview/record.mjs"), true);
+assert.equal(isPreviewableFile("frontend/src/app/lib/foo.test.ts"), false);
+assert.equal(isPreviewableFile("docs/code-standards.md"), false);
+assert.equal(isPreviewableFile("backend/app/main.py"), false);
+
+const appended = replacePreviewBlock("PR 说明原文\\n", "内容A");
+assert.ok(appended.startsWith("PR 说明原文\\n\\n" + BEGIN_MARKER));
+assert.ok(appended.includes("内容A"));
+assert.ok(appended.endsWith(END_MARKER));
+
+const updated = replacePreviewBlock("前言\\n" + appended + "\\n尾部", "内容B");
+assert.ok(!updated.includes("内容A"));
+assert.ok(updated.includes("内容B"));
+assert.ok(updated.endsWith("尾部"));
+
+const html = renderPlayerHtml({{
+  repo: "WeiLabCPU/scCloud",
+  pr: 112,
+  sha: "abcdef123456",
+  manifest: {{
+    summary: "<script>alert(1)</script>",
+    errors: ["<img src=x onerror=alert(2)>"],
+    video: "preview.mp4",
+    poster: "poster.png",
+    scenes: [{{ title: "差异基因<b>场景</b>", shots: [{{ file: "01.png", caption: "测试<svg>" }}] }}],
+  }},
+}});
+assert.ok(!html.includes("<script>alert(1)"));
+assert.ok(html.includes("&lt;script&gt;alert(1)&lt;/script&gt;"));
+assert.ok(html.includes("&lt;img src=x onerror=alert(2)&gt;"));
+
+const mdFallback = renderPrSection({{
+  repo: "WeiLabCPU/scCloud",
+  pr: 112,
+  sha: "abcdef123456",
+  manifest: {{
+    summary: "只展示手动选定结果",
+    video: "preview.mp4",
+    webp: "preview.webp",
+    poster: "poster.png",
+    durationSec: 12,
+    scenes: [{{ title: "差异基因", shots: [{{ file: "01.png", caption: "默认未选" }}] }}],
+  }},
+  runURL: "https://github.com/WeiLabCPU/scCloud/actions/runs/1",
+  pagesBase: null,
+  pagesLive: false,
+}});
+assert.ok(mdFallback.includes("preview.webp?raw=true"));
+assert.ok(mdFallback.includes("preview.mp4?raw=true"));
+console.log("OK");
+"""
+        proc = _run_node(script)
+        self.assertEqual(proc.stdout.strip(), "OK")
+
+    def test_seed_default_params_and_group_selection(self) -> None:
+        script = f"""
+import assert from "node:assert/strict";
+import {{ chooseDefaultGroupColumn, buildDefaultPipelineParams }} from {json.dumps(SEED_MJS.resolve().as_uri())};
+
+assert.equal(chooseDefaultGroupColumn(["nCount_RNA", "percent.mt", "orig.ident", "Sample"]), "Sample");
+assert.equal(chooseDefaultGroupColumn(["nCount_RNA", "CellType"]), "CellType");
+assert.equal(chooseDefaultGroupColumn([]), "Sample");
+
+const p = buildDefaultPipelineParams({{ rdsFilePath: "/data/projects/demo.rds", groupBy: "Sample" }});
+assert.equal(p.qc.rds_file_path, "/data/projects/demo.rds");
+assert.equal(p.reduce.group_by, "Sample");
+assert.deepEqual(p.enabled_steps, ["markers"]);
+console.log("OK");
+"""
+        proc = _run_node(script)
+        self.assertEqual(proc.stdout.strip(), "OK")
+
+    def test_record_llm_client_protocol_headers_sse_and_leak_guard(self) -> None:
+        captured: list[dict] = []
+
+        class MockLlmHandler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                if urlparse(self.path).path.endswith("/models"):
+                    captured.append({"method": "GET", "path": self.path, "headers": dict(self.headers)})
+                    payload = json.dumps({"data": [{"id": "minimax-m2.7"}, {"id": "gpt-6-luna"}]}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(payload)
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length).decode("utf-8"))
+                captured.append({"method": "POST", "path": self.path, "headers": dict(self.headers), "body": body})
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                chunks = [
+                    'data: {"choices":[{"delta":{"reasoning_content":"thinking..."}}]}\n\n',
+                    'data: {"choices":[{"delta":{"content":"```json\\n{\\"ui_change\\":true,"}}]}\n\n',
+                    'data: {"choices":[{"delta":{"content":"\\"summary\\":\\"验证完成\\",\\"scenes\\":[]}\\n```"}}]}\n\n',
+                    "data: [DONE]\n\n",
+                ]
+                for chunk in chunks:
+                    self.wfile.write(chunk.encode("utf-8"))
+
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+        server = HTTPServer(("127.0.0.1", 0), MockLlmHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            base_url = f"http://127.0.0.1:{server.server_port}/zen/go/v1"
+            secret = "sk-test-secret-9876543210-zyx"
+            b64_secret = base64.b64encode(secret.encode("utf-8")).decode("utf-8")
+            script = f"""
+import assert from "node:assert/strict";
+import {{
+  callLlmJson,
+  buildSecretNeedles,
+  scanTextForSecrets,
+  resolveLlmConfig,
+}} from {json.dumps(RECORD_MJS.resolve().as_uri())};
+
+const cfg = resolveLlmConfig({{ LLM_API_KEY: {json.dumps(secret)}, LLM_BASE_URL: {json.dumps(base_url)} }});
+assert.equal(cfg.baseUrl, {json.dumps(base_url)});
+
+const result = await callLlmJson([{{ role: "user", content: "plan" }}], {{ config: cfg, sessionId: "sess-uuid-001" }});
+assert.equal(result.ui_change, true);
+assert.equal(result.summary, "验证完成");
+
+const needles = buildSecretNeedles({{
+  secretsEnv: JSON.stringify({{ LLM_API_KEY: {json.dumps(secret)}, SHORT: "abc" }}),
+  apiKey: {json.dumps(secret)},
+  auth: {{ access_token: "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.fake-token-payload" }},
+}});
+assert.ok(scanTextForSecrets("rendered body without secrets", needles).length === 0);
+assert.ok(scanTextForSecrets("leaked slice: " + {json.dumps(secret[:12])}, needles).length > 0);
+assert.ok(scanTextForSecrets("leaked b64: " + {json.dumps(b64_secret)}, needles).length > 0);
+assert.ok(scanTextForSecrets("leaked jwt: eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9", needles).length > 0);
+console.log("OK");
+"""
+            proc = _run_node(script)
+            self.assertEqual(proc.stdout.strip(), "OK")
+        finally:
+            server.shutdown()
+            server.server_close()
+
+        posts = [c for c in captured if c["method"] == "POST"]
+        self.assertEqual(len(posts), 1)
+        post = posts[0]
+        lower_headers = {k.lower(): v for k, v in post["headers"].items()}
+        self.assertEqual(lower_headers.get("x-opencode-session"), "sess-uuid-001")
+        self.assertEqual(lower_headers.get("x-session-id"), "sess-uuid-001")
+        self.assertEqual(lower_headers.get("authorization"), "Bearer sk-test-secret-9876543210-zyx")
+        self.assertEqual(post["body"].get("model"), "gpt-6-luna")
+        self.assertIs(post["body"].get("stream"), True)
+        self.assertNotIn("temperature", post["body"])
+
+
+class UiPreviewRunScriptTest(unittest.TestCase):
+    def test_run_sh_syntax_and_shared_host_refusal(self) -> None:
+        syntax = subprocess.run(["sh", "-n", str(RUN_SH)], capture_output=True, text=True)
+        self.assertEqual(syntax.returncode, 0, syntax.stderr)
+
+        with tempfile.TemporaryDirectory(prefix="ui-preview-mock-") as tmp:
+            bin_dir = Path(tmp) / "bin"
+            bin_dir.mkdir()
+            mock_docker = bin_dir / "docker"
+            mock_docker.write_text("#!/bin/sh\necho 'sccloud-web'\n", encoding="utf-8")
+            mock_docker.chmod(mock_docker.stat().st_mode | stat.S_IEXEC)
+
+            env = os.environ.copy()
+            env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+            env["GITHUB_ACTIONS"] = "false"
+            env["ALLOW_SHARED_HOST"] = "0"
+            proc = subprocess.run(["sh", str(RUN_SH)], env=env, capture_output=True, text=True)
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("sccloud-*", proc.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()
