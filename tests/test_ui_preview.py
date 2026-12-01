@@ -109,6 +109,15 @@ class UiPreviewWorkflowContractTest(unittest.TestCase):
                             "only trusted record.mjs may receive secrets in record job",
                         )
 
+        install_step = next(
+            (s for s in record_job["steps"] if s.get("name") == "Install Playwright Chromium & ffmpeg"),
+            None,
+        )
+        self.assertIsNotNone(install_step)
+        install_lines = [line.strip() for line in install_step["run"].splitlines() if line.strip()]
+        self.assertIn("npx --prefix harness/.github/ui-preview playwright install ffmpeg", install_lines)
+        self.assertNotIn("--with-deps", install_step["run"])
+
 
 @unittest.skipUnless(shutil.which("node") is not None, "Node.js required for ui-preview JS helpers")
 class UiPreviewNodeHelpersTest(unittest.TestCase):
