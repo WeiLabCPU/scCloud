@@ -89,7 +89,8 @@ class UiPreviewWorkflowContractTest(unittest.TestCase):
         self.assertIs(record_checkouts[1]["with"].get("persist-credentials"), False)
         self.assertIs(record_checkouts[1]["with"].get("allow-unsafe-pr-checkout"), True)
 
-        # Untrusted PR metadata must NEVER be interpolated directly into run: scripts.
+        # Untrusted PR metadata must NEVER be interpolated directly into run: scripts,
+        # and secrets.* inside record must ONLY be passed to trusted record.mjs (not run.sh).
         for job_name, job_cfg in jobs.items():
             for step in job_cfg.get("steps", []):
                 run_body = step.get("run", "")
@@ -98,6 +99,14 @@ class UiPreviewWorkflowContractTest(unittest.TestCase):
                         re.search(r"\$\{\{\s*github\.event\.pull_request\.", run_body),
                         f"unsafe pull_request interpolation inside {job_name} run script",
                     )
+                if job_name == "record":
+                    env_vals = " ".join(str(v) for v in (step.get("env") or {}).values())
+                    if "secrets." in env_vals:
+                        self.assertEqual(
+                            run_body.strip(),
+                            "node harness/.github/ui-preview/record.mjs",
+                            "only trusted record.mjs may receive secrets in record job",
+                        )
 
 
 @unittest.skipUnless(shutil.which("node") is not None, "Node.js required for ui-preview JS helpers")

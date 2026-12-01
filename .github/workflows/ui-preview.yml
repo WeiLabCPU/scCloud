@@ -107,10 +107,20 @@ jobs:
           npm --prefix harness/.github/ui-preview ci
           npx --prefix harness/.github/ui-preview playwright install --with-deps chromium
 
-      - name: Boot 7-container PR stack, warm up real dataset, and record UI walkthrough
+      - name: Boot 7-container PR stack & warm up real dataset
         env:
           PR_DIR: ${{ github.workspace }}/pr
           HARNESS_DIR: ${{ github.workspace }}/harness/.github/ui-preview
+          WORK_DIR: ${{ runner.temp }}/sccloud-preview-work
+          DIFF_FILE: ${{ runner.temp }}/pr-info/pr.diff
+          OUT_DIR: ${{ runner.temp }}/ui-preview-out
+        run: sh harness/.github/ui-preview/run.sh start
+
+      - name: Plan & record Playwright UI walkthrough
+        env:
+          BASE_URL: http://127.0.0.1:18080
+          SRC_DIR: ${{ runner.temp }}/sccloud-preview-work
+          SEED_STATE_FILE: ${{ runner.temp }}/sccloud-preview-work/seed-state.json
           DIFF_FILE: ${{ runner.temp }}/pr-info/pr.diff
           PR_BODY_FILE: ${{ runner.temp }}/pr-info/body.txt
           PR_TITLE: ${{ needs.detect.outputs.title }}
@@ -118,7 +128,13 @@ jobs:
           LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
           LLM_BASE_URL: ${{ vars.LLM_BASE_URL || 'https://opencode.ai/zen/go/v1' }}
           LLM_MODEL: ${{ vars.LLM_MODEL || '' }}
-        run: sh harness/.github/ui-preview/run.sh
+        run: node harness/.github/ui-preview/record.mjs
+
+      - name: Tear down preview stack
+        if: always()
+        env:
+          WORK_DIR: ${{ runner.temp }}/sccloud-preview-work
+        run: sh harness/.github/ui-preview/run.sh stop
 
       - name: Upload preview media artifact
         if: always()

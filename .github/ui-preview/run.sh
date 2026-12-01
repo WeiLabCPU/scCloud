@@ -1,8 +1,15 @@
 #!/bin/sh
 # Isolated PR UI preview runner: boots the PR's 7-container scCloud stack on
 # 127.0.0.1:18080, warms it up with the built-in single-cell dataset via real
-# backend/R endpoints, and records a Playwright walkthrough video + screenshots.
+# backend/R endpoints, and optionally records a Playwright walkthrough video.
+# Usage: sh run.sh [start|stop|all]
 set -eu
+
+MODE="${1:-all}"
+case "$MODE" in
+  start|stop|all) ;;
+  *) echo "Usage: sh run.sh [start|stop|all]" >&2; exit 1 ;;
+esac
 
 SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 HARNESS_DIR="${HARNESS_DIR:-$SCRIPT_DIR}"
@@ -12,6 +19,7 @@ PREVIEW_PORT="${PREVIEW_WEB_PORT:-18080}"
 PREVIEW_PROJECT="${PREVIEW_COMPOSE_PROJECT:-sccloud_preview}"
 BASE_URL="${BASE_URL:-http://127.0.0.1:${PREVIEW_PORT}}"
 DIFF_FILE="${DIFF_FILE:-}"
+WORK_DIR="${WORK_DIR:-}"
 
 if [ "${GITHUB_ACTIONS:-false}" != "true" ] && [ "${ALLOW_SHARED_HOST:-0}" != "1" ]; then
   if command -v docker >/dev/null 2>&1 && docker ps --format '{{.Names}}' 2>/dev/null | grep -q '^sccloud-'; then
@@ -20,27 +28,41 @@ if [ "${GITHUB_ACTIONS:-false}" != "true" ] && [ "${ALLOW_SHARED_HOST:-0}" != "1
   fi
 fi
 
-if [ "${GITHUB_ACTIONS:-false}" = "true" ]; then
-  # GitHub ubuntu-latest runners ship large preinstalled toolchains (~20GB) that
-  # constrain Docker layer pulls/builds alongside GHCR single-cell images.
-  sudo -n rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android 2>/dev/null || true
-fi
-
-WORK_DIR=$(mktemp -d "${TMPDIR:-/tmp}/sccloud-ui-preview.XXXXXX")
-chmod 755 "$WORK_DIR" 2>/dev/null || true
-
 cleanup() {
   rc=$?
+  if [ "$MODE" = "start" ] && [ "$rc" = "0" ]; then
+    exit 0
+  fi
   if [ -n "${WORK_DIR:-}" ] && [ -f "$WORK_DIR/.env" ]; then
     COMPOSE_PROJECT_NAME="$PREVIEW_PROJECT" docker compose \
       --project-directory "$WORK_DIR" \
       --env-file "$WORK_DIR/.env" \
       down -v --remove-orphans >/dev/null 2>&1 || true
   fi
-  rm -rf "$WORK_DIR" 2>/dev/null || sudo -n rm -rf "$WORK_DIR" 2>/dev/null || true
+  if [ -n "${WORK_DIR:-}" ]; then
+    rm -rf "$WORK_DIR" 2>/dev/null || sudo -n rm -rf "$WORK_DIR" 2>/dev/null || true
+  fi
   exit "$rc"
 }
 trap cleanup EXIT
+
+if [ "$MODE" = "stop" ]; then
+  echo "• Tearing down scCloud preview stack (${PREVIEW_PROJECT}) ..."
+  exit 0
+fi
+
+if [ "${GITHUB_ACTIONS:-false}" = "true" ]; then
+  # GitHub ubuntu-latest runners ship large preinstalled toolchains (~20GB) that
+  # constrain Docker layer pulls/builds alongside GHCR single-cell images.
+  sudo -n rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android 2>/dev/null || true
+fi
+
+if [ -n "$WORK_DIR" ]; then
+  mkdir -p "$WORK_DIR"
+else
+  WORK_DIR=$(mktemp -d "${TMPDIR:-/tmp}/sccloud-ui-preview.XXXXXX")
+fi
+chmod 755 "$WORK_DIR" 2>/dev/null || true
 
 echo "• Copying PR workspace into isolated preview directory ${WORK_DIR} ..."
 cp -a "$PR_DIR/." "$WORK_DIR/"
@@ -144,6 +166,11 @@ BASE_URL="$BASE_URL" \
   WORK_DIR="$WORK_DIR" \
   SEED_STATE_FILE="$SEED_STATE_FILE" \
   node "$HARNESS_DIR/seed.mjs"
+
+if [ "$MODE" = "start" ]; then
+  echo "✓ Preview stack warmed up cleanly for record step."
+  exit 0
+fi
 
 echo "• Recording Playwright UI walkthrough & screenshots into ${OUT_DIR} ..."
 BASE_URL="$BASE_URL" \
