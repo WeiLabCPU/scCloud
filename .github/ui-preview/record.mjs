@@ -230,17 +230,9 @@ export async function callLlmJson(messages, options = {}) {
   throw lastErr;
 }
 
-/**
- * Concatenate adjacent DOM text nodes without inserting spaces so React JSX
- * expressions like `{step.num}. {step.label}` keep `"4. 差异基因"`.
- */
-export function joinOwnTextNodes(values) {
-  return values.join("").replace(/\s+/g, " ").trim().slice(0, 70);
-}
-
 // Compact DOM outline generator injected inside page.evaluate().
 // Keep helpers inline because Playwright serializes only this function body.
-function outlineInPage() {
+export function outlineInPage() {
   const lines = [];
   const MAX = 420;
   const own = (e) =>

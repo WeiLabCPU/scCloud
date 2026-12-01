@@ -376,10 +376,48 @@ console.log("OK");
 
             script = f"""
 import assert from "node:assert/strict";
-import {{ extractCodeContext, joinOwnTextNodes }} from {json.dumps(RECORD_MJS.resolve().as_uri())};
+import {{ extractCodeContext, outlineInPage }} from {json.dumps(RECORD_MJS.resolve().as_uri())};
 
-assert.equal(joinOwnTextNodes(["4", ". ", "差异基因"]), "4. 差异基因");
-assert.equal(joinOwnTextNodes(["4.", " ", "差异基因"]), "4. 差异基因");
+const mkEl = (tagName, {{ childNodes = [], children = [] }} = {{}}) => ({{
+  tagName,
+  id: "",
+  classList: [],
+  attributes: [],
+  childNodes,
+  children,
+  scrollHeight: 36,
+  clientHeight: 36,
+  hasAttribute: () => false,
+  getAttribute: () => null,
+  getBoundingClientRect: () => ({{ width: 180, height: 36, top: 20, bottom: 56 }}),
+}});
+const stepLabel = mkEl("DIV", {{
+  childNodes: [
+    {{ nodeType: 3, textContent: "4" }},
+    {{ nodeType: 3, textContent: ". " }},
+    {{ nodeType: 3, textContent: "差异基因" }},
+  ],
+}});
+const stepButton = mkEl("BUTTON", {{ children: [stepLabel] }});
+const body = mkEl("BODY", {{ children: [stepButton] }});
+const prevWindow = globalThis.window;
+const prevDocument = globalThis.document;
+globalThis.window = {{
+  innerHeight: 800,
+  getComputedStyle: () => ({{ visibility: "visible", display: "block", opacity: "1", overflowY: "visible" }}),
+}};
+globalThis.document = {{ body }};
+let outline = "";
+try {{
+  outline = outlineInPage();
+}} finally {{
+  if (prevWindow === undefined) delete globalThis.window;
+  else globalThis.window = prevWindow;
+  if (prevDocument === undefined) delete globalThis.document;
+  else globalThis.document = prevDocument;
+}}
+assert.ok(outline.includes('div "4. 差异基因"'), `unexpected outline: ${{outline}}`);
+assert.ok(!outline.includes("4 . 差异基因"), "outline inserted space between adjacent text nodes");
 
 const ctx = await extractCodeContext({json.dumps(diff_text)}, {json.dumps(str(root))});
 assert.ok(ctx.includes("进行分组差异分析"), "missing hunk body");
