@@ -153,7 +153,7 @@ export function renderPrSection({ repo, pr, sha, manifest, runURL, pagesBase }) 
       .slice(0, 6)
       .map((e) => `- ${sanitizeMarkdownText(e)}`)
       .join("\n");
-    md += `\n<details>\n<summary>⚠️ 有 ${manifest.errors.length} 步触发了选择器自动重试</summary>\n\n${safeErrors}\n\n</details>\n`;
+    md += `\n<details>\n<summary>⚠️ 实跑/录制告警（${manifest.errors.length}）</summary>\n\n${safeErrors}\n\n</details>\n`;
   }
   return md;
 }
