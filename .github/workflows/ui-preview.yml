@@ -11,7 +11,7 @@ on:
         type: string
 
 concurrency:
-  group: ui-preview-${{ github.event.pull_request.number || inputs.pr }}
+  group: ui-preview-${{ (github.event.action == 'labeled' && github.event.label.name != 'ui-preview') && format('noop-{0}', github.run_id) || github.event.pull_request.number || inputs.pr }}
   cancel-in-progress: true
 
 permissions: {}

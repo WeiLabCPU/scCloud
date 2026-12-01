@@ -49,6 +49,7 @@ class UiPreviewWorkflowContractTest(unittest.TestCase):
         self.assertIn("pull_request_target", triggers)
         self.assertIn("workflow_dispatch", triggers)
         self.assertEqual(workflow.get("permissions"), {})
+        self.assertIn("noop-", str(workflow.get("concurrency", {}).get("group", "")))
 
         jobs = workflow.get("jobs", {})
         self.assertEqual(set(jobs.keys()), {"detect", "record", "publish"})
