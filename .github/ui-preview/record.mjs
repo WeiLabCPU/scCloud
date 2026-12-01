@@ -1,0 +1,912 @@
+// Records a PR's UI changes in the real 7-container scCloud stack:
+// reads PR diff + changed frontend source context + live DOM outlines, asks
+// the configured LLM (LLM_BASE_URL + LLM_API_KEY) to plan targeted review
+// scenes, executes them in 2x Chromium with cursor overlays, guards against
+// secret leaks, and outputs PNG shots + MP4/WebP video + manifest.json.
+import { execFileSync } from "node:child_process";
+import crypto from "node:crypto";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const VIEW = { width: 1280, height: 800 };
+const LOCALE = process.env.UI_LOCALE || "zh-CN";
+const DEFAULT_BASE_URL = "https://opencode.ai/zen/go/v1";
+const PREFERRED_MODELS = [
+  "gpt-5.6-luna",
+  "gpt-6-luna",
+  "deepseek-v4.1-flash",
+  "glm-5.1",
+  "kimi-k2.5",
+  "qwen3.6-plus",
+  "minimax-m2.7",
+  "deepseek-chat",
+];
+
+const VIEWS = {
+  analysis: "/dashboard/analysis",
+  "analysis-form": "/dashboard/analysis",
+  convert: "/dashboard/convert",
+  datasets: "/dashboard/datasets",
+  settings: "/dashboard/settings",
+  admin: "/dashboard/admin",
+  landing: "/?guest=1",
+};
+
+const FORBIDDEN = /退出|退出登录|登出|quit|删除|delete|remove|移除|清空|卸载|uninstall|注销/i;
+const log = (...a) => console.log("[ui-preview:record]", ...a);
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+export function isAllowedBrowserUrl(rawUrl) {
+  try {
+    const u = new URL(String(rawUrl || ""));
+    if (["about:", "data:", "blob:"].includes(u.protocol)) {
+      return true;
+    }
+    if (["http:", "https:", "ws:", "wss:"].includes(u.protocol)) {
+      return u.hostname === "127.0.0.1" || u.hostname === "localhost";
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+export function ensureSafeOutDir(outDir) {
+  const resolved = path.resolve(outDir || "ui-preview-out");
+  for (const keep of [process.cwd(), os.homedir(), path.parse(resolved).root]) {
+    const rel = path.relative(resolved, keep);
+    if (rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel))) {
+      throw new Error(`OUT_DIR ${resolved} overlaps protected directory ${keep}; use a dedicated subdirectory`);
+    }
+  }
+  return resolved;
+}
+
+export function buildSecretNeedles({ secretsEnv = "", apiKey = "", auth = null } = {}) {
+  const rawValues = [];
+  const trimmed = (secretsEnv || "").trim();
+  if (trimmed.startsWith("{")) {
+    try {
+      const obj = JSON.parse(trimmed);
+      for (const v of Object.values(obj)) {
+        if (typeof v === "string") rawValues.push(v);
+      }
+    } catch {
+      rawValues.push(...trimmed.split("\n"));
+    }
+  } else if (trimmed) {
+    rawValues.push(...trimmed.split("\n"));
+  }
+  if (apiKey) rawValues.push(apiKey);
+  if (auth?.access_token) rawValues.push(auth.access_token);
+  if (auth?.refresh_token) rawValues.push(auth.refresh_token);
+
+  const needles = new Set();
+  for (const val of rawValues) {
+    const s = String(val || "").trim();
+    if (s.length < 8) continue;
+    needles.add(s);
+    const mid = s.slice(4, -4);
+    if (mid.length >= 12) needles.add(mid);
+    if (s.length >= 16) {
+      needles.add(s.slice(0, 12));
+      needles.add(s.slice(-12));
+    }
+    const b64 = Buffer.from(s, "utf8").toString("base64");
+    if (b64.length >= 12) needles.add(b64);
+  }
+  return [...needles];
+}
+
+export function scanTextForSecrets(text, needles) {
+  const hay = String(text || "");
+  if (!hay || !Array.isArray(needles)) return [];
+  return needles.filter((n) => n && hay.includes(n));
+}
+
+export function resolveLlmConfig(env = process.env) {
+  const apiKey = (env.LLM_API_KEY || env.DEEPSEEK_API_KEY || "").trim();
+  const rawBase = (env.LLM_BASE_URL || DEFAULT_BASE_URL).trim();
+  const baseUrl = rawBase.replace(/\/+$/, "");
+  const model = (env.LLM_MODEL || env.PLAN_MODEL || "").trim();
+  return { apiKey, baseUrl, model };
+}
+
+export function extractJsonFromText(text) {
+  const raw = String(text || "").trim();
+  if (!raw) throw new Error("empty LLM response");
+  const stripped = raw
+    .replace(/^```(?:json)?\s*/i, "")
+    .replace(/\s*```$/i, "")
+    .trim();
+  try {
+    return JSON.parse(stripped);
+  } catch {
+    const first = stripped.indexOf("{");
+    const last = stripped.lastIndexOf("}");
+    if (first >= 0 && last > first) {
+      return JSON.parse(stripped.slice(first, last + 1));
+    }
+    throw new Error(`reply not JSON: ${stripped.slice(0, 180)}`);
+  }
+}
+
+export async function parseChatCompletionResponse(res) {
+  const contentType = (res.headers.get("content-type") || "").toLowerCase();
+  if (contentType.includes("text/event-stream")) {
+    const raw = await res.text();
+    let combined = "";
+    for (const line of raw.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed.startsWith("data:")) continue;
+      const payload = trimmed.slice(5).trim();
+      if (!payload || payload === "[DONE]") continue;
+      try {
+        const evt = JSON.parse(payload);
+        const choice = evt.choices?.[0];
+        if (choice?.delta?.content) combined += choice.delta.content;
+        else if (choice?.message?.content) combined += choice.message.content;
+      } catch {
+        // Skip partial/heartbeat SSE lines.
+      }
+    }
+    return combined;
+  }
+  const j = await res.json();
+  return j.choices?.[0]?.message?.content ?? "";
+}
+
+export async function discoverModel({ baseUrl, headers, fetchImpl = fetch }) {
+  try {
+    const res = await fetchImpl(`${baseUrl}/models`, {
+      headers,
+      signal: AbortSignal.timeout(20000),
+    });
+    if (!res.ok) return PREFERRED_MODELS[0];
+    const data = await res.json();
+    const ids = (data.data || []).map((m) => m.id).filter(Boolean);
+    for (const candidate of PREFERRED_MODELS) {
+      if (ids.includes(candidate)) return candidate;
+    }
+    return ids[0] || PREFERRED_MODELS[0];
+  } catch {
+    return PREFERRED_MODELS[0];
+  }
+}
+
+export async function callLlmJson(messages, options = {}) {
+  const config = options.config || resolveLlmConfig(options.env || process.env);
+  if (!config.apiKey) {
+    throw new Error("LLM_API_KEY is missing");
+  }
+  const fetchImpl = options.fetchImpl || fetch;
+  const sessionId = options.sessionId || crypto.randomUUID();
+  const headers = {
+    "Content-Type": "application/json",
+    Authorization: `Bearer ${config.apiKey}`,
+    "x-opencode-session": sessionId,
+    "x-session-id": sessionId,
+  };
+  const model =
+    config.model ||
+    (await discoverModel({ baseUrl: config.baseUrl, headers, fetchImpl }));
+
+  let useJsonMode = config.baseUrl.includes("api.deepseek.com");
+  let lastErr;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const payload = {
+        model,
+        messages,
+        stream: true,
+        max_tokens: 8000,
+      };
+      if (useJsonMode) {
+        payload.response_format = { type: "json_object" };
+      }
+      const res = await fetchImpl(`${config.baseUrl}/chat/completions`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(240000),
+      });
+      if (!res.ok) {
+        const body = (await res.text()).slice(0, 300);
+        if (res.status === 400 && useJsonMode) {
+          useJsonMode = false;
+        }
+        throw new Error(`LLM HTTP ${res.status}: ${body}`);
+      }
+      const content = await parseChatCompletionResponse(res);
+      return extractJsonFromText(content);
+    } catch (err) {
+      lastErr = err;
+      log(`LLM attempt ${attempt + 1} failed: ${err.message}`);
+    }
+  }
+  throw lastErr;
+}
+
+// Compact DOM outline generator injected inside page.evaluate().
+function outlineInPage() {
+  const lines = [];
+  const MAX = 420;
+  const own = (e) =>
+    [...e.childNodes]
+      .filter((n) => n.nodeType === 3)
+      .map((n) => n.textContent.trim())
+      .join(" ")
+      .replace(/\s+/g, " ")
+      .slice(0, 70);
+  const shown = (e) => {
+    const r = e.getBoundingClientRect();
+    if (!r.width || !r.height) return false;
+    const s = window.getComputedStyle(e);
+    return s.visibility !== "hidden" && s.display !== "none" && Number(s.opacity) !== 0;
+  };
+  const walk = (e, depth, fold) => {
+    if (lines.length >= MAX || e.hasAttribute?.("data-ui-preview")) return;
+    const tag = e.tagName.toLowerCase();
+    if (["script", "style", "svg", "link", "meta", "noscript", "template"].includes(tag) || !shown(e)) return;
+    const cls = [...e.classList]
+      .filter((c) => !c.includes(":") && !c.includes("[") && c.length < 32)
+      .slice(0, 4)
+      .map((c) => "." + c)
+      .join("");
+    const data = [...e.attributes]
+      .filter((a) => a.name.startsWith("data-") && a.value.length < 40)
+      .slice(0, 3)
+      .map((a) => `[${a.name}="${a.value}"]`)
+      .join("");
+    const aria = ["role", "aria-label", "title", "placeholder", "type", "href"]
+      .map((k) => (e.getAttribute(k) ? `${k}="${e.getAttribute(k).slice(0, 40)}"` : ""))
+      .filter(Boolean)
+      .join(" ");
+    const text = own(e);
+    const r = e.getBoundingClientRect();
+    const away = r.top >= fold ? " (below the fold)" : "";
+    const interesting = cls || data || e.id || text || aria || /^(button|a|input|select|textarea|label|h\d|table)$/.test(tag);
+    if (interesting) {
+      lines.push(
+        `${"  ".repeat(Math.min(depth, 10))}${tag}${e.id ? "#" + e.id : ""}${cls}${data}${aria ? " " + aria : ""}${text ? ` "${text}"` : ""}${away}`
+      );
+    }
+    const scrolls = /auto|scroll|overlay/.test(window.getComputedStyle(e).overflowY) && e.scrollHeight > e.clientHeight + 1;
+    for (const c of e.children) walk(c, interesting ? depth + 1 : depth, scrolls ? Math.min(fold, r.bottom) : fold);
+  };
+  walk(document.body, 0, window.innerHeight);
+  if (lines.length >= MAX) lines.push("… (cut)");
+  return lines.join("\n");
+}
+
+async function codeContext(diff, srcDir) {
+  if (!srcDir || !diff) return "";
+  const touched = new Set();
+  for (const line of diff.split("\n")) {
+    const m = /^\+\+\+ b\/(frontend\/src\/.+)$/.exec(line);
+    if (m && !/\.(test|spec)\.[jt]sx?$/.test(m[1])) touched.add(m[1]);
+  }
+  let out = "";
+  for (const rel of touched) {
+    const full = path.join(srcDir, rel);
+    const content = await fs.readFile(full, "utf8").catch(() => "");
+    if (!content) continue;
+    const snippet = `=== ${rel} ===\n${content.slice(0, 7500)}\n`;
+    if (out.length + snippet.length > 26000) {
+      out += "… (cut)\n";
+      break;
+    }
+    out += snippet;
+  }
+  return out;
+}
+
+const GUIDE = `You plan a concise screen recording of scCloud v2, a single-cell RNA-seq web platform rendered in Chromium at ${VIEW.width}x${VIEW.height}.
+The app is running live inside a 7-container stack against real data seeded by seed.mjs:
+- Logged in as admin ("PBMC 免疫亚群演示分析", built from r-engine/data/datasets/demo-test-subset/demo_subset.rds: 1,000 human PBMC cells across 2 samples).
+- Real Phase 1 (QC -> Normalize -> Reduce -> Cluster -> Annotate) and Phase 2 (Differential Markers) finished on the live R engine, so UMAP plots, cluster tables, cell annotations, and markers charts are real computed outputs.
+The UI language is ${LOCALE}.
+
+Named places ("start" of a scene):
+- analysis: /dashboard/analysis with the completed PBMC PipelineView open (sidebar steps 1 数据预处理与标准化, 2 降维与聚类, 3 细胞注释, 4 差异基因, ...).
+- analysis-form: /dashboard/analysis with PipelineForm open and demo_subset.rds sample row loaded.
+- datasets: /dashboard/datasets (built-in dataset catalog).
+- convert: /dashboard/convert (multi-sample merge).
+- settings: /dashboard/settings.
+- admin: /dashboard/admin (user & quota management).
+- landing: /?guest=1 (public login/landing page).
+
+Rules:
+1. Plan ONLY from the PR diff and live DOM outlines. If the PR title/body claims UI changes not present in the diff, note that in "mismatch".
+2. Use CSS selectors matching the live outlines (or elements revealed after clicking a step/tab/button). Never click anything matching /退出|登出|删除|清空|注销/.
+3. Keep it focused: 1-3 scenes, <= 12 steps per scene. Take "shot" at key states before and after interactions.
+4. For PipelineView changes (e.g. markers, enrich, annotate, plots), start at "analysis" and click the matching left sidebar step first!
+5. Reply with JSON only:
+{
+  "ui_change": true,
+  "summary": "1-2 Chinese sentences summarizing the UI/pipeline changes verified",
+  "mismatch": "",
+  "unseen": "",
+  "scenes": [
+    {
+      "title": "short Chinese scene title",
+      "start": "analysis",
+      "steps": [
+        { "do": "click", "target": "button", "text": "差异基因", "caption": "切换到差异基因步骤" },
+        { "do": "hover", "target": "...", "caption": "..." },
+        { "do": "type", "target": "...", "value": "...", "caption": "..." },
+        { "do": "select", "target": "select", "value": "...", "caption": "..." },
+        { "do": "scroll", "to": "...", "caption": "..." },
+        { "do": "wait", "ms": 800 },
+        { "do": "shot", "name": "kebab-case-name", "caption": "Chinese description", "target": "optional css selector" }
+      ]
+    }
+  ]
+}`;
+
+export async function recordMain() {
+  const { chromium } = await import("playwright");
+  const OUT = ensureSafeOutDir(process.env.OUT_DIR || "ui-preview-out");
+  const BASE = (process.env.BASE_URL || "http://127.0.0.1:18080").replace(/\/$/, "");
+  const diff = await fs.readFile(process.env.DIFF_FILE || "/dev/null", "utf8").catch(() => "");
+  const body = await fs.readFile(process.env.PR_BODY_FILE || "/dev/null", "utf8").catch(() => "");
+  const seedState = process.env.SEED_STATE_FILE
+    ? JSON.parse(await fs.readFile(process.env.SEED_STATE_FILE, "utf8").catch(() => "null"))
+    : null;
+
+  const manifest = {
+    summary: "",
+    mismatch: "",
+    unseen: "",
+    scenes: [],
+    video: null,
+    webp: null,
+    poster: null,
+    durationSec: 0,
+    errors: [],
+    leak: false,
+    skipped: null,
+  };
+  if (seedState?.pipelineError) {
+    manifest.errors.push(seedState.pipelineError);
+  }
+
+  const needles = buildSecretNeedles({
+    secretsEnv: process.env.SECRETS || "",
+    apiKey: resolveLlmConfig().apiKey,
+    auth: seedState?.auth,
+  });
+
+  await fs.mkdir(OUT, { recursive: true });
+  const browser = await chromium.launch({ headless: true });
+
+  const urlFor = (where) => {
+    const rel = VIEWS[where] || VIEWS.analysis;
+    return `${BASE}${rel}`;
+  };
+
+  async function installAuthInitScript(context, defaultAnalysisMode = "analysis") {
+    await context.addInitScript(
+      ({ auth, project, uploadedFile, pipelineId, mode }) => {
+        if (window.location.search.includes("guest=1")) return;
+        if (auth?.access_token) {
+          localStorage.setItem("access_token", auth.access_token);
+          localStorage.setItem("refresh_token", auth.refresh_token || "");
+          localStorage.setItem("username", auth.username || "admin");
+          localStorage.setItem("role", auth.role || "admin");
+          localStorage.setItem("is_guest", "false");
+        }
+        if (project && !sessionStorage.getItem("sccloud_analysis_state")) {
+          sessionStorage.setItem(
+            "sccloud_analysis_state",
+            JSON.stringify({
+              project,
+              uploadedFiles: uploadedFile ? [uploadedFile] : [],
+              uploadedFile: uploadedFile || null,
+              sampleGroups: {},
+              activePipelineId: mode === "analysis-form" ? null : pipelineId || null,
+            })
+          );
+        }
+      },
+      {
+        auth: seedState?.auth || null,
+        project: seedState?.project || null,
+        uploadedFile: seedState?.uploadedFile || null,
+        pipelineId: seedState?.pipelineId || null,
+        mode: defaultAnalysisMode,
+      }
+    );
+  }
+
+  async function setAnalysisMode(page, mode) {
+    if (!seedState?.project) return;
+    await page.evaluate(
+      ({ project, uploadedFile, pipelineId, modeName }) => {
+        sessionStorage.setItem(
+          "sccloud_analysis_state",
+          JSON.stringify({
+            project,
+            uploadedFiles: uploadedFile ? [uploadedFile] : [],
+            uploadedFile: uploadedFile || null,
+            sampleGroups: {},
+            activePipelineId: modeName === "analysis-form" ? null : pipelineId || null,
+          })
+        );
+      },
+      {
+        project: seedState.project,
+        uploadedFile: seedState.uploadedFile || null,
+        pipelineId: seedState.pipelineId || null,
+        modeName: mode,
+      }
+    ).catch(() => {});
+  }
+
+  async function settle(page) {
+    await page.waitForLoadState("load").catch(() => {});
+    await page
+      .waitForFunction(
+        () =>
+          document.querySelector("main, header, h1, form") &&
+          !/加载 Pipeline 状态中|加载中\.\.\./.test(document.body?.innerText || ""),
+        null,
+        { timeout: 12000 }
+      )
+      .catch(() => {});
+    await sleep(900);
+  }
+
+  async function checkLeak(page, where) {
+    if (!needles.length) return;
+    const text = await page
+      .evaluate(
+        () =>
+          (document.documentElement?.innerText || "") +
+          "\n" +
+          [...document.querySelectorAll("input, textarea")].map((e) => e.value).join("\n")
+      )
+      .catch(() => "");
+    const hits = scanTextForSecrets(text, needles);
+    if (hits.length) {
+      manifest.leak = true;
+      throw new Error(`secret detected on screen (${where}); aborting preview`);
+    }
+  }
+
+  let mouse = { x: VIEW.width / 2, y: VIEW.height / 2 };
+  async function glide(page, x, y) {
+    const d = Math.hypot(x - mouse.x, y - mouse.y);
+    const ms = Math.min(800, Math.max(220, d));
+    const n = Math.max(8, Math.round(ms / 16));
+    const from = { ...mouse };
+    for (let i = 1; i <= n; i++) {
+      const t = i / n;
+      const e = t < 0.5 ? 4 * t * t * t : 1 - (-2 * t + 2) ** 3 / 2;
+      const bend = Math.sin(Math.PI * t) * Math.min(36, d * 0.08);
+      const nx = from.x + (x - from.x) * e - ((y - from.y) / (d || 1)) * bend;
+      const ny = from.y + (y - from.y) * e + ((x - from.x) / (d || 1)) * bend;
+      await page.mouse.move(nx, ny);
+      await sleep(16);
+    }
+    mouse = { x, y };
+  }
+
+  async function locate(page, step) {
+    if (!step.target) throw new Error(`${step.do} needs a target`);
+    let loc = page.locator(step.target);
+    if (step.text) loc = loc.filter({ hasText: step.text });
+    const n = await loc.count();
+    for (let i = 0; i < n; i++) {
+      const one = loc.nth(i);
+      if (await one.isVisible()) return one;
+    }
+    throw new Error(`nothing visible matches ${step.target}${step.text ? ` with "${step.text}"` : ""} (${n} total)`);
+  }
+
+  async function pointAt(page, loc) {
+    await loc.scrollIntoViewIfNeeded().catch(() => {});
+    await sleep(180);
+    const b = await loc.boundingBox();
+    if (!b) throw new Error("element has no bounding box");
+    await glide(page, b.x + Math.min(b.width / 2, 70), b.y + b.height / 2);
+    return b;
+  }
+
+  const caption = (page, text) => page.evaluate((t) => window.__uiPreviewCaption?.(t), text || "").catch(() => {});
+  let shotN = 0;
+
+  async function runStep(page, step, scene) {
+    if (step.caption) await caption(page, step.caption);
+    switch (step.do) {
+      case "click": {
+        const loc = await locate(page, step);
+        const label =
+          ((await loc.innerText().catch(() => "")) || "") +
+          " " +
+          ((await loc.getAttribute("title").catch(() => "")) || "");
+        if (FORBIDDEN.test(label)) throw new Error(`refused dangerous click: "${label.trim().slice(0, 40)}"`);
+        await pointAt(page, loc);
+        await sleep(160);
+        await page.mouse.down();
+        await sleep(90);
+        await page.mouse.up();
+        await sleep(750);
+        break;
+      }
+      case "hover": {
+        await pointAt(page, await locate(page, step));
+        await sleep(850);
+        break;
+      }
+      case "type": {
+        const loc = await locate(page, step);
+        await pointAt(page, loc);
+        await page.mouse.down();
+        await sleep(80);
+        await page.mouse.up();
+        await loc.fill("");
+        await page.keyboard.type(String(step.value ?? ""), { delay: 65 });
+        await sleep(600);
+        break;
+      }
+      case "select": {
+        const loc = await locate(page, step);
+        await pointAt(page, loc);
+        await loc.selectOption(String(step.value ?? ""));
+        await sleep(700);
+        break;
+      }
+      case "press": {
+        await page.keyboard.press(step.key || "Escape");
+        await sleep(500);
+        break;
+      }
+      case "scroll": {
+        if (step.to) {
+          const loc = await locate(page, { ...step, target: step.to });
+          await loc.scrollIntoViewIfNeeded().catch(() => {});
+          await sleep(450);
+          break;
+        }
+        if (step.target) await pointAt(page, await locate(page, step));
+        await page.mouse.wheel(0, step.dy ?? 420);
+        await sleep(650);
+        break;
+      }
+      case "wait": {
+        await sleep(Math.min(step.ms ?? 800, 4000));
+        break;
+      }
+      case "shot": {
+        const loc = step.target ? await locate(page, step) : null;
+        if (loc) await loc.scrollIntoViewIfNeeded().catch(() => {});
+        await sleep(250);
+        await checkLeak(page, `before ${step.name}`);
+        const file = `${String(++shotN).padStart(2, "0")}-${(step.name || "shot").replace(/[^a-z0-9-]/gi, "-").slice(0, 40)}.png`;
+        await page.evaluate(() => document.querySelector("[data-ui-preview]")?.style.setProperty("visibility", "hidden"));
+        let clip;
+        try {
+          if (loc) {
+            const b = await loc.boundingBox();
+            if (b) {
+              const w = Math.min(VIEW.width, Math.max(600, b.width + 48));
+              const h = Math.min(VIEW.height, Math.max(360, b.height + 48));
+              const x = Math.min(VIEW.width - w, Math.max(0, b.x + b.width / 2 - w / 2));
+              const y = Math.min(VIEW.height - h, Math.max(0, b.y + b.height / 2 - h / 2));
+              clip = { x, y, width: w, height: h };
+            }
+          }
+          await page.screenshot({ path: path.join(OUT, file), clip });
+        } finally {
+          await page.evaluate(() => document.querySelector("[data-ui-preview]")?.style.removeProperty("visibility"));
+        }
+        scene.shots.push({ file, caption: step.caption || step.name || "", width: 2 * (clip?.width ?? VIEW.width) });
+        break;
+      }
+      default:
+        throw new Error(`unknown step action: ${step.do}`);
+    }
+    if (step.do !== "shot") await checkLeak(page, `after ${step.do}`);
+  }
+
+  async function go(page, where, current) {
+    if (where === "analysis" || where === "analysis-form") {
+      if (current) {
+        await setAnalysisMode(page, where);
+      }
+      await page.goto(urlFor(where));
+      await settle(page);
+      await page.evaluate(([x, y]) => window.__uiPreviewAt?.(x, y), [mouse.x, mouse.y]);
+      return;
+    }
+    if (current && current !== "landing" && where !== "landing") {
+      const navText = { datasets: "数据集", convert: "多样本整合", settings: "设置", admin: "用户管理" }[where];
+      if (navText) {
+        const navLink = page.locator("header nav a").filter({ hasText: navText }).first();
+        if (await navLink.isVisible().catch(() => false)) {
+          await pointAt(page, navLink);
+          await page.mouse.down();
+          await sleep(90);
+          await page.mouse.up();
+          await settle(page);
+          return;
+        }
+      }
+    }
+    await page.goto(urlFor(where));
+    await settle(page);
+    await page.evaluate(([x, y]) => window.__uiPreviewAt?.(x, y), [mouse.x, mouse.y]);
+  }
+
+  async function installNetworkSandbox(context) {
+    await context.route("**/*", (route) => {
+      if (isAllowedBrowserUrl(route.request().url())) {
+        return route.continue();
+      }
+      return route.abort("blockedbyclient");
+    });
+  }
+
+  // Phase 1: collect live DOM outlines across views.
+  const ctxOpts = { viewport: VIEW, deviceScaleFactor: 2, locale: LOCALE, colorScheme: "light" };
+  const inspectCtx = await browser.newContext(ctxOpts);
+  await installNetworkSandbox(inspectCtx);
+  await installAuthInitScript(inspectCtx, "analysis");
+  const lp = await inspectCtx.newPage();
+  const outlines = {};
+  const scanViews = ["analysis", "analysis-form", "datasets", "convert"];
+  if (/src\/app\/(page|login|register|components\/AuthModal)/.test(diff)) scanViews.push("landing");
+  if (/src\/app\/dashboard\/admin/.test(diff)) scanViews.push("admin");
+  if (/src\/app\/dashboard\/settings/.test(diff)) scanViews.push("settings");
+
+  for (const where of scanViews) {
+    try {
+      await setAnalysisMode(lp, where === "analysis-form" ? "analysis-form" : "analysis");
+      await lp.goto(urlFor(where));
+      await settle(lp);
+      outlines[where] = await lp.evaluate(outlineInPage);
+    } catch (err) {
+      outlines[where] = `(failed to load: ${err.message})`;
+    }
+  }
+  await inspectCtx.close();
+
+  // Phase 2: plan walkthrough scenes with LLM (or explicit PLAN_FILE).
+  const srcCtx = await codeContext(diff, process.env.SRC_DIR);
+  const ask = [
+    { role: "system", content: GUIDE },
+    {
+      role: "user",
+      content:
+        `PR title: ${process.env.PR_TITLE || ""}\n\n` +
+        `PR description:\n${body.slice(0, 6000)}\n\n` +
+        `Diff${diff.length > 120000 ? " (truncated)" : ""}:\n${diff.slice(0, 120000)}\n\n` +
+        Object.entries(outlines)
+          .map(([k, v]) => `=== outline: ${k} ===\n${v}`)
+          .join("\n\n") +
+        (srcCtx ? `\n\n=== changed frontend source ===\n${srcCtx}` : ""),
+    },
+  ];
+
+  let plan;
+  try {
+    plan = process.env.PLAN_FILE
+      ? JSON.parse(await fs.readFile(process.env.PLAN_FILE, "utf8"))
+      : await callLlmJson(ask);
+  } catch (err) {
+    manifest.errors.push(`plan: ${err.message}`);
+    plan = null;
+  }
+
+  if (!plan || plan.ui_change === false || !plan.scenes?.length) {
+    manifest.summary = plan?.summary || "";
+    manifest.skipped = plan ? "no visible UI change found in the diff" : "no plan";
+    if (!plan) {
+      plan = {
+        summary: "默认全流程实跑界面巡检",
+        scenes: [
+          {
+            title: "全流程分析结果页",
+            start: "analysis",
+            steps: [{ do: "shot", name: "analysis-overview", caption: "PBMC 演示项目实跑分析结果" }],
+          },
+        ],
+      };
+    } else {
+      plan.scenes = [];
+    }
+  }
+
+  manifest.summary = plan.summary || manifest.summary || "";
+  manifest.mismatch = plan.mismatch || "";
+  manifest.unseen = plan.unseen || "";
+  log("plan summary:", manifest.summary);
+
+  // Phase 3: record 2x video & screenshots.
+  if (plan.scenes.length) {
+    const rec = await browser.newContext({ ...ctxOpts, recordVideo: { dir: path.join(OUT, "raw"), size: VIEW } });
+    await installNetworkSandbox(rec);
+    await installAuthInitScript(rec, plan.scenes[0]?.start || "analysis");
+    await rec.addInitScript({ path: path.join(here, "cursor.js") });
+    const page = await rec.newPage();
+
+    const began = Date.now();
+    let at = null;
+    let repairs = 0;
+    let interactive = false;
+    let lead = 0;
+
+    for (const s of plan.scenes.slice(0, 4)) {
+      const scene = { title: s.title || "", shots: [] };
+      manifest.scenes.push(scene);
+      try {
+        await caption(page, scene.title);
+        await go(page, s.start || "analysis", at);
+        if (!at) lead = Math.max(0, (Date.now() - began) / 1000 - 0.4);
+        at = s.start || "analysis";
+      } catch (err) {
+        manifest.errors.push(`${scene.title}: open ${s.start}: ${err.message}`);
+        if (manifest.leak) break;
+        continue;
+      }
+
+      let steps = (s.steps || []).slice(0, 20);
+      for (let i = 0; i < steps.length; i++) {
+        const step = steps[i];
+        if (["click", "hover", "type", "select", "press", "scroll"].includes(step.do)) interactive = true;
+        try {
+          await runStep(page, step, scene);
+        } catch (err) {
+          if (manifest.leak) break;
+          const msg = err.message.split("\n")[0];
+          manifest.errors.push(`${scene.title} · ${step.do} ${step.target || step.name || ""}: ${msg}`);
+          log("step failed:", msg);
+          if (repairs >= 3 || !resolveLlmConfig().apiKey) continue;
+          repairs++;
+          try {
+            const currentOutline = await page.evaluate(outlineInPage);
+            const fix = await callLlmJson([
+              ...ask,
+              { role: "assistant", content: JSON.stringify(plan) },
+              {
+                role: "user",
+                content: `Step ${i + 1} of "${scene.title}" failed: ${msg}\nCurrent DOM outline:\n${currentOutline}\nReply with JSON {"steps": [...]} for the replacement steps.`,
+              },
+            ]);
+            if (Array.isArray(fix.steps)) {
+              steps = [...steps.slice(0, i + 1), ...fix.steps.slice(0, 15)];
+              log("repaired scene with", fix.steps.length, "replacement steps");
+            }
+          } catch (err2) {
+            manifest.errors.push(`repair: ${err2.message}`);
+          }
+        }
+      }
+      if (manifest.leak) break;
+      await caption(page, "");
+      await sleep(500);
+    }
+
+    const videoPath = await page.video().path();
+    await rec.close();
+
+    if (!manifest.leak && (interactive || plan.scenes.length > 1 || manifest.scenes.some((sc) => sc.shots.length))) {
+      const mp4Path = path.join(OUT, "preview.mp4");
+      execFileSync("ffmpeg", [
+        "-y",
+        "-loglevel",
+        "error",
+        "-ss",
+        lead.toFixed(2),
+        "-i",
+        videoPath,
+        "-c:v",
+        "libx264",
+        "-preset",
+        "medium",
+        "-crf",
+        "20",
+        "-pix_fmt",
+        "yuv420p",
+        "-movflags",
+        "+faststart",
+        "-r",
+        "30",
+        mp4Path,
+      ]);
+      manifest.video = "preview.mp4";
+      try {
+        const durRaw = execFileSync("ffprobe", [
+          "-v",
+          "error",
+          "-show_entries",
+          "format=duration",
+          "-of",
+          "csv=p=0",
+          mp4Path,
+        ])
+          .toString()
+          .trim();
+        manifest.durationSec = Math.max(1, Math.round(parseFloat(durRaw) || 1));
+      } catch {
+        manifest.durationSec = 0;
+      }
+
+      // Generate lightweight animated WebP fallback for instant PR preview before Pages builds.
+      try {
+        const webpPath = path.join(OUT, "preview.webp");
+        execFileSync("ffmpeg", [
+          "-y",
+          "-loglevel",
+          "error",
+          "-i",
+          mp4Path,
+          "-vf",
+          "fps=10,scale=960:-1:flags=lanczos",
+          "-loop",
+          "0",
+          "-q:v",
+          "68",
+          webpPath,
+        ]);
+        const stat = await fs.stat(webpPath);
+        if (stat.size <= 8 * 1024 * 1024) {
+          manifest.webp = "preview.webp";
+        } else {
+          await fs.rm(webpPath, { force: true });
+        }
+      } catch (err) {
+        log("animated webp generation skipped:", err.message);
+      }
+
+      manifest.poster = await renderPoster(browser, OUT, manifest.durationSec);
+    }
+    await fs.rm(path.join(OUT, "raw"), { recursive: true, force: true });
+  }
+
+  await browser.close();
+  if (manifest.leak) {
+    for (const f of await fs.readdir(OUT)) {
+      await fs.rm(path.join(OUT, f), { recursive: true, force: true });
+    }
+    manifest.scenes = [];
+    manifest.video = null;
+    manifest.webp = null;
+    manifest.poster = null;
+  }
+  await fs.writeFile(path.join(OUT, "manifest.json"), JSON.stringify(manifest, null, 2), "utf8");
+  log("done:", JSON.stringify({ shots: manifest.scenes.reduce((n, s) => n + s.shots.length, 0), video: manifest.video, leak: manifest.leak, errors: manifest.errors.length }));
+}
+
+async function renderPoster(browser, outDir, durationSec) {
+  const framePath = path.join(outDir, "frame.png");
+  const mp4Path = path.join(outDir, "preview.mp4");
+  const seek = durationSec > 0 ? Math.min(durationSec / 3, 6) : 1;
+  execFileSync("ffmpeg", ["-y", "-loglevel", "error", "-ss", String(seek), "-i", mp4Path, "-frames:v", "1", framePath]);
+  const b64 = (await fs.readFile(framePath)).toString("base64");
+  const p = await browser.newPage({ viewport: VIEW, deviceScaleFactor: 1 });
+  await p.setContent(
+    `<body style="margin:0;background:url(data:image/png;base64,${b64}) center/cover;height:100vh;display:grid;place-items:center">
+      <div style="position:absolute;inset:0;background:rgba(0,0,0,.26)"></div>
+      <div style="position:relative;display:flex;align-items:center;gap:16px;padding:20px 32px 20px 24px;border-radius:999px;background:rgba(20,17,15,.82);color:#fff;font:600 28px -apple-system,'Segoe UI','Noto Sans CJK SC',sans-serif;box-shadow:0 12px 32px rgba(0,0,0,.4)">
+        <svg width="42" height="42" viewBox="0 0 24 24"><circle cx="12" cy="12" r="12" fill="#fff"/><path d="M9.5 7.5v9l7-4.5z" fill="#111"/></svg>
+        播放录屏 · ${durationSec || 1} 秒
+      </div></body>`
+  );
+  await p.screenshot({ path: path.join(outDir, "poster.png") });
+  await p.close();
+  await fs.rm(framePath, { force: true });
+  return "poster.png";
+}
+
+const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+if (isMain) {
+  recordMain().catch((err) => {
+    console.error("[ui-preview:record] fatal:", err);
+    process.exit(1);
+  });
+}

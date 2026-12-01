@@ -1,0 +1,408 @@
+// Trusted PR UI preview coordinator & publisher (runs ONLY default branch code).
+//
+//   node publish.mjs detect   — inspects changed paths/labels, sets workflow outputs,
+//                               writes placeholder block, and saves pr.diff/body.txt.
+//   node publish.mjs publish  — orphan-pushes media + player index.html to ui-previews
+//                               and updates the bottom marker block in PR description.
+import { execFileSync } from "node:child_process";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+export const BEGIN_MARKER = "<!-- sccloud-ui-preview:begin -->";
+export const END_MARKER = "<!-- sccloud-ui-preview:end -->";
+export const PREVIEW_BRANCH = "ui-previews";
+
+export function isPreviewableFile(filename) {
+  const f = String(filename || "").replace(/\\/g, "/");
+  if (!f) return false;
+  if (/^frontend\/(?:src|public)\//.test(f)) {
+    if (/\.(?:test|spec)\.[jt]sx?$/.test(f) || /\.d\.ts$/.test(f)) return false;
+    return true;
+  }
+  if (/^frontend\/(?:package\.json|next\.config\.ts|postcss\.config\.mjs|tsconfig\.json)$/.test(f)) {
+    return true;
+  }
+  if (/^nginx\//.test(f)) return true;
+  if (f === ".github/workflows/ui-preview.yml" || /^\.github\/ui-preview\//.test(f)) {
+    return true;
+  }
+  return false;
+}
+
+export function replacePreviewBlock(body, inner) {
+  const cur = String(body || "");
+  const wrapped = `${BEGIN_MARKER}\n${String(inner || "").trim()}\n${END_MARKER}`;
+  const a = cur.indexOf(BEGIN_MARKER);
+  const b = cur.indexOf(END_MARKER);
+  if (a >= 0 && b > a) {
+    return cur.slice(0, a) + wrapped + cur.slice(b + END_MARKER.length);
+  }
+  const base = cur.replace(/\s*$/, "");
+  return base ? `${base}\n\n${wrapped}` : wrapped;
+}
+
+export const escapeHtml = (s) =>
+  String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
+
+export const sanitizeMarkdownText = (s) =>
+  String(s ?? "")
+    .replace(/[\r\n]+/g, " ")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/([\\`*_{}\[\]()#+.!|>~-])/g, "\\$1");
+
+export function buildGitAuthEnv(token, baseEnv = process.env) {
+  const basic = Buffer.from(`x-access-token:${String(token || "")}`, "utf8").toString("base64");
+  return {
+    ...baseEnv,
+    GIT_TERMINAL_PROMPT: "0",
+    GIT_CONFIG_COUNT: "1",
+    GIT_CONFIG_KEY_0: "http.https://github.com/.extraheader",
+    GIT_CONFIG_VALUE_0: `AUTHORIZATION: basic ${basic}`,
+  };
+}
+
+export function renderPlayerHtml({ repo, pr, sha, manifest }) {
+  const shortSha = String(sha || "").slice(0, 7);
+  const shots = (manifest?.scenes || []).flatMap((s) =>
+    (s.shots || []).map((x) => ({ ...x, scene: s.title || "" }))
+  );
+  const errors = manifest?.errors || [];
+  return `<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>#${escapeHtml(pr)} scCloud 界面预览 · ${escapeHtml(shortSha)}</title>
+<style>
+  :root{color-scheme:light dark;--bg:#faf7f2;--fg:#1f1c18;--muted:#6b6257;--card:#fff;--line:#e4ddd3;--accent:#c86019}
+  @media(prefers-color-scheme:dark){:root{--bg:#15120f;--fg:#f4efe8;--muted:#a99f93;--card:#211c17;--line:#362e26;--accent:#e07828}}
+  body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.6 -apple-system,"Segoe UI","PingFang SC","Noto Sans CJK SC",sans-serif}
+  main{max-width:1040px;margin:0 auto;padding:28px 18px 64px}
+  h1{font-size:22px;margin:0 0 6px}
+  .meta{color:var(--muted);font-size:13px;margin:0 0 22px}
+  a{color:var(--accent)}
+  figure{margin:0 0 28px;background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px;box-shadow:0 4px 16px rgba(0,0,0,.06)}
+  video,img{display:block;width:100%;height:auto;border-radius:8px;background:#000}
+  figcaption{color:var(--muted);font-size:13px;margin-top:10px;text-align:center}
+  .warn{border-left:4px solid var(--accent);padding:10px 14px;background:var(--card);border-radius:8px;margin-bottom:20px;font-size:13px}
+</style>
+<main>
+  <h1>#${escapeHtml(pr)} 界面与端到端流程预览</h1>
+  <p class="meta">commit ${escapeHtml(shortSha)} · <a href="https://github.com/${escapeHtml(repo)}/pull/${escapeHtml(pr)}">返回 PR</a>${manifest?.summary ? " · " + escapeHtml(manifest.summary) : ""}</p>
+  ${errors.length ? `<div class="warn"><strong>录制/实跑告警：</strong><ul>${errors.map((e) => `<li>${escapeHtml(e)}</li>`).join("")}</ul></div>` : ""}
+  ${manifest?.video ? `<figure><video src="${escapeHtml(manifest.video)}" controls autoplay muted playsinline poster="${escapeHtml(manifest.poster || "")}"></video><figcaption>红线为鼠标轨迹，红圈为点击操作，底部字幕为当前动作说明。</figcaption></figure>` : ""}
+  ${shots.map((x) => `<figure><img src="${escapeHtml(x.file)}" alt="${escapeHtml(x.caption)}"><figcaption>${escapeHtml(x.scene)} · ${escapeHtml(x.caption)}</figcaption></figure>`).join("\n  ")}
+</main>
+</html>
+`;
+}
+
+export function renderPrSection({ repo, pr, sha, manifest, runURL, pagesBase, pagesLive }) {
+  const shortSha = String(sha || "").slice(0, 7);
+  const heading = "---\n### 🎬 界面预览\n";
+  const rawBase = `https://github.com/${repo}/blob/${PREVIEW_BRANCH}/pr-${pr}/${shortSha}/`;
+  const rawUrl = (f) => `${rawBase}${encodeURIComponent(f)}?raw=true`;
+  const site = pagesBase ? `${pagesBase}pr-${pr}/${shortSha}/` : "";
+  const shots = (manifest?.scenes || []).flatMap((s) =>
+    (s.shots || []).map((x) => ({ ...x, scene: s.title || "" }))
+  );
+
+  let md = `${heading}\n`;
+  if (manifest?.summary) {
+    md += `${sanitizeMarkdownText(manifest.summary)}\n\n`;
+  }
+  if (manifest?.video) {
+    const meta = `<sub><code>${shortSha}</code>${manifest.durationSec ? ` · ${Number(manifest.durationSec)}秒` : ""} · [下载高清 MP4](${rawUrl(manifest.video)})${site ? ` · [网页播放器](${site})` : ""}${runURL ? ` · [运行记录](${runURL})` : ""}</sub>\n`;
+    if (site && pagesLive && manifest.poster) {
+      md += `[![播放录屏](${rawUrl(manifest.poster)})](${site})\n\n${meta}`;
+    } else if (manifest.webp) {
+      md += `<img src="${rawUrl(manifest.webp)}" width="720" alt="界面预览动图">\n\n${meta}`;
+    } else if (manifest.poster) {
+      md += `<img src="${rawUrl(manifest.poster)}" width="720" alt="界面预览">\n\n${meta}`;
+    }
+  } else if (shots.length) {
+    md += `<img src="${rawUrl(shots[0].file)}" width="720" alt="界面预览">\n\n<sub><code>${shortSha}</code>${runURL ? ` · [运行记录](${runURL})` : ""}</sub>\n`;
+  }
+
+  if (shots.length) {
+    md += "\n<details>\n<summary>关键状态截图（" + shots.length + " 张）</summary>\n\n";
+    for (const shot of shots) {
+      const label = sanitizeMarkdownText(`${shot.scene ? `${shot.scene} · ` : ""}${shot.caption || shot.file}`);
+      const alt = escapeHtml(shot.caption || shot.file);
+      md += `- **${label}**\n  <img src="${rawUrl(shot.file)}" width="640" alt="${alt}">\n`;
+    }
+    md += "\n</details>\n";
+  }
+
+  if (manifest?.mismatch) {
+    md += `\n> **描述与改动差异**：${sanitizeMarkdownText(manifest.mismatch)}\n`;
+  }
+  if (manifest?.unseen) {
+    md += `\n> **沙箱未覆盖部分**：${sanitizeMarkdownText(manifest.unseen)}\n`;
+  }
+  if (manifest?.errors?.length) {
+    const safeErrors = manifest.errors.slice(0, 3).map((e) => sanitizeMarkdownText(e)).join("；");
+    md += `\n> **实跑/录制告警**：${safeErrors}\n`;
+  }
+  return md;
+}
+
+async function ghApi(repo, token, apiPath, init = {}, allow404 = false) {
+  const res = await fetch(`https://api.github.com${apiPath}`, {
+    ...init,
+    headers: {
+      Authorization: `Bearer ${token}`,
+      Accept: "application/vnd.github+json",
+      "X-GitHub-Api-Version": "2022-11-28",
+      ...init.headers,
+    },
+  });
+  if (allow404 && res.status === 404) return null;
+  if (!res.ok) {
+    throw new Error(`${init.method || "GET"} ${apiPath}: ${res.status} ${(await res.text()).slice(0, 300)}`);
+  }
+  return res.status === 204 ? null : res.json();
+}
+
+async function ghRaw(repo, token, apiPath) {
+  const res = await fetch(`https://api.github.com${apiPath}`, {
+    headers: {
+      Authorization: `Bearer ${token}`,
+      Accept: "application/vnd.github.diff",
+      "X-GitHub-Api-Version": "2022-11-28",
+    },
+  });
+  if (!res.ok) throw new Error(`GET ${apiPath} diff: ${res.status}`);
+  return res.text();
+}
+
+async function listPrFiles(repo, token, pr) {
+  const out = [];
+  for (let page = 1; page <= 20; page++) {
+    const batch = await ghApi(repo, token, `/repos/${repo}/pulls/${pr}/files?per_page=100&page=${page}`);
+    out.push(...batch.map((f) => f.filename));
+    if (batch.length < 100) break;
+  }
+  return out;
+}
+
+async function patchPrBlock(repo, token, pr, inner, expectedSha = "") {
+  const cur = await ghApi(repo, token, `/repos/${repo}/pulls/${pr}`);
+  if (expectedSha && cur.head?.sha && cur.head.sha !== expectedSha) {
+    console.log(`skipping stale PR #${pr} update (${expectedSha.slice(0, 7)} != ${cur.head.sha.slice(0, 7)})`);
+    return;
+  }
+  const next = replacePreviewBlock(cur.body, inner);
+  if (next !== (cur.body || "")) {
+    await ghApi(repo, token, `/repos/${repo}/pulls/${pr}`, {
+      method: "PATCH",
+      body: JSON.stringify({ body: next }),
+    });
+  }
+}
+
+function git(args, cwd, env = process.env) {
+  return execFileSync("git", args, { cwd, env, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+}
+
+async function pushMediaOrphan({ repo, token, pr, sha, inDir }) {
+  const work = await fs.mkdtemp(path.join(os.tmpdir(), "sccloud-ui-previews-"));
+  const remote = `https://github.com/${repo}.git`;
+  const authEnv = buildGitAuthEnv(token);
+  git(["init", "-q"], work);
+  git(["config", "user.name", "github-actions[bot]"], work);
+  git(["config", "user.email", "41898282+github-actions[bot]@users.noreply.github.com"], work);
+
+  const openPrs = new Set((await ghApi(repo, token, `/repos/${repo}/pulls?state=open&per_page=100`)).map((p) => p.number));
+  const shortSha = sha.slice(0, 7);
+  const manifest = JSON.parse(await fs.readFile(path.join(inDir, "manifest.json"), "utf8"));
+
+  try {
+    for (let attempt = 0; attempt < 6; attempt++) {
+      let base = "";
+      try {
+        git(["fetch", "-q", "--depth=1", remote, PREVIEW_BRANCH], work, authEnv);
+        base = git(["rev-parse", "FETCH_HEAD"], work);
+        git(["checkout", "-q", "-f", "--detach", "FETCH_HEAD"], work);
+      } catch {
+        // First orphan commit on ui-previews branch.
+      }
+      for (const entry of await fs.readdir(work).catch(() => [])) {
+        const m = /^pr-(\d+)$/.exec(entry);
+        if (m && !openPrs.has(Number(m[1]))) {
+          await fs.rm(path.join(work, entry), { recursive: true, force: true });
+        }
+      }
+      const dest = path.join(work, `pr-${pr}`, shortSha);
+      await fs.rm(dest, { recursive: true, force: true });
+      await fs.mkdir(dest, { recursive: true });
+      for (const f of await fs.readdir(inDir)) {
+        const srcPath = path.join(inDir, f);
+        const st = await fs.stat(srcPath);
+        if (st.isFile()) {
+          await fs.copyFile(srcPath, path.join(dest, f));
+        }
+      }
+      await fs.writeFile(path.join(dest, "index.html"), renderPlayerHtml({ repo, pr, sha, manifest }), "utf8");
+      await fs.writeFile(path.join(work, ".nojekyll"), "", "utf8");
+      await fs.writeFile(
+        path.join(work, "index.html"),
+        `<!doctype html><meta charset="utf-8"><title>scCloud UI Previews</title><p>Automated PR UI &amp; pipeline previews for <a href="https://github.com/${escapeHtml(repo)}/pulls">${escapeHtml(repo)}</a>.</p>`,
+        "utf8"
+      );
+
+      git(["checkout", "-q", "--orphan", `tmp-${attempt}`], work);
+      git(["add", "-A"], work);
+      git(["commit", "-q", "-m", `ui preview for #${pr} at ${shortSha}`], work);
+      try {
+        git(["push", "-q", `--force-with-lease=${PREVIEW_BRANCH}:${base}`, remote, `HEAD:refs/heads/${PREVIEW_BRANCH}`], work, authEnv);
+        return;
+      } catch {
+        console.log(`push race on attempt ${attempt + 1}; retrying...`);
+        await new Promise((r) => setTimeout(r, 2000 + Math.random() * 3000));
+      }
+    }
+    throw new Error("failed to push ui-previews after retries");
+  } finally {
+    await fs.rm(work, { recursive: true, force: true });
+  }
+}
+
+async function resolvePagesStatus({ repo, token, pr, sha }) {
+  let info = await ghApi(repo, token, `/repos/${repo}/pages`, {}, true).catch(() => null);
+  if (!info?.html_url) {
+    // Best-effort auto-enable on public repos if token holds Pages permission.
+    await ghApi(
+      repo,
+      token,
+      `/repos/${repo}/pages`,
+      {
+        method: "POST",
+        body: JSON.stringify({ build_type: "legacy", source: { branch: PREVIEW_BRANCH, path: "/" } }),
+      },
+      true
+    ).catch(() => null);
+    info = await ghApi(repo, token, `/repos/${repo}/pages`, {}, true).catch(() => null);
+  }
+  const pagesBase = info?.html_url ? info.html_url.replace(/\/?$/, "/") : null;
+  let pagesLive = false;
+  if (pagesBase) {
+    try {
+      const check = await fetch(`${pagesBase}pr-${pr}/${sha.slice(0, 7)}/`, { signal: AbortSignal.timeout(5000) });
+      pagesLive = check.ok;
+    } catch {
+      pagesLive = false;
+    }
+  }
+  return { pagesBase, pagesLive };
+}
+
+async function detectCmd() {
+  const repo = process.env.REPO || process.env.GITHUB_REPOSITORY;
+  const token = process.env.GH_TOKEN || process.env.GITHUB_TOKEN;
+  const pr = Number(process.env.PR_NUMBER);
+  const eventName = process.env.EVENT_NAME || "";
+  const eventAction = process.env.EVENT_ACTION || "";
+  const eventLabel = process.env.EVENT_LABEL || "";
+  const runURL = process.env.RUN_URL || "";
+  const outDir = process.env.OUT_DIR || path.join(os.tmpdir(), "pr-info");
+
+  if (!pr || (eventName === "pull_request_target" && eventAction === "labeled" && eventLabel !== "ui-preview")) {
+    if (process.env.GITHUB_OUTPUT) await fs.appendFile(process.env.GITHUB_OUTPUT, "run=false\n");
+    return;
+  }
+
+  const p = await ghApi(repo, token, `/repos/${repo}/pulls/${pr}`);
+  const changed = await listPrFiles(repo, token, pr);
+  const forced = eventName === "workflow_dispatch" || (p.labels || []).some((l) => l.name === "ui-preview");
+  const shouldRun = forced || changed.some(isPreviewableFile);
+
+  if (shouldRun) {
+    const diff = await ghRaw(repo, token, `/repos/${repo}/pulls/${pr}`);
+    await fs.mkdir(outDir, { recursive: true });
+    await fs.writeFile(path.join(outDir, "pr.diff"), diff, "utf8");
+    await fs.writeFile(path.join(outDir, "body.txt"), p.body || "", "utf8");
+    if (p.state === "open") {
+      await patchPrBlock(
+        repo,
+        token,
+        pr,
+        `---\n### 🎬 界面预览\n\n<sub>⏳ 正在基于真实单细胞样本搭建 7 容器并录制 <code>${p.head.sha.slice(0, 7)}</code>…${runURL ? ` · [运行记录](${runURL})` : ""}</sub>`,
+        p.head.sha
+      );
+    }
+  }
+
+  if (process.env.GITHUB_OUTPUT) {
+    const titleSafe = String(p.title || "").replace(/[\r\n]+/g, " ");
+    await fs.appendFile(
+      process.env.GITHUB_OUTPUT,
+      `run=${shouldRun}\npr=${pr}\nsha=${p.head.sha}\ntitle=${titleSafe}\n`
+    );
+  }
+  console.log(`detect pr=#${pr} run=${shouldRun} sha=${p.head.sha.slice(0, 7)} files=${changed.filter(isPreviewableFile).length}`);
+}
+
+async function publishCmd() {
+  const repo = process.env.REPO || process.env.GITHUB_REPOSITORY;
+  const token = process.env.GH_TOKEN || process.env.GITHUB_TOKEN;
+  const pr = Number(process.env.PR_NUMBER);
+  const runURL = process.env.RUN_URL || "";
+  const inDir = process.env.IN_DIR || path.join(os.tmpdir(), "ui-preview-out");
+  const recordResult = process.env.RECORD_RESULT || "success";
+  const p = await ghApi(repo, token, `/repos/${repo}/pulls/${pr}`);
+  const expectedSha = (process.env.HEAD_SHA || "").trim();
+  const sha = expectedSha || p.head.sha;
+  if (expectedSha && p.head?.sha && p.head.sha !== expectedSha) {
+    console.log(`skipping stale publish for PR #${pr} (${expectedSha.slice(0, 7)} != ${p.head.sha.slice(0, 7)})`);
+    return;
+  }
+
+  let manifest = null;
+  try {
+    manifest = JSON.parse(await fs.readFile(path.join(inDir, "manifest.json"), "utf8"));
+  } catch {
+    manifest = null;
+  }
+
+  if (recordResult === "cancelled" && !manifest) return;
+
+  if (!manifest || manifest.leak || (!manifest.scenes?.some((s) => s.shots?.length) && !manifest.video)) {
+    const why = manifest?.leak
+      ? "录制时检测到屏幕疑似出现密钥，已自动熔断并清空预览产物"
+      : manifest?.skipped === "no visible UI change found in the diff"
+      ? "未检测到可见界面变化，跳过预览录制"
+      : `录制未完成（${recordResult}）`;
+    await patchPrBlock(
+      repo,
+      token,
+      pr,
+      `---\n### 🎬 界面预览\n\n<sub><code>${sha.slice(0, 7)}</code> · ${why}${runURL ? ` · [运行记录](${runURL})` : ""}</sub>`,
+      sha
+    );
+    return;
+  }
+
+  await pushMediaOrphan({ repo, token, pr, sha, inDir });
+  const { pagesBase, pagesLive } = await resolvePagesStatus({ repo, token, pr, sha });
+  const md = renderPrSection({ repo, pr, sha, manifest, runURL, pagesBase, pagesLive });
+  await patchPrBlock(repo, token, pr, md, sha);
+}
+
+const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+if (isMain) {
+  const cmd = process.argv[2];
+  const fn = cmd === "detect" ? detectCmd : cmd === "publish" ? publishCmd : null;
+  if (!fn) {
+    console.error("Usage: node publish.mjs <detect|publish>");
+    process.exit(1);
+  }
+  fn().catch((err) => {
+    console.error("[ui-preview:publish] fatal:", err);
+    process.exit(1);
+  });
+}
