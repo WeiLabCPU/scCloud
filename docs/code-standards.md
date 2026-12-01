@@ -14,7 +14,7 @@
 | **重算基于旧假设的下游脚本** | 变更镜像仓库名、容器挂载路径或 API 字段时，须同步排查并更新 `scripts/`、`tests/` 与运维脚本。 |
 | **禁止吞错伪装成功** | 禁止空 `except: pass` 或无校验返回 `status=success`；R Worker、上传分片与后台清理失败必须保留明确错误上下文并正确置状态。 |
 | **宿主/第三方以实测为准** | 容器网络、Docker/Podman 行为、Posit/Bioconductor 镜像源与 GitHub Actions 权限以官方文档和隔离实测为准，不凭记忆假设。 |
-| **四级防呆硬化阶梯** | 修复重复出现的问题时，**按从 Level 1 到 Level 4 的优先顺序选用最高可用层级**：<br>1. **Level 1 架构消除**：收口单一数据源（如 `lib/api.ts`、`storage_paths.py`），移除会导致未来 Agent 误抄的双份逻辑或死代码；<br>2. **Level 2 自解释静态门禁**：在 [tests/test_static_contracts.py](../tests/test_static_contracts.py) 编写秒级静态守卫，**报错文案直接点名应改用的文件、函数或规范条款**；<br>3. **Level 3 行为单测**：编写针对可观测输入输出的行为单测；<br>4. **Level 4 文字规则兜底**：仅用于无法结构化判定的主观要求；当更高层级已杜绝某错误时及时精简冗余文字。 |
+| **四级防呆硬化阶梯** | 修复重复出现的问题时，**按从 Level 1 到 Level 4 的优先顺序选用最高可用层级**：<br>1. **Level 1 架构消除**：收口单一数据源（如 `lib/api.ts`、`storage_paths.py`），移除会导致未来 Agent 误抄的双份逻辑或死代码；<br>2. **Level 2 自解释静态门禁**：在 [tests/test_static_contracts.py](../tests/test_static_contracts.py) / [tests/test_promoted_lints.py](../tests/test_promoted_lints.py) 编写秒级静态守卫，**报错文案直接点名应改用的文件、函数或规范条款**；<br>3. **Level 3 行为单测**：编写针对可观测输入输出的行为单测；<br>4. **Level 4 文字规则兜底**：仅用于无法结构化判定的主观要求；当更高层级已杜绝某错误时及时精简冗余文字。 |
 
 ---
 
@@ -83,7 +83,7 @@
 |---|---|---|
 | 受控架构/CI/部署/鉴权文件未经 Maintainer 授权禁改 | Level 2 静态门禁 | [`tests/lib/protected_paths_gate.py`](../tests/lib/protected_paths_gate.py) + `.github/workflows/ci.yml`（需 `maintainer-approved` 标签） |
 | 治理文档四路导航完整性、行限与全仓相对路径零死链 | Level 2 静态门禁 | [`tests/test_static_contracts.py`](../tests/test_static_contracts.py) (`test_governance_routing_and_links`) |
-| `LESSONS.md` `reviewed-through` 游标与 `Seen 3×` 自动晋升不变量 | Level 2 静态门禁 | [`tests/test_static_contracts.py`](../tests/test_static_contracts.py) (`test_lessons_structure_and_promotion_invariant`) |
+| `LESSONS.md` `reviewed-through` 游标与 `Seen 3×` 按 Level 2/3/4 自动晋升分流不变量 | Level 2 静态门禁 | [`tests/test_static_contracts.py`](../tests/test_static_contracts.py) (`test_lessons_structure_and_promotion_invariant`) + [`tests/test_promoted_lints.py`](../tests/test_promoted_lints.py) |
 | GitHub Actions 每晚增量检测、路径写白名单边界与游标推进契约 | Level 2/3 静态 + 行为单测 | [`scripts/check_lessons_delta.py`](../scripts/check_lessons_delta.py)、[`scripts/nightly_lessons_agent.py`](../scripts/nightly_lessons_agent.py) + [`tests/test_nightly_lessons.py`](../tests/test_nightly_lessons.py) |
 | `pull_request_target` Workflow 严禁检出 PR 头分支或合并引用 | Level 2 静态门禁 | [`tests/test_static_contracts.py`](../tests/test_static_contracts.py) (`test_workflow_pull_request_target_safety`) |
 | 前端组件禁越层直读鉴权键或新增裸 `fetch("/api/...")` | Level 2 静态门禁 | [`tests/test_static_contracts.py`](../tests/test_static_contracts.py) (`test_frontend_auth_storage_and_api_layering`) |

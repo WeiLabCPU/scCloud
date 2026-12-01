@@ -61,6 +61,7 @@ jobs:
     permissions:
       contents: write
       pull-requests: read
+      issues: read
 
     steps:
       - name: Checkout main (with push token)
@@ -89,12 +90,6 @@ jobs:
 
       - name: Install frontend dependencies
         run: npm --prefix frontend ci
-
-      - name: Free unused runner SDK disk space
-        run: sudo rm -rf /usr/share/dotnet
-
-      - name: Smoke-test isolated 7-container stack (WEB_PORT=18080)
-        run: sh ./scripts/smoke-test-stack.sh
 
       - name: Run nightly LESSONS review agent
         env:

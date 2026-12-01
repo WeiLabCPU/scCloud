@@ -48,9 +48,9 @@
 ### 子系统 F：一键部署、容器编排与 CI/CD 流水线
 - **职责**：Rootless Docker / Podman 兼容引导、交互/非交互代理诊断同步、旧部署目录无损迁移、GHCR 镜像构建发布与工程防呆门禁。
 - **真值源码**：
-  - 启动与运维脚本：[`start.sh`](../../start.sh)、[`scripts/setup-wizard.sh`](../../scripts/setup-wizard.sh)、[`scripts/sccloud-ops.sh`](../../scripts/sccloud-ops.sh)、[`scripts/publish-r-engine-version.sh`](../../scripts/publish-r-engine-version.sh)、[`scripts/run-checks.sh`](../../scripts/run-checks.sh)
+  - 启动与运维脚本：[`start.sh`](../../start.sh)、[`scripts/setup-wizard.sh`](../../scripts/setup-wizard.sh)、[`scripts/sccloud-ops.sh`](../../scripts/sccloud-ops.sh)、[`scripts/publish-r-engine-version.sh`](../../scripts/publish-r-engine-version.sh)、[`scripts/smoke-test-stack.sh`](../../scripts/smoke-test-stack.sh)、[`scripts/run-checks.sh`](../../scripts/run-checks.sh)
   - 容器与反代配置：[`docker-compose.yml`](../../docker-compose.yml)、[`docker-compose.rootless.yml`](../../docker-compose.rootless.yml)、[`docker-compose.server.yml`](../../docker-compose.server.yml)、[`nginx/nginx.bridge.conf`](../../nginx/nginx.bridge.conf)
-  - CI 与治理守卫：[`tests/lib/protected_paths_gate.py`](../../tests/lib/protected_paths_gate.py)、[`tests/test_static_contracts.py`](../../tests/test_static_contracts.py)、[`docs/MAINTAINERS.md`](../MAINTAINERS.md)
+  - CI 与治理守卫：[`tests/lib/protected_paths_gate.py`](../../tests/lib/protected_paths_gate.py)、[`tests/test_static_contracts.py`](../../tests/test_static_contracts.py)、[`tests/test_promoted_lints.py`](../../tests/test_promoted_lints.py)、[`scripts/nightly_lessons_agent.py`](../../scripts/nightly_lessons_agent.py)、[`docs/MAINTAINERS.md`](../MAINTAINERS.md)
 
 ---
 
