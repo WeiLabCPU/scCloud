@@ -33,6 +33,9 @@ LEGACY_RAW_FETCH_ALLOWLIST: frozenset[str] = frozenset(
 TEMPFILE_FUNCS: frozenset[str] = frozenset(
     {"NamedTemporaryFile", "TemporaryDirectory", "mkdtemp", "mkstemp"}
 )
+DISALLOWED_LINT_NET_MODULES: frozenset[str] = frozenset(
+    {"urllib.request", "http.client", "socket", "requests", "httpx", "aiohttp"}
+)
 LESSONS_CURSOR_RE = re.compile(
     r"^<!-- reviewed-through: [0-9a-f]{7,40} \(\d{4}-\d{2}-\d{2} \d{2}:\d{2} [+-]\d{4}\) -->$"
 )
@@ -284,6 +287,66 @@ def scan_backend_tmp_ast(rel_path: str, py_source: str) -> list[str]:
     return errors
 
 
+def _is_disallowed_net_module(mod_name: str | None) -> bool:
+    """Return True if mod_name matches any disallowed external network module."""
+    if not mod_name:
+        return False
+    return any(
+        mod_name == blocked or mod_name.startswith(f"{blocked}.")
+        for blocked in DISALLOWED_LINT_NET_MODULES
+    )
+
+
+def check_promoted_lints_source(rel_path: str, py_source: str) -> list[str]:
+    """Validate structure and zero-network contract of tests/test_promoted_lints.py."""
+    try:
+        tree = ast.parse(py_source, filename=rel_path)
+    except SyntaxError as exc:
+        return [
+            f"{rel_path}:{exc.lineno or 1}: syntax error in promoted lint module: {exc.msg}."
+        ]
+
+    errors: list[str] = []
+    has_promoted_class = False
+    has_test_method = False
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ClassDef) and node.name == "PromotedLintsTest":
+            has_promoted_class = True
+            for item in node.body:
+                if isinstance(
+                    item, (ast.FunctionDef, ast.AsyncFunctionDef)
+                ) and item.name.startswith("test_"):
+                    has_test_method = True
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                if _is_disallowed_net_module(alias.name):
+                    errors.append(
+                        f"{rel_path}:{node.lineno}: disallowed network import '{alias.name}' in promoted lints. "
+                        "Use stdlib AST/regex scans on local files instead."
+                    )
+        elif isinstance(node, ast.ImportFrom):
+            mod = node.module or ""
+            imports_urllib_request = mod == "urllib" and any(
+                alias.name == "request" for alias in node.names
+            )
+            if _is_disallowed_net_module(mod) or imports_urllib_request:
+                errors.append(
+                    f"{rel_path}:{node.lineno}: disallowed network import from '{mod}' in promoted lints. "
+                    "Use stdlib AST/regex scans on local files instead."
+                )
+
+    if not has_promoted_class:
+        errors.append(
+            f"{rel_path}:1: missing required `class PromotedLintsTest(unittest.TestCase)`."
+        )
+    elif not has_test_method:
+        errors.append(
+            f"{rel_path}:1: `PromotedLintsTest` must define at least one `test_*` method."
+        )
+    return errors
+
+
 class StaticContractsTest(unittest.TestCase):
     def test_governance_routing_and_links(self) -> None:
         claude_text = (REPO_ROOT / "CLAUDE.md").read_text(encoding="utf-8")
@@ -378,6 +441,34 @@ class StaticContractsTest(unittest.TestCase):
             "def f():\n    return tempfile.mkdtemp(dir=get_settings().tmp_root)\n"
         )
         self.assertEqual(scan_backend_tmp_ast("backend/app/demo.py", good_py), [])
+
+        # 5. Promoted lints integrity guard positive & negative checks
+        missing_cls = "import unittest\nclass Other(unittest.TestCase):\n    def test_x(self): pass\n"
+        self.assertTrue(
+            any("PromotedLintsTest" in e for e in check_promoted_lints_source("tests/test_promoted_lints.py", missing_cls))
+        )
+        net_imp = (
+            "import unittest\nimport urllib.request\n"
+            "class PromotedLintsTest(unittest.TestCase):\n    def test_x(self): pass\n"
+        )
+        self.assertTrue(
+            any("urllib.request" in e for e in check_promoted_lints_source("tests/test_promoted_lints.py", net_imp))
+        )
+        good_lint = (
+            "import unittest\n"
+            "class PromotedLintsTest(unittest.TestCase):\n    def test_x(self): pass\n"
+        )
+        self.assertEqual(
+            check_promoted_lints_source("tests/test_promoted_lints.py", good_lint), []
+        )
+
+    def test_promoted_lints_module_integrity(self) -> None:
+        lint_path = REPO_ROOT / "tests" / "test_promoted_lints.py"
+        self.assertTrue(lint_path.is_file(), "Missing tests/test_promoted_lints.py")
+        errors = check_promoted_lints_source(
+            "tests/test_promoted_lints.py", lint_path.read_text(encoding="utf-8")
+        )
+        self.assertEqual(errors, [], "\n".join(errors))
 
 
 if __name__ == "__main__":
