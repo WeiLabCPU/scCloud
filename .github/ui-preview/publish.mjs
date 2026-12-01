@@ -92,9 +92,9 @@ export function renderPlayerHtml({ repo, pr, sha, manifest }) {
 </style>
 <main>
   <h1>#${escapeHtml(pr)} 界面与端到端流程预览</h1>
-  <p class="meta">commit ${escapeHtml(shortSha)} · <a href="https://github.com/${escapeHtml(repo)}/pull/${escapeHtml(pr)}">返回 PR</a>${manifest?.summary ? " · " + escapeHtml(manifest.summary) : ""}</p>
+  <p class="meta">commit ${escapeHtml(shortSha)} · <a href="https://github.com/${escapeHtml(repo)}/pull/${escapeHtml(pr)}">返回 PR</a></p>
   ${errors.length ? `<div class="warn"><strong>录制/实跑告警：</strong><ul>${errors.map((e) => `<li>${escapeHtml(e)}</li>`).join("")}</ul></div>` : ""}
-  ${manifest?.video ? `<figure><video src="${escapeHtml(manifest.video)}" controls autoplay muted playsinline poster="${escapeHtml(manifest.poster || "")}"></video><figcaption>红线为鼠标轨迹，红圈为点击操作，底部字幕为当前动作说明。</figcaption></figure>` : ""}
+  ${manifest?.video ? `<figure><video src="${escapeHtml(manifest.video)}" controls autoplay muted playsinline poster="${escapeHtml(manifest.poster || "")}"></video></figure>` : ""}
   ${shots.map((x) => `<figure><img src="${escapeHtml(x.file)}" alt="${escapeHtml(x.caption)}"><figcaption>${escapeHtml(x.scene)} · ${escapeHtml(x.caption)}</figcaption></figure>`).join("\n  ")}
 </main>
 </html>
