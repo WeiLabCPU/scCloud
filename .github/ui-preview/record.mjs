@@ -39,6 +39,21 @@ const FORBIDDEN = /退出|退出登录|登出|quit|删除|delete|remove|移除|�
 const log = (...a) => console.log("[ui-preview:record]", ...a);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+export function isAllowedBrowserUrl(rawUrl) {
+  try {
+    const u = new URL(String(rawUrl || ""));
+    if (["about:", "data:", "blob:"].includes(u.protocol)) {
+      return true;
+    }
+    if (["http:", "https:", "ws:", "wss:"].includes(u.protocol)) {
+      return u.hostname === "127.0.0.1" || u.hostname === "localhost";
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
 export function ensureSafeOutDir(outDir) {
   const resolved = path.resolve(outDir || "ui-preview-out");
   for (const keep of [process.cwd(), os.homedir(), path.parse(resolved).root]) {
@@ -627,9 +642,19 @@ export async function recordMain() {
     await page.evaluate(([x, y]) => window.__uiPreviewAt?.(x, y), [mouse.x, mouse.y]);
   }
 
+  async function installNetworkSandbox(context) {
+    await context.route("**/*", (route) => {
+      if (isAllowedBrowserUrl(route.request().url())) {
+        return route.continue();
+      }
+      return route.abort("blockedbyclient");
+    });
+  }
+
   // Phase 1: collect live DOM outlines across views.
   const ctxOpts = { viewport: VIEW, deviceScaleFactor: 2, locale: LOCALE, colorScheme: "light" };
   const inspectCtx = await browser.newContext(ctxOpts);
+  await installNetworkSandbox(inspectCtx);
   await installAuthInitScript(inspectCtx, "analysis");
   const lp = await inspectCtx.newPage();
   const outlines = {};
@@ -704,6 +729,7 @@ export async function recordMain() {
   // Phase 3: record 2x video & screenshots.
   if (plan.scenes.length) {
     const rec = await browser.newContext({ ...ctxOpts, recordVideo: { dir: path.join(OUT, "raw"), size: VIEW } });
+    await installNetworkSandbox(rec);
     await installAuthInitScript(rec, plan.scenes[0]?.start || "analysis");
     await rec.addInitScript({ path: path.join(here, "cursor.js") });
     const page = await rec.newPage();

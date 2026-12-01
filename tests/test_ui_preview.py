@@ -248,9 +248,17 @@ import assert from "node:assert/strict";
 import {{
   callLlmJson,
   buildSecretNeedles,
+  isAllowedBrowserUrl,
   scanTextForSecrets,
   resolveLlmConfig,
 }} from {json.dumps(RECORD_MJS.resolve().as_uri())};
+
+assert.equal(isAllowedBrowserUrl("http://127.0.0.1:18080/api/health"), true);
+assert.equal(isAllowedBrowserUrl("ws://localhost:18080/ws"), true);
+assert.equal(isAllowedBrowserUrl("data:image/png;base64,AAAA"), true);
+assert.equal(isAllowedBrowserUrl("blob:http://127.0.0.1:18080/123"), true);
+assert.equal(isAllowedBrowserUrl("https://evil.example/exfil"), false);
+assert.equal(isAllowedBrowserUrl("https://fonts.googleapis.com/css2"), false);
 
 const cfg = resolveLlmConfig({{ LLM_API_KEY: {json.dumps(secret)}, LLM_BASE_URL: {json.dumps(base_url)} }});
 assert.equal(cfg.baseUrl, {json.dumps(base_url)});

@@ -233,11 +233,12 @@ async function pushMediaOrphan({ repo, token, pr, sha, inDir }) {
       }
       for (const entry of await fs.readdir(work).catch(() => [])) {
         const m = /^pr-(\d+)$/.exec(entry);
-        if (m && (Number(m[1]) === pr || !openPrs.has(Number(m[1])))) {
+        if (m && !openPrs.has(Number(m[1]))) {
           await fs.rm(path.join(work, entry), { recursive: true, force: true });
         }
       }
       const dest = path.join(work, `pr-${pr}`, shortSha);
+      await fs.rm(dest, { recursive: true, force: true });
       await fs.mkdir(dest, { recursive: true });
       for (const f of await fs.readdir(inDir)) {
         const srcPath = path.join(inDir, f);
