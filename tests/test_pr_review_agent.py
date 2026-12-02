@@ -627,7 +627,7 @@ class PRReviewAgentTests(unittest.TestCase):
 
             structured_json = {
                 "language": "zh",
-                "overview": "Review mode: initial\n本 PR 新增了分片拆分函数，核心循环结构清晰，但分片参数长度存在崩溃风险。",
+                "overview": "🔧 Review mode: initial\n✅ 本 PR 新增了分片拆分函数，核心循环结构清晰，但分片参数长度存在崩溃风险。",
                 "verified_ok": ["✅ 已确认未修改受保护配置目录。"],
                 "followup_resolutions": [],
                 "findings": [
@@ -638,7 +638,7 @@ class PRReviewAgentTests(unittest.TestCase):
                         "start_line": 10,
                         "line": 11,
                         "side": "RIGHT",
-                        "explanation": "这里把长度仅为分片数的 partNames 传给了 split(genesLeft, ...)，运行期 R 会报错退出。",
+                        "explanation": "🔴 这里把长度仅为分片数的 partNames 传给了 split(genesLeft, ...)，运行期 R 会报错退出。",
                         "current_code": "genesSplit <- split(genesLeft, partNames)",
                         "suggested_code": "genesSplit <- split(\n  genesLeft,\n  ceiling(seq_along(genesLeft) / 2000)\n)",
                         "code_lang": "r",
@@ -751,7 +751,7 @@ class PRReviewAgentTests(unittest.TestCase):
             self.assertIn("run_new(chunk_size = 2000)", body1)
             self.assertNotIn("Review mode:", body1)
             self.assertNotIn("✅", body1)
-            for badge in ("🔴", "🟠", "🟡", "🟢"):
+            for badge in ("🔴", "🟠", "🟡", "🟢", "🔧"):
                 self.assertNotIn(badge, body1)
                 self.assertNotIn(badge, str(inline_list[0]["body"]))
             self.assertTrue(has_blocking_findings(body1))

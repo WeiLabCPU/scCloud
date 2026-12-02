@@ -512,9 +512,12 @@ def render_review_output(
     """Render top-level PR review Markdown plus validated GitHub inline review comments."""
     _ = review_mode  # Preserved for caller compatibility without printing robotic mode labels.
     raw_lang = str(structured.get("language") or "").strip().lower()
-    overview_text = _REVIEW_MODE_PREFIX_RE.sub(
-        "", _scrub_secrets(str(structured.get("overview") or "").strip(), env)
-    ).strip()
+    overview_raw = _strip_leading_decorations(
+        _scrub_secrets(str(structured.get("overview") or "").strip(), env)
+    )
+    overview_text = _strip_leading_decorations(
+        _REVIEW_MODE_PREFIX_RE.sub("", overview_raw)
+    )
     is_en = raw_lang.startswith("en") and not _CJK_RE.search(overview_text)
 
     verified_raw = structured.get("verified_ok")
@@ -560,8 +563,10 @@ def render_review_output(
         title = _strip_leading_decorations(
             _scrub_secrets(str(item.get("title") or "").strip(), env)
         ) or ("Untitled finding" if is_en else "未命名问题")
-        explanation = _scrub_secrets(
-            str(item.get("explanation") or item.get("reason") or "").strip(), env
+        explanation = _strip_leading_decorations(
+            _scrub_secrets(
+                str(item.get("explanation") or item.get("reason") or "").strip(), env
+            )
         )
         current_code = _scrub_secrets(
             str(item.get("current_code") or "").strip("\n"), env
