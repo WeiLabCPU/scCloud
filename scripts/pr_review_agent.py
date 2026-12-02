@@ -4,15 +4,17 @@
 from __future__ import annotations
 
 import argparse
-from dataclasses import replace
+import base64
+from dataclasses import dataclass, field, replace
 import importlib.util
 import json
 import os
 import re
 import subprocess
 import sys
+import urllib.parse
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
 REPO_ROOT_DEFAULT = Path(__file__).resolve().parents[1]
 SCRIPTS_DIR = Path(__file__).resolve().parent
@@ -46,6 +48,238 @@ except ImportError:  # pragma: no cover - immune to shadowed site-packages `test
 
 BOT_MARKER = "*scCloud Review Bot*"
 
+PR_REVIEW_TOOL_NAMES: frozenset[str] = READ_ONLY_TOOL_NAMES | {"read_pr_file"}
+
+_READ_PR_FILE_OPENAI_TOOL: dict[str, Any] = {
+    "type": "function",
+    "function": {
+        "name": "read_pr_file",
+        "description": (
+            "Read a file from the PR head commit via GitHub API "
+            "(in memory, 1-based line numbers) to inspect post-change code context."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+                "start_line": {"type": "integer", "minimum": 1},
+                "end_line": {"type": "integer", "minimum": 1},
+            },
+            "required": ["path"],
+        },
+    },
+}
+
+PR_REVIEW_OPENAI_TOOLS: list[dict[str, Any]] = [
+    *READ_ONLY_OPENAI_TOOLS,
+    _READ_PR_FILE_OPENAI_TOOL,
+]
+
+PR_REVIEW_ANTHROPIC_TOOLS: list[dict[str, Any]] = [
+    *READ_ONLY_ANTHROPIC_TOOLS,
+    {
+        "name": _READ_PR_FILE_OPENAI_TOOL["function"]["name"],
+        "description": _READ_PR_FILE_OPENAI_TOOL["function"]["description"],
+        "input_schema": _READ_PR_FILE_OPENAI_TOOL["function"]["parameters"],
+    },
+]
+
+
+def _coerce_positive_int(value: Any) -> int | None:
+    """Coerce an integer or digit string to a positive integer, ignoring bools."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value > 0 else None
+    if isinstance(value, str) and value.strip().isdigit():
+        num = int(value.strip())
+        return num if num > 0 else None
+    return None
+
+
+def _strip_diff_path(raw: str, prefix: str) -> str:
+    """Normalize a ---/+++ unified diff header path by unquoting and stripping a/ or b/."""
+    cleaned = raw.strip()
+    if len(cleaned) >= 2 and cleaned.startswith('"') and cleaned.endswith('"'):
+        cleaned = cleaned[1:-1]
+    if cleaned.startswith(prefix):
+        return cleaned[len(prefix) :]
+    return cleaned
+
+
+_HUNK_HEADER_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+
+
+@dataclass
+class DiffLineIndex:
+    """Per-file map of valid diff hunk line numbers on RIGHT and LEFT sides."""
+
+    right_hunks: dict[str, dict[int, int]] = field(default_factory=dict)
+    left_hunks: dict[str, dict[int, int]] = field(default_factory=dict)
+    changed_right: dict[str, set[int]] = field(default_factory=dict)
+    changed_left: dict[str, set[int]] = field(default_factory=dict)
+
+    def resolve_inline_anchor(
+        self,
+        path: str,
+        line: Any,
+        start_line: Any = None,
+        side: str = "RIGHT",
+    ) -> dict[str, Any] | None:
+        """Resolve a candidate path/line/start_line onto a valid single-hunk GitHub inline anchor."""
+        raw_path = str(path or "").strip()
+        while raw_path.startswith("./"):
+            raw_path = raw_path[2:]
+        known_paths = set(self.right_hunks) | set(self.left_hunks)
+        if raw_path in known_paths:
+            resolved_path = raw_path
+        elif (raw_path.startswith("a/") or raw_path.startswith("b/")) and raw_path[
+            2:
+        ] in known_paths:
+            resolved_path = raw_path[2:]
+        else:
+            return None
+
+        norm_side = "LEFT" if str(side or "").strip().upper() == "LEFT" else "RIGHT"
+        line_map = (
+            self.left_hunks.get(resolved_path, {})
+            if norm_side == "LEFT"
+            else self.right_hunks.get(resolved_path, {})
+        )
+        changed_set = (
+            self.changed_left.get(resolved_path, set())
+            if norm_side == "LEFT"
+            else self.changed_right.get(resolved_path, set())
+        )
+        target_line = _coerce_positive_int(line)
+        if not line_map or target_line is None:
+            return None
+
+        if target_line not in line_map:
+            candidates = [
+                cand for cand in line_map if abs(cand - target_line) <= 2
+            ]
+            if not candidates:
+                return None
+            candidates.sort(
+                key=lambda cand: (
+                    0 if cand in changed_set else 1,
+                    abs(cand - target_line),
+                    cand,
+                )
+            )
+            target_line = candidates[0]
+
+        anchor: dict[str, Any] = {
+            "path": resolved_path,
+            "line": target_line,
+            "side": norm_side,
+        }
+        start_int = _coerce_positive_int(start_line)
+        if (
+            start_int is not None
+            and 0 < start_int < target_line
+            and start_int in line_map
+            and line_map[start_int] == line_map[target_line]
+        ):
+            anchor["start_line"] = start_int
+            anchor["start_side"] = norm_side
+        return anchor
+
+
+def parse_and_annotate_diff(pr_diff: str) -> tuple[str, DiffLineIndex]:
+    """Annotate unified diff lines with [R<line>]/[L<line>] markers and index valid hunk lines."""
+    index = DiffLineIndex()
+    if not pr_diff:
+        return "", index
+
+    out_lines: list[str] = []
+    current_file = ""
+    pending_old_file = ""
+    in_hunk = False
+    hunk_id = 0
+    old_lineno = 0
+    new_lineno = 0
+
+    for line in pr_diff.splitlines():
+        if line.startswith("diff --git "):
+            in_hunk = False
+            hunk_id = 0
+            current_file = ""
+            pending_old_file = ""
+            out_lines.append(line)
+            continue
+
+        if not in_hunk and line.startswith("--- "):
+            raw_old = line[4:].strip()
+            pending_old_file = (
+                "" if raw_old == "/dev/null" else _strip_diff_path(raw_old, "a/")
+            )
+            out_lines.append(line)
+            continue
+
+        if not in_hunk and line.startswith("+++ "):
+            raw_new = line[4:].strip()
+            if raw_new == "/dev/null":
+                current_file = pending_old_file
+            else:
+                current_file = _strip_diff_path(raw_new, "b/")
+            pending_old_file = ""
+            out_lines.append(line)
+            continue
+
+        hunk_match = _HUNK_HEADER_RE.match(line)
+        if hunk_match:
+            old_lineno = int(hunk_match.group(1))
+            new_lineno = int(hunk_match.group(3))
+            hunk_id += 1
+            in_hunk = True
+            out_lines.append(line)
+            continue
+
+        if in_hunk:
+            if line.startswith("+"):
+                if current_file:
+                    index.right_hunks.setdefault(current_file, {})[new_lineno] = hunk_id
+                    index.changed_right.setdefault(current_file, set()).add(new_lineno)
+                out_lines.append(f"[R{new_lineno}] {line}")
+                new_lineno += 1
+            elif line.startswith("-"):
+                if current_file:
+                    index.left_hunks.setdefault(current_file, {})[old_lineno] = hunk_id
+                    index.changed_left.setdefault(current_file, set()).add(old_lineno)
+                out_lines.append(f"[L{old_lineno}] {line}")
+                old_lineno += 1
+            elif line.startswith(" "):
+                if current_file:
+                    index.right_hunks.setdefault(current_file, {})[new_lineno] = hunk_id
+                    index.left_hunks.setdefault(current_file, {})[old_lineno] = hunk_id
+                out_lines.append(f"[R{new_lineno}] {line}")
+                old_lineno += 1
+                new_lineno += 1
+            elif line.startswith("\\"):
+                out_lines.append(line)
+            else:
+                out_lines.append(line)
+        else:
+            out_lines.append(line)
+
+    annotated = "\n".join(out_lines)
+    if pr_diff.endswith("\n") and annotated:
+        annotated += "\n"
+    return annotated, index
+
+
+def _is_blocked_secret_path(parts: Sequence[str]) -> bool:
+    """Return True if repo-relative parts point to secrets/ or non-example .env files."""
+    if not parts:
+        return False
+    leaf = parts[-1]
+    is_env_secret = leaf == ".env" or (
+        leaf.startswith(".env.") and leaf != ".env.example"
+    )
+    return parts[0] == "secrets" or is_env_secret
+
 
 def _flatten_paginated_list(raw: Any) -> list[Any]:
     """Flatten `gh api --paginate --slurp` page lists or plain JSON lists cleanly."""
@@ -63,22 +297,75 @@ def _flatten_paginated_list(raw: Any) -> list[Any]:
 class ReadOnlyToolExecutor(ToolExecutor):
     """Read-only repository inspector blocking writes, command execution, and secret files."""
 
+    def __init__(
+        self,
+        repo_root: Path,
+        dry_run: bool = False,
+        *,
+        gh_repo: str = "",
+        head_sha: str = "",
+        env: Mapping[str, str] | None = None,
+    ) -> None:
+        super().__init__(repo_root, dry_run=dry_run)
+        self.gh_repo = gh_repo
+        self.head_sha = head_sha
+        self.env = env
+        self._pr_file_cache: dict[str, str] = {}
+
     def execute(self, name: str, args: dict[str, Any]) -> str:
-        """Execute only read_file or search_code; deny all mutating/exec tools."""
-        if name not in READ_ONLY_TOOL_NAMES:
+        """Execute only read_file, read_pr_file, or search_code; deny all mutating/exec tools."""
+        if name not in PR_REVIEW_TOOL_NAMES:
             return "ERROR: read-only review mode; write and command tools are disabled."
+        if name == "read_pr_file":
+            return self._read_pr_file(args)
         return super().execute(name, args)
 
     def _read_file(self, args: dict[str, Any]) -> str:
         parts = _split_clean_rel_path(str(args.get("path", "")))
-        if parts is not None:
-            leaf = parts[-1]
-            is_env_secret = leaf == ".env" or (
-                leaf.startswith(".env.") and leaf != ".env.example"
-            )
-            if parts[0] == "secrets" or is_env_secret:
-                return "ERROR: access to secret/env files is blocked in PR review mode."
+        if parts is not None and _is_blocked_secret_path(parts):
+            return "ERROR: access to secret/env files is blocked in PR review mode."
         return super()._read_file(args)
+
+    def _read_pr_file(self, args: dict[str, Any]) -> str:
+        parts = _split_clean_rel_path(str(args.get("path", "")))
+        if parts is None:
+            return "ERROR: invalid or out-of-repo path."
+        if _is_blocked_secret_path(parts):
+            return "ERROR: access to secret/env files is blocked in PR review mode."
+        if not self.gh_repo or not self.head_sha:
+            return "ERROR: PR head context unavailable for read_pr_file."
+        rel_posix = "/".join(parts)
+        if rel_posix not in self._pr_file_cache:
+            encoded_path = "/".join(urllib.parse.quote(p, safe="") for p in parts)
+            encoded_ref = urllib.parse.quote(self.head_sha, safe="")
+            endpoint = f"repos/{self.gh_repo}/contents/{encoded_path}?ref={encoded_ref}"
+            try:
+                payload = _gh_api_json(self.repo_root, endpoint, env=self.env)
+            except RuntimeError as exc:
+                return f"ERROR: unable to fetch PR file '{rel_posix}': {exc}"
+            if not isinstance(payload, Mapping) or payload.get("encoding") != "base64":
+                return (
+                    f"ERROR: unsupported PR file payload for '{rel_posix}' "
+                    "(not a regular text file)."
+                )
+            raw_b64 = str(payload.get("content") or "")
+            try:
+                decoded = base64.b64decode(raw_b64).decode("utf-8", errors="replace")
+            except (ValueError, TypeError) as exc:
+                return f"ERROR: failed to decode PR file '{rel_posix}': {exc}"
+            self._pr_file_cache[rel_posix] = decoded
+
+        lines = self._pr_file_cache[rel_posix].splitlines()
+        try:
+            start = max(1, int(args.get("start_line") or 1))
+            end = min(len(lines), int(args.get("end_line") or (start + 199)))
+        except (TypeError, ValueError):
+            return "ERROR: start_line and end_line must be integers."
+        if end < start:
+            return "(empty range)"
+        numbered = [f"{i}: {lines[i - 1]}" for i in range(start, end + 1)]
+        header = f"# UNTRUSTED PR HEAD FILE ({rel_posix} @ {self.head_sha[:7]})\n"
+        return (header + "\n".join(numbered))[:10000]
 
 
 def inspect_bot_reviews(
@@ -130,17 +417,244 @@ def inspect_bot_reviews(
 
 _FENCE_RE = re.compile(r"```[\s\S]*?```")
 _FINDINGS_HEADER_RE = re.compile(
-    r"^\s*(?:\*\*Findings\*\*|#{1,4}\s*Findings\b:?)\s*$",
+    r"^\s*(?:\*\*(?:Findings|发现的问题)\*\*|#{1,4}\s*(?:Findings\b|发现的问题\b).*?)\s*$",
     re.IGNORECASE | re.MULTILINE,
 )
 _NEXT_SECTION_RE = re.compile(
-    r"^\s*(?:\*\*(?:Questions|Summary|Testing)\*\*(?:\s*\([^)]*\))?|#{1,4}\s+\S)",
+    r"^\s*(?:\*\*(?:Questions|Summary|Testing|评审概览|已核查项|上一轮问题复核|测试建议)\*\*(?:\s*\([^)]*\))?|#{1,4}\s+\S)",
     re.IGNORECASE | re.MULTILINE,
 )
 _BLOCKING_SEVERITY_RE = re.compile(
     r"^\s*[-*]\s*(?:\*\*)?\[\s*(?:Blocker|Critical|Major)\s*\](?:\*\*)?",
     re.IGNORECASE | re.MULTILINE,
 )
+_CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+_FOLLOWUP_BRACKET_RE = re.compile(r"\[\s*(Blocker|Critical|Major)\s*\]", re.IGNORECASE)
+_SEVERITY_CANONICAL: dict[str, str] = {
+    "blocker": "Blocker",
+    "critical": "Critical",
+    "major": "Major",
+    "minor": "Minor",
+    "nit": "Nit",
+}
+_SEVERITY_BADGES: dict[str, str] = {
+    "Blocker": "🔴",
+    "Critical": "🔴",
+    "Major": "🟠",
+    "Minor": "🟡",
+    "Nit": "🟢",
+}
+_BLOCKING_SEVS: frozenset[str] = frozenset({"Blocker", "Critical", "Major"})
+
+
+def _normalize_severity(raw: Any) -> str:
+    """Normalize finding severity label into the canonical 5-level scale."""
+    key = str(raw or "").strip().lower()
+    return _SEVERITY_CANONICAL.get(key, "Minor")
+
+
+def _format_fenced_code(code: str, lang: str = "") -> list[str]:
+    """Wrap code inside Markdown backtick fences safely even if code contains ```."""
+    safe_lang = re.sub(r"[^a-zA-Z0-9_+-]", "", str(lang or ""))
+    fence = "````" if "```" in code else "```"
+    body_lines = code.strip("\n").splitlines()
+    return [f"{fence}{safe_lang}", *body_lines, fence]
+
+
+def parse_structured_review(raw_text: str) -> dict[str, Any] | None:
+    """Extract and parse a structured JSON review payload, or return None for plain Markdown."""
+    cleaned = (raw_text or "").strip()
+    if not cleaned:
+        return None
+    decoder = json.JSONDecoder()
+    candidates = [cleaned]
+    if cleaned.startswith("```"):
+        lines = cleaned.splitlines()
+        if len(lines) >= 2:
+            end_idx = -1 if lines[-1].strip() == "```" else len(lines)
+            inner = "\n".join(lines[1:end_idx]).strip()
+            if inner:
+                candidates.insert(0, inner)
+    for text in candidates:
+        try:
+            obj = json.loads(text)
+            if isinstance(obj, dict) and (
+                isinstance(obj.get("findings"), list)
+                or isinstance(obj.get("overview"), str)
+            ):
+                return obj
+        except json.JSONDecodeError:
+            pass
+        first_brace = text.find("{")
+        if first_brace != -1:
+            try:
+                obj, _end = decoder.raw_decode(text, first_brace)
+                if isinstance(obj, dict) and (
+                    isinstance(obj.get("findings"), list)
+                    or isinstance(obj.get("overview"), str)
+                ):
+                    return obj
+            except json.JSONDecodeError:
+                pass
+    return None
+
+
+def render_review_output(
+    structured: Mapping[str, Any],
+    diff_index: DiffLineIndex,
+    *,
+    review_mode: str,
+    force_expand_all: bool = False,
+    env: Mapping[str, str] | None = None,
+) -> tuple[str, list[dict[str, Any]], bool]:
+    """Render top-level PR review Markdown plus validated GitHub inline review comments."""
+    raw_lang = str(structured.get("language") or "").strip().lower()
+    overview_text = _scrub_secrets(str(structured.get("overview") or "").strip(), env)
+    is_en = raw_lang.startswith("en") and not _CJK_RE.search(overview_text)
+
+    verified_raw = structured.get("verified_ok")
+    verified_list = (
+        [_scrub_secrets(str(v).strip(), env) for v in verified_raw if str(v).strip()]
+        if isinstance(verified_raw, list)
+        else []
+    )
+    followup_raw = structured.get("followup_resolutions")
+    followup_list = (
+        [
+            _FOLLOWUP_BRACKET_RE.sub(
+                r"(\1)", _scrub_secrets(str(v).strip(), env)
+            )
+            for v in followup_raw
+            if str(v).strip()
+        ]
+        if isinstance(followup_raw, list)
+        else []
+    )
+
+    findings_raw = structured.get("findings")
+    findings = (
+        [f for f in findings_raw if isinstance(f, Mapping)]
+        if isinstance(findings_raw, list)
+        else []
+    )
+
+    inline_comments: list[dict[str, Any]] = []
+    finding_bullets: list[str] = []
+    blocking = False
+
+    for item in findings:
+        sev = _normalize_severity(item.get("severity"))
+        if sev in _BLOCKING_SEVS:
+            blocking = True
+        badge = _SEVERITY_BADGES[sev]
+        title = _scrub_secrets(str(item.get("title") or "").strip(), env) or (
+            "Untitled finding" if is_en else "未命名问题"
+        )
+        explanation = _scrub_secrets(
+            str(item.get("explanation") or item.get("reason") or "").strip(), env
+        )
+        current_code = _scrub_secrets(
+            str(item.get("current_code") or "").strip("\n"), env
+        )
+        suggested_code = _scrub_secrets(
+            str(item.get("suggested_code") or "").strip("\n"), env
+        )
+        code_lang = str(item.get("code_lang") or "").strip()
+
+        raw_path = str(item.get("path") or "").strip()
+        raw_line = item.get("line")
+        raw_start_line = item.get("start_line")
+        raw_side = str(item.get("side") or "RIGHT")
+
+        anchor = (
+            diff_index.resolve_inline_anchor(
+                raw_path, raw_line, start_line=raw_start_line, side=raw_side
+            )
+            if not force_expand_all and raw_path
+            else None
+        )
+
+        if anchor is not None:
+            inline_parts = [f"{badge} **[{sev}] {title}**"]
+            if explanation:
+                inline_parts.append(explanation)
+            if suggested_code.strip():
+                fix_hdr = "**Suggested fix:**" if is_en else "**建议修改：**"
+                fenced = "\n".join(_format_fenced_code(suggested_code, code_lang))
+                inline_parts.append(f"{fix_hdr}\n{fenced}")
+            inline_comments.append(
+                {**anchor, "body": _scrub_secrets("\n\n".join(inline_parts), env)}
+            )
+            loc_label = f"`{anchor['path']}:{anchor['line']}`"
+            note_suffix = (
+                " *(see inline comment)*" if is_en else "（详见下方行内批注）"
+            )
+            finding_bullets.append(
+                f"- **[{sev}]** {badge} {loc_label} — {title}{note_suffix}"
+            )
+            continue
+
+        clean_path = raw_path
+        while clean_path.startswith("./"):
+            clean_path = clean_path[2:]
+        line_int = _coerce_positive_int(raw_line)
+        loc_prefix = ""
+        if clean_path and line_int is not None:
+            loc_prefix = f"`{clean_path}:{line_int}` — "
+        elif clean_path:
+            loc_prefix = f"`{clean_path}` — "
+
+        block_lines = [f"- **[{sev}]** {badge} {loc_prefix}**{title}**"]
+        if explanation:
+            for exp_line in explanation.splitlines():
+                block_lines.append(f"  {exp_line}" if exp_line else "")
+        if current_code.strip():
+            cur_hdr = "  **Current code:**" if is_en else "  **当前相关代码：**"
+            block_lines.append(cur_hdr)
+            for code_line in _format_fenced_code(current_code, code_lang):
+                block_lines.append(f"  {code_line}")
+        if suggested_code.strip():
+            fix_hdr = "  **Suggested fix:**" if is_en else "  **建议修改：**"
+            block_lines.append(fix_hdr)
+            for code_line in _format_fenced_code(suggested_code, code_lang):
+                block_lines.append(f"  {code_line}")
+        finding_bullets.append("\n".join(block_lines))
+
+    sections: list[str] = []
+    summary_hdr = "### Review Summary" if is_en else "### 评审概览"
+    summary_lines = [summary_hdr, f"Review mode: {review_mode}"]
+    if overview_text:
+        summary_lines.extend(["", overview_text])
+    sections.append("\n".join(summary_lines))
+
+    if verified_list:
+        verified_hdr = "### Verified Items" if is_en else "### 已核查项"
+        sections.append(
+            "\n".join([verified_hdr, *(f"- ✅ {item}" for item in verified_list)])
+        )
+
+    if followup_list:
+        followup_hdr = (
+            "### Previous Review Follow-up" if is_en else "### 上一轮问题复核"
+        )
+        sections.append(
+            "\n".join([followup_hdr, *(f"- {item}" for item in followup_list)])
+        )
+
+    findings_hdr = "### Findings" if is_en else "### 发现的问题"
+    if finding_bullets:
+        findings_body = "\n\n".join(finding_bullets)
+    else:
+        findings_body = "- No issues found." if is_en else "- 未发现需要修改的问题。"
+    sections.append(f"{findings_hdr}\n{findings_body}")
+
+    testing_text = _scrub_secrets(str(structured.get("testing_gaps") or "").strip(), env)
+    if testing_text and testing_text.lower() not in {"none", "n/a", "无", "暂无"}:
+        testing_hdr = "### Testing Notes" if is_en else "### 测试建议"
+        sections.append(f"{testing_hdr}\n{testing_text}")
+
+    final_body = ensure_bot_signature(_scrub_secrets("\n\n".join(sections), env))
+    return final_body, inline_comments, blocking
 
 
 def has_blocking_findings(review_text: str) -> bool:
@@ -236,7 +750,7 @@ def build_pr_review_prompts(
         f"## Deterministic Protected-Paths Gate Result\n```\n{gate_message}\n```",
     ]
     if previous_review_body.strip():
-        prev_bounded = previous_review_body.strip()[:3500]
+        prev_bounded = previous_review_body.strip()[:6000]
         sections.append(
             f"## Previous Bot Review Context (follow-up comparison)\n```markdown\n{prev_bounded}\n```"
         )
@@ -244,8 +758,9 @@ def build_pr_review_prompts(
     sections.append(
         f"Review mode: {review_mode}\n"
         f"Current HEAD SHA: {head_sha}\n\n"
-        "Review the PR diff thoroughly using read-only tools only if surrounding base-branch context is needed, "
-        "then output the final review comment."
+        "Diff lines include `[R<line>]` (new file RIGHT line number) and `[L<line>]` (deleted old file LEFT line number). "
+        "Use `read_file` (base branch), `read_pr_file` (PR head branch), or `search_code` if surrounding context is needed, "
+        "then output ONLY the final structured JSON review object (or Markdown fallback)."
     )
     return system_prompt, "\n\n".join(sections)
 
@@ -404,6 +919,7 @@ def run_pr_review(
         raise RuntimeError(
             f"gh pr diff failed for #{resolved_pr} (exit {rc_diff}): {err_diff.strip()}"
         )
+    annotated_diff, diff_index = parse_and_annotate_diff(pr_diff)
 
     cfg = resolve_llm_config(
         env=env, base_url_arg=base_url, model_arg=model, provider_arg=provider
@@ -417,19 +933,56 @@ def run_pr_review(
         flush=True,
     )
 
+    previous_review_body = (
+        review_state["latest_review_body"] if review_state["is_follow_up"] else ""
+    )
+    if review_state["is_follow_up"]:
+        latest_rev_id = review_state["latest_review_id"]
+        try:
+            raw_inline = _gh_api_json(
+                repo_root,
+                f"repos/{resolved_repo}/pulls/{resolved_pr}/comments",
+                paginate=True,
+                env=env,
+            )
+            inline_list = _flatten_paginated_list(raw_inline)
+        except RuntimeError:
+            inline_list = []
+        prev_inline = [
+            c
+            for c in inline_list
+            if isinstance(c, Mapping)
+            and str(c.get("pull_request_review_id") or "") == latest_rev_id
+            and str(c.get("body") or "").strip()
+        ]
+        if prev_inline:
+            inline_lines = ["### Previous Inline Comments"]
+            for c in prev_inline[:20]:
+                c_path = str(c.get("path") or "")
+                c_line = c.get("line") or c.get("original_line") or ""
+                c_body = str(c.get("body") or "").strip()[:500]
+                inline_lines.append(f"- `{c_path}:{c_line}`:\n{c_body}")
+            previous_review_body = (
+                f"{previous_review_body.rstrip()}\n\n" + "\n\n".join(inline_lines)
+            ).strip()
+
     system_prompt, user_prompt = build_pr_review_prompts(
         repo_root,
         pr_meta,
-        pr_diff,
+        annotated_diff,
         review_mode=review_mode,
         head_sha=head_sha,
         gate_message=gate_message,
-        previous_review_body=(
-            review_state["latest_review_body"] if review_state["is_follow_up"] else ""
-        ),
+        previous_review_body=previous_review_body,
     )
 
-    executor = ReadOnlyToolExecutor(repo_root, dry_run=resolved_dry_run)
+    executor = ReadOnlyToolExecutor(
+        repo_root,
+        dry_run=resolved_dry_run,
+        gh_repo=resolved_repo,
+        head_sha=head_sha,
+        env=env,
+    )
     messages: list[dict[str, Any]] = [{"role": "user", "content": user_prompt}]
     active_cfg = cfg
     use_tools = True
@@ -445,8 +998,8 @@ def run_pr_review(
                 messages,
                 use_tools=allow_tools,
                 env=env,
-                openai_tools=READ_ONLY_OPENAI_TOOLS,
-                anthropic_tools=READ_ONLY_ANTHROPIC_TOOLS,
+                openai_tools=PR_REVIEW_OPENAI_TOOLS,
+                anthropic_tools=PR_REVIEW_ANTHROPIC_TOOLS,
             )
             return t, c, r, allow_tools
         except RuntimeError as exc:
@@ -465,8 +1018,8 @@ def run_pr_review(
                     messages,
                     use_tools=False,
                     env=env,
-                    openai_tools=READ_ONLY_OPENAI_TOOLS,
-                    anthropic_tools=READ_ONLY_ANTHROPIC_TOOLS,
+                    openai_tools=PR_REVIEW_OPENAI_TOOLS,
+                    anthropic_tools=PR_REVIEW_ANTHROPIC_TOOLS,
                 )
                 return t, c, r, False
             raise
@@ -531,8 +1084,8 @@ def run_pr_review(
     else:
         synthesis_prompt = (
             "Tool inspection budget reached. Do not call any more tools; using the PR diff "
-            "and all repository context gathered above, output ONLY the final PR review Markdown "
-            "following the exact Response Format."
+            "and all repository context gathered above, output ONLY the final structured JSON "
+            "review object following the exact Output Schema (or Markdown fallback)."
         )
         if (
             active_cfg.provider == "anthropic"
@@ -555,8 +1108,8 @@ def run_pr_review(
                 use_tools=use_tools,
                 force_text=True,
                 env=env,
-                openai_tools=READ_ONLY_OPENAI_TOOLS,
-                anthropic_tools=READ_ONLY_ANTHROPIC_TOOLS,
+                openai_tools=PR_REVIEW_OPENAI_TOOLS,
+                anthropic_tools=PR_REVIEW_ANTHROPIC_TOOLS,
             )
         except RuntimeError as exc:
             msg_lower = str(exc).lower()
@@ -570,8 +1123,8 @@ def run_pr_review(
                     use_tools=False,
                     force_text=False,
                     env=env,
-                    openai_tools=READ_ONLY_OPENAI_TOOLS,
-                    anthropic_tools=READ_ONLY_ANTHROPIC_TOOLS,
+                    openai_tools=PR_REVIEW_OPENAI_TOOLS,
+                    anthropic_tools=PR_REVIEW_ANTHROPIC_TOOLS,
                 )
             else:
                 raise
@@ -580,8 +1133,27 @@ def run_pr_review(
     scrubbed_text = _scrub_secrets(raw_final_text, env).strip()
     if not scrubbed_text:
         raise RuntimeError("LLM returned empty PR review comment.")
-    final_review = ensure_bot_signature(scrubbed_text)
-    blocking = has_blocking_findings(final_review)
+
+    structured = parse_structured_review(scrubbed_text)
+    if structured is not None:
+        final_review, inline_comments, blocking = render_review_output(
+            structured, diff_index, review_mode=review_mode, env=env
+        )
+    else:
+        final_review = ensure_bot_signature(scrubbed_text)
+        inline_comments = []
+        blocking = has_blocking_findings(final_review)
+
+    def _format_inline_previews(items: list[dict[str, Any]]) -> list[str]:
+        preview: list[str] = []
+        for idx, c in enumerate(items, start=1):
+            span = (
+                f"{c['start_line']}-{c['line']}"
+                if "start_line" in c
+                else str(c["line"])
+            )
+            preview.append(f"##### {idx}. `{c['path']}:{span}` ({c['side']})\n{c['body']}\n")
+        return preview
 
     summary_path = env.get("GITHUB_STEP_SUMMARY")
     if summary_path:
@@ -593,20 +1165,28 @@ def run_pr_review(
             f"- **Provider / Model**: `{active_cfg.provider}` / `{active_cfg.model}` (`{active_cfg.source_env}`)",
             f"- **Dry Run**: `{resolved_dry_run}`",
             f"- **Blocking Findings**: `{blocking}`",
+            f"- **Inline Comments**: `{len(inline_comments)}`",
             "",
             "#### Generated Review",
             final_review,
             "",
         ]
+        if inline_comments:
+            report.append("#### Inline Comments Preview")
+            report.extend(_format_inline_previews(inline_comments))
         with Path(summary_path).open("a", encoding="utf-8") as fh:
             fh.write("\n".join(report))
 
     if resolved_dry_run:
         print(
-            f"[pr-review] DRY-RUN generated review ({len(final_review)} chars); skipping PR comment post.",
+            f"[pr-review] DRY-RUN generated review ({len(final_review)} chars, "
+            f"{len(inline_comments)} inline comments); skipping PR comment post.",
             flush=True,
         )
         print(final_review)
+        if inline_comments:
+            print("\n--- DRY-RUN INLINE COMMENTS ---")
+            print("\n".join(_format_inline_previews(inline_comments)))
         return {
             "repo": resolved_repo,
             "pr_number": resolved_pr,
@@ -617,6 +1197,7 @@ def run_pr_review(
             "posted": False,
             "dry_run": True,
             "blocking_findings": blocking,
+            "inline_comments": len(inline_comments),
             "review_length": len(final_review),
         }
 
@@ -638,31 +1219,61 @@ def run_pr_review(
             "skipped": True,
             "posted": False,
             "blocking_findings": False,
+            "inline_comments": 0,
             "reason": "head_moved",
         }
 
-    post_payload = json.dumps(
-        {"event": "COMMENT", "commit_id": head_sha, "body": final_review},
-        ensure_ascii=False,
-    )
-    rc_post, _out_post, err_post = _run_gh(
-        repo_root,
-        [
-            "api",
-            f"repos/{resolved_repo}/pulls/{resolved_pr}/reviews",
-            "--method",
-            "POST",
-            "--input",
-            "-",
-        ],
-        stdin_text=post_payload,
-        env=env,
-    )
+    def _post_review(body_text: str, comments_list: list[dict[str, Any]]) -> tuple[int, str, str]:
+        payload_dict: dict[str, Any] = {
+            "event": "COMMENT",
+            "commit_id": head_sha,
+            "body": body_text,
+        }
+        if comments_list:
+            payload_dict["comments"] = comments_list
+        return _run_gh(
+            repo_root,
+            [
+                "api",
+                f"repos/{resolved_repo}/pulls/{resolved_pr}/reviews",
+                "--method",
+                "POST",
+                "--input",
+                "-",
+            ],
+            stdin_text=json.dumps(payload_dict, ensure_ascii=False),
+            env=env,
+        )
+
+    posted_inline = list(inline_comments)
+    rc_post, out_post, err_post = _post_review(final_review, posted_inline)
+    post_err_combined = f"{err_post}\n{out_post}".lower()
+    if (
+        rc_post != 0
+        and posted_inline
+        and ("422" in post_err_combined or "unprocessable" in post_err_combined)
+        and structured is not None
+    ):
+        print(
+            f"[pr-review] GitHub rejected inline comments (422) on {resolved_repo}#{resolved_pr}; "
+            "falling back to expanded top-level review.",
+            flush=True,
+        )
+        final_review, posted_inline, blocking = render_review_output(
+            structured,
+            diff_index,
+            review_mode=review_mode,
+            force_expand_all=True,
+            env=env,
+        )
+        rc_post, out_post, err_post = _post_review(final_review, [])
+
     if rc_post != 0:
         raise RuntimeError(f"Failed to post PR review (exit {rc_post}): {err_post.strip()}")
 
     print(
-        f"[pr-review] Posted review on {resolved_repo}#{resolved_pr} @ {head_sha[:7]} ({len(final_review)} chars).",
+        f"[pr-review] Posted review on {resolved_repo}#{resolved_pr} @ {head_sha[:7]} "
+        f"({len(final_review)} chars, {len(posted_inline)} inline comments).",
         flush=True,
     )
     return {
@@ -674,6 +1285,7 @@ def run_pr_review(
         "skipped": False,
         "posted": True,
         "blocking_findings": blocking,
+        "inline_comments": len(posted_inline),
         "review_length": len(final_review),
     }
 
