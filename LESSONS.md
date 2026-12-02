@@ -1,4 +1,4 @@
-<!-- reviewed-through: 383cb47 (2026-11-30 21:47 +0800) -->
+<!-- reviewed-through: 4a6c200 (2026-12-02 21:15 +0800) -->
 # 经验教训与防复发记录（Lessons Learned）
 
 每次改动代码或审核 PR 前请先阅读本文件；同时每晚由定时复盘 Agent 基于首行 `reviewed-through` 游标增量审查当日新增提交与 PR 评审记录，排查**二次返工**、**带病合入**与**验证过薄**问题。
@@ -35,6 +35,11 @@
    - 约束：完整栈冒烟测试在报告成功前，必须同时验证关键后台 Worker 的运行状态与实际消费循环就绪信号，不能用 HTTP 健康端点代替异步处理链路验证。
    - Seen 1× (2026-11-30)
 
+6. **AI PR 行内评论不得将差异外坐标吸附到附近代码行**
+   - 现象：PR #139 的评审已指出，`scripts/pr_review_agent.py` 的 `DiffLineIndex.resolve_inline_anchor()` 会把不在 diff hunk 内的目标行吸附到两行范围内的有效行；例如请求行 54 会被映射到第 52 行。这样可能把评审意见错误地挂到另一段代码，而不是使用 diff 外展开评论回退。尽管评审指出该风险，合并后的实现和测试仍保留吸附行为，属于带病合入及验证与评审结论未闭环。
+   - 约束：仅当模型给出的目标行确实存在于对应文件、对应 side 的 diff hunk 行映射中，才允许创建行内锚点；不得将无效坐标吸附到邻近行，应回退为展开评论。行为测试须覆盖“紧邻 hunk 但不在 hunk 中”的坐标，断言不生成错误锚点。
+   - Seen 1× (2026-12-02)
+
 ---
 
 ## 已晋升至代码标准（Moved to the code standards）
@@ -43,4 +48,3 @@
 - **前端双层鉴权存储与 API 封装唯一收口**：游客 `sessionStorage` 与正式用户 `localStorage` 键读写、401 刷新锁统一收口于 [frontend/src/app/lib/api.ts](frontend/src/app/lib/api.ts)，由 [tests/test_static_contracts.py](tests/test_static_contracts.py) 扫描拦截组件层越界直读与新增裸 `/api/` 请求。
 - **后端大临时文件严禁写入 `128MB /tmp` tmpfs**：所有上传分片、导出 ZIP 与格式转换临时目录必须落在 `get_settings().tmp_root`（`/data/projects/_tmp`），由 [tests/test_static_contracts.py](tests/test_static_contracts.py) AST 静态检查与 [backend/tests/test_tmp_storage.py](backend/tests/test_tmp_storage.py) 双重拦截。
 - **Podman 兼容健康检查 `CMD` 禁含空白字符**：`docker-compose*.yml` 健康检查参数禁止出现空格以免被 `podman.socket` 二次切分破坏，由 [tests/test_start_sh.sh](tests/test_start_sh.sh) `U26` 持续守卫。
-
