@@ -185,7 +185,7 @@ def build_pr_review_prompts(
 ) -> tuple[str, str]:
     """Build system and user prompts for read-only AI PR code review."""
     prompt_base = _read_bounded(
-        repo_root / ".github" / "prompts" / "mimo-pr-review.md", 8000
+        repo_root / ".github" / "prompts" / "pr-review.md", 8000
     )
     agents_doc = _read_bounded(repo_root / "AGENTS.md", 3000)
     lessons_doc = _read_bounded(repo_root / "LESSONS.md", 8000)

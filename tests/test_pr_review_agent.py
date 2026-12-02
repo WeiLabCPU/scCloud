@@ -134,13 +134,18 @@ class PRReviewAgentTests(unittest.TestCase):
         self.assertIn("Current HEAD SHA: deadbeef1234", user_prompt)
         self.assertIn("Earlier comment about /tmp", user_prompt)
         self.assertIn("protected-paths-gate: OK", user_prompt)
+        self.assertTrue((ROOT / ".github" / "workflows" / "pr-review.yml").is_file())
+        self.assertTrue((ROOT / ".github" / "prompts" / "pr-review.md").is_file())
+        self.assertFalse((ROOT / ".github" / "workflows" / "mimo-pr-review.yml").exists())
+        self.assertFalse((ROOT / ".github" / "prompts" / "mimo-pr-review.md").exists())
+        self.assertIn("scCloud — PR Review Assistant", sys_prompt)
 
     def test_run_pr_review_multi_turn_readonly_and_stale_head_guard(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)
             (repo / ".github" / "prompts").mkdir(parents=True)
             (repo / "docs").mkdir()
-            (repo / ".github" / "prompts" / "mimo-pr-review.md").write_text(
+            (repo / ".github" / "prompts" / "pr-review.md").write_text(
                 "System review rules", encoding="utf-8"
             )
             (repo / "AGENTS.md").write_text("# agents", encoding="utf-8")
@@ -307,7 +312,7 @@ class PRReviewAgentTests(unittest.TestCase):
             repo = Path(tmp)
             (repo / ".github" / "prompts").mkdir(parents=True)
             (repo / "docs").mkdir()
-            (repo / ".github" / "prompts" / "mimo-pr-review.md").write_text(
+            (repo / ".github" / "prompts" / "pr-review.md").write_text(
                 "System review rules", encoding="utf-8"
             )
             (repo / "AGENTS.md").write_text("# agents", encoding="utf-8")

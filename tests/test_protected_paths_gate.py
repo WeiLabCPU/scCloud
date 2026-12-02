@@ -15,7 +15,7 @@ class ProtectedPathsGateTest(unittest.TestCase):
     def test_protected_path_classification(self) -> None:
         protected = [
             ".github/workflows/ci.yml",
-            ".github/prompts/mimo-pr-review.md",
+            ".github/prompts/pr-review.md",
             "CLAUDE.md",
             "AGENTS.md",
             "LESSONS.md",
