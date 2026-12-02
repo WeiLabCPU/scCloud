@@ -23,7 +23,9 @@ from pr_review_agent import (  # noqa: E402
     _flatten_paginated_list,
     build_pr_review_prompts,
     ensure_bot_signature,
+    has_blocking_findings,
     inspect_bot_reviews,
+    main,
     run_pr_review,
 )
 
@@ -433,6 +435,72 @@ class PRReviewAgentTests(unittest.TestCase):
             self.assertIn("Tool inspection budget reached", last_msg["content"])
             self.assertTrue(result["dry_run"])
             self.assertGreater(result["review_length"], 0)
+
+    def test_blocking_findings_detection_and_main_exit_code(self) -> None:
+        for sev in ("Major", "Critical", "Blocker"):
+            self.assertTrue(
+                has_blocking_findings(
+                    f"**Findings**\n- [{sev}] GENIE3 crash — `scenic.R:28`\n\n**Summary**\nReview mode: initial\n{BOT_MARKER}"
+                ),
+                f"Expected {sev} finding to trigger blocking_findings",
+            )
+            self.assertTrue(
+                has_blocking_findings(
+                    f"### Findings\n* **[{sev}]** bug — `a.py:1`\n\n### Summary\nDone\n{BOT_MARKER}"
+                )
+            )
+
+        self.assertFalse(
+            has_blocking_findings(
+                f"**Findings**\n- [Minor] minor hint — `a.py:1`\n- [Nit] style\n\n**Summary**\nReview mode: initial\n{BOT_MARKER}"
+            )
+        )
+        self.assertFalse(
+            has_blocking_findings(f"**Findings**\n- 无。\n\n**Summary**\nReview mode: initial\n{BOT_MARKER}")
+        )
+        # Follow-up summary or fenced snippet mentioning [Major] must NOT trigger false failure.
+        followup = (
+            "**Findings**\n"
+            "- 未发现可确认的问题。\n"
+            "  ```markdown\n"
+            "  - [Major] quoted example only\n"
+            "  ```\n\n"
+            "**Summary**\n"
+            "Review mode: follow-up after new commits\n"
+            "- 此前 [Major] 问题已修复。\n\n"
+            f"{BOT_MARKER}"
+        )
+        self.assertFalse(has_blocking_findings(followup))
+
+        with patch("pr_review_agent.run_pr_review", return_value={"blocking_findings": True}):
+            self.assertEqual(main(["--repo", "WeiLabCPU/scCloud", "--pr-number", "121", "--dry-run"]), 1)
+        with patch("pr_review_agent.run_pr_review", return_value={"blocking_findings": False}):
+            self.assertEqual(main(["--repo", "WeiLabCPU/scCloud", "--pr-number", "121", "--dry-run"]), 0)
+
+        # Re-running against an already-reviewed head SHA must retain its blocking status.
+        existing_reviews = [
+            [
+                {
+                    "id": 88,
+                    "commit_id": "head_sha_existing",
+                    "submitted_at": "2026-12-02T01:00:00Z",
+                    "user": {"type": "Bot", "login": "github-actions[bot]"},
+                    "body": f"**Findings**\n- [Major] split length bug\n\n**Summary**\nReview mode: initial\n{BOT_MARKER}",
+                }
+            ]
+        ]
+
+        def _fake_gh(_root: Path, endpoint: str, *, paginate: bool = False, env: object = None) -> object:
+            if endpoint == "repos/WeiLabCPU/scCloud/pulls/121":
+                return {"head": {"sha": "head_sha_existing"}}
+            if endpoint == "repos/WeiLabCPU/scCloud/pulls/121/reviews":
+                return existing_reviews
+            raise AssertionError(f"Unexpected endpoint: {endpoint}")
+
+        with patch("pr_review_agent._gh_api_json", side_effect=_fake_gh):
+            skipped_res = run_pr_review(ROOT, repo="WeiLabCPU/scCloud", pr_number=121, dry_run=False)
+        self.assertTrue(skipped_res["skipped"])
+        self.assertTrue(skipped_res["blocking_findings"])
 
 
 if __name__ == "__main__":
