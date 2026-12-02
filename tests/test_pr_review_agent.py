@@ -627,13 +627,13 @@ class PRReviewAgentTests(unittest.TestCase):
 
             structured_json = {
                 "language": "zh",
-                "overview": "本 PR 新增了分片拆分函数，核心循环结构清晰，但分片参数长度存在崩溃风险。",
-                "verified_ok": ["已确认未修改受保护配置目录。"],
+                "overview": "Review mode: initial\n本 PR 新增了分片拆分函数，核心循环结构清晰，但分片参数长度存在崩溃风险。",
+                "verified_ok": ["✅ 已确认未修改受保护配置目录。"],
                 "followup_resolutions": [],
                 "findings": [
                     {
                         "severity": "Major",
-                        "title": "split 分组向量与基因数量不等长",
+                        "title": "🟠 split 分组向量与基因数量不等长",
                         "path": "r-engine/R/scenic.R",
                         "start_line": 10,
                         "line": 11,
@@ -749,6 +749,11 @@ class PRReviewAgentTests(unittest.TestCase):
             self.assertIn("（详见下方行内批注）", body1)
             self.assertIn("run_old(partNames)", body1)
             self.assertIn("run_new(chunk_size = 2000)", body1)
+            self.assertNotIn("Review mode:", body1)
+            self.assertNotIn("✅", body1)
+            for badge in ("🔴", "🟠", "🟡", "🟢"):
+                self.assertNotIn(badge, body1)
+                self.assertNotIn(badge, str(inline_list[0]["body"]))
             self.assertTrue(has_blocking_findings(body1))
             self.assertTrue(body1.endswith(BOT_MARKER))
 
@@ -918,6 +923,10 @@ class PRReviewAgentTests(unittest.TestCase):
             rendered = posted_bodies[0]
             self.assertIn("### 上一轮问题复核", rendered)
             self.assertIn("(Major)", rendered)
+            self.assertNotIn("Review mode:", rendered)
+            self.assertNotIn("✅", rendered)
+            for badge in ("🔴", "🟠", "🟡", "🟢"):
+                self.assertNotIn(badge, rendered)
             self.assertFalse(has_blocking_findings(rendered))
 
         # Direct Chinese active-finding sanity check for has_blocking_findings.
