@@ -8,6 +8,7 @@ from dataclasses import replace
 import importlib.util
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -104,10 +105,15 @@ def inspect_bot_reviews(
         reverse=True,
     )
 
-    has_review_for_head = any(
-        bool(current_head_sha) and str(r.get("commit_id") or "") == current_head_sha
-        for r in bot_reviews
+    head_review = next(
+        (
+            r
+            for r in bot_reviews
+            if current_head_sha and str(r.get("commit_id") or "") == current_head_sha
+        ),
+        None,
     )
+    has_review_for_head = head_review is not None
     latest = bot_reviews[0] if bot_reviews else None
     latest_commit = str(latest.get("commit_id") or "") if latest else ""
     is_follow_up = bool(
@@ -116,9 +122,38 @@ def inspect_bot_reviews(
     return {
         "has_review_for_head": has_review_for_head,
         "is_follow_up": is_follow_up,
+        "head_review_body": str(head_review.get("body") or "") if head_review else "",
         "latest_review_id": str(latest.get("id") or "") if latest else "",
         "latest_review_body": str(latest.get("body") or "") if latest else "",
     }
+
+
+_FENCE_RE = re.compile(r"```[\s\S]*?```")
+_FINDINGS_HEADER_RE = re.compile(
+    r"^\s*(?:\*\*Findings\*\*|#{1,4}\s*Findings\b:?)\s*$",
+    re.IGNORECASE | re.MULTILINE,
+)
+_NEXT_SECTION_RE = re.compile(
+    r"^\s*(?:\*\*(?:Questions|Summary|Testing)\*\*(?:\s*\([^)]*\))?|#{1,4}\s+\S)",
+    re.IGNORECASE | re.MULTILINE,
+)
+_BLOCKING_SEVERITY_RE = re.compile(
+    r"^\s*[-*]\s*(?:\*\*)?\[\s*(?:Blocker|Critical|Major)\s*\](?:\*\*)?",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+
+def has_blocking_findings(review_text: str) -> bool:
+    """Return True when the Findings section reports any [Blocker], [Critical], or [Major] bullet."""
+    stripped = _FENCE_RE.sub("", review_text or "")
+    header_match = _FINDINGS_HEADER_RE.search(stripped)
+    if header_match:
+        after = stripped[header_match.end() :]
+        next_match = _NEXT_SECTION_RE.search(after)
+        findings_block = after[: next_match.start()] if next_match else after
+    else:
+        findings_block = stripped
+    return bool(_BLOCKING_SEVERITY_RE.search(findings_block))
 
 
 def ensure_bot_signature(review_text: str) -> str:
@@ -318,8 +353,9 @@ def run_pr_review(
     review_state = inspect_bot_reviews(reviews, head_sha)
 
     if review_state["has_review_for_head"] and not resolved_force and not resolved_dry_run:
+        blocking = has_blocking_findings(str(review_state.get("head_review_body") or ""))
         print(
-            f"[pr-review] Review already exists for {resolved_repo}#{resolved_pr} @ {head_sha}; skipping.",
+            f"[pr-review] Review already exists for {resolved_repo}#{resolved_pr} @ {head_sha} (blocking={blocking}); skipping.",
             flush=True,
         )
         return {
@@ -328,6 +364,7 @@ def run_pr_review(
             "head_sha": head_sha,
             "skipped": True,
             "posted": False,
+            "blocking_findings": blocking,
             "reason": "already_reviewed_head",
         }
 
@@ -544,6 +581,7 @@ def run_pr_review(
     if not scrubbed_text:
         raise RuntimeError("LLM returned empty PR review comment.")
     final_review = ensure_bot_signature(scrubbed_text)
+    blocking = has_blocking_findings(final_review)
 
     summary_path = env.get("GITHUB_STEP_SUMMARY")
     if summary_path:
@@ -554,6 +592,7 @@ def run_pr_review(
             f"- **Review Mode**: `{review_mode}`",
             f"- **Provider / Model**: `{active_cfg.provider}` / `{active_cfg.model}` (`{active_cfg.source_env}`)",
             f"- **Dry Run**: `{resolved_dry_run}`",
+            f"- **Blocking Findings**: `{blocking}`",
             "",
             "#### Generated Review",
             final_review,
@@ -577,6 +616,7 @@ def run_pr_review(
             "skipped": False,
             "posted": False,
             "dry_run": True,
+            "blocking_findings": blocking,
             "review_length": len(final_review),
         }
 
@@ -597,6 +637,7 @@ def run_pr_review(
             "live_sha": live_sha,
             "skipped": True,
             "posted": False,
+            "blocking_findings": False,
             "reason": "head_moved",
         }
 
@@ -632,6 +673,7 @@ def run_pr_review(
         "model": active_cfg.model,
         "skipped": False,
         "posted": True,
+        "blocking_findings": blocking,
         "review_length": len(final_review),
     }
 
@@ -660,6 +702,13 @@ def main(argv: list[str] | None = None) -> int:
         force_review=True if args.force else None,
     )
     print(json.dumps(result, ensure_ascii=False, indent=2))
+    if result.get("blocking_findings"):
+        print(
+            "[pr-review] Blocking findings ([Blocker]/[Critical]/[Major]) detected; failing check.",
+            file=sys.stderr,
+            flush=True,
+        )
+        return 1
     return 0
 
 
