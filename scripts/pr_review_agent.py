@@ -430,19 +430,21 @@ _BLOCKING_SEVERITY_RE = re.compile(
 )
 _CJK_RE = re.compile(r"[\u4e00-\u9fff]")
 _FOLLOWUP_BRACKET_RE = re.compile(r"\[\s*(Blocker|Critical|Major)\s*\]", re.IGNORECASE)
+_REVIEW_MODE_PREFIX_RE = re.compile(
+    r"^\s*Review\s+mode\s*:\s*[^\n]*(?:\n+|$)", re.IGNORECASE
+)
+_DECORATION_PREFIX_RE = re.compile(r"^[\s✅☑️✔️🔴🟠🟡🟢🔧]+")
+_FALLBACK_REVIEW_MODE_LINE_RE = re.compile(
+    r"^\s*(?:[-*]\s*)?Review\s+mode\s*:\s*.*$", re.IGNORECASE
+)
+_DECORATION_INLINE_RE = re.compile(r"[✅☑️✔️🔴🟠🟡🟢🔧]+\s*")
+_FENCE_LINE_RE = re.compile(r"^\s*(```+|~~~+)")
 _SEVERITY_CANONICAL: dict[str, str] = {
     "blocker": "Blocker",
     "critical": "Critical",
     "major": "Major",
     "minor": "Minor",
     "nit": "Nit",
-}
-_SEVERITY_BADGES: dict[str, str] = {
-    "Blocker": "🔴",
-    "Critical": "🔴",
-    "Major": "🟠",
-    "Minor": "🟡",
-    "Nit": "🟢",
 }
 _BLOCKING_SEVS: frozenset[str] = frozenset({"Blocker", "Critical", "Major"})
 
@@ -451,6 +453,37 @@ def _normalize_severity(raw: Any) -> str:
     """Normalize finding severity label into the canonical 5-level scale."""
     key = str(raw or "").strip().lower()
     return _SEVERITY_CANONICAL.get(key, "Minor")
+
+
+def _strip_leading_decorations(text: str) -> str:
+    """Strip leading status/severity emojis and redundant whitespace from LLM text."""
+    return _DECORATION_PREFIX_RE.sub("", text).strip()
+
+
+def _clean_markdown_fallback(text: str) -> str:
+    """Remove Review mode labels and decorative emojis outside fenced code blocks."""
+    cleaned_lines: list[str] = []
+    in_fence = False
+    fence_char = ""
+    for line in (text or "").splitlines():
+        fence_match = _FENCE_LINE_RE.match(line)
+        if fence_match:
+            marker = fence_match.group(1)
+            if not in_fence:
+                in_fence = True
+                fence_char = marker[0]
+            elif marker[0] == fence_char:
+                in_fence = False
+                fence_char = ""
+            cleaned_lines.append(line)
+            continue
+        if in_fence:
+            cleaned_lines.append(line)
+            continue
+        if _FALLBACK_REVIEW_MODE_LINE_RE.match(line):
+            continue
+        cleaned_lines.append(_DECORATION_INLINE_RE.sub("", line))
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(cleaned_lines)).strip()
 
 
 def _format_fenced_code(code: str, lang: str = "") -> list[str]:
@@ -503,29 +536,41 @@ def render_review_output(
     structured: Mapping[str, Any],
     diff_index: DiffLineIndex,
     *,
-    review_mode: str,
+    review_mode: str = "",
     force_expand_all: bool = False,
     env: Mapping[str, str] | None = None,
 ) -> tuple[str, list[dict[str, Any]], bool]:
     """Render top-level PR review Markdown plus validated GitHub inline review comments."""
+    _ = review_mode  # Preserved for caller compatibility without printing robotic mode labels.
     raw_lang = str(structured.get("language") or "").strip().lower()
-    overview_text = _scrub_secrets(str(structured.get("overview") or "").strip(), env)
+    overview_raw = _strip_leading_decorations(
+        _scrub_secrets(str(structured.get("overview") or "").strip(), env)
+    )
+    overview_text = _strip_leading_decorations(
+        _REVIEW_MODE_PREFIX_RE.sub("", overview_raw)
+    )
     is_en = raw_lang.startswith("en") and not _CJK_RE.search(overview_text)
 
     verified_raw = structured.get("verified_ok")
     verified_list = (
-        [_scrub_secrets(str(v).strip(), env) for v in verified_raw if str(v).strip()]
+        [
+            cleaned
+            for v in verified_raw
+            if (cleaned := _strip_leading_decorations(_scrub_secrets(str(v), env)))
+        ]
         if isinstance(verified_raw, list)
         else []
     )
     followup_raw = structured.get("followup_resolutions")
     followup_list = (
         [
-            _FOLLOWUP_BRACKET_RE.sub(
-                r"(\1)", _scrub_secrets(str(v).strip(), env)
-            )
+            cleaned
             for v in followup_raw
-            if str(v).strip()
+            if (
+                cleaned := _strip_leading_decorations(
+                    _FOLLOWUP_BRACKET_RE.sub(r"(\1)", _scrub_secrets(str(v), env))
+                )
+            )
         ]
         if isinstance(followup_raw, list)
         else []
@@ -546,12 +591,13 @@ def render_review_output(
         sev = _normalize_severity(item.get("severity"))
         if sev in _BLOCKING_SEVS:
             blocking = True
-        badge = _SEVERITY_BADGES[sev]
-        title = _scrub_secrets(str(item.get("title") or "").strip(), env) or (
-            "Untitled finding" if is_en else "未命名问题"
-        )
-        explanation = _scrub_secrets(
-            str(item.get("explanation") or item.get("reason") or "").strip(), env
+        title = _strip_leading_decorations(
+            _scrub_secrets(str(item.get("title") or "").strip(), env)
+        ) or ("Untitled finding" if is_en else "未命名问题")
+        explanation = _strip_leading_decorations(
+            _scrub_secrets(
+                str(item.get("explanation") or item.get("reason") or "").strip(), env
+            )
         )
         current_code = _scrub_secrets(
             str(item.get("current_code") or "").strip("\n"), env
@@ -575,7 +621,7 @@ def render_review_output(
         )
 
         if anchor is not None:
-            inline_parts = [f"{badge} **[{sev}] {title}**"]
+            inline_parts = [f"**[{sev}] {title}**"]
             if explanation:
                 inline_parts.append(explanation)
             if suggested_code.strip():
@@ -590,7 +636,7 @@ def render_review_output(
                 " *(see inline comment)*" if is_en else "（详见下方行内批注）"
             )
             finding_bullets.append(
-                f"- **[{sev}]** {badge} {loc_label} — {title}{note_suffix}"
+                f"- **[{sev}]** {loc_label} — {title}{note_suffix}"
             )
             continue
 
@@ -604,7 +650,7 @@ def render_review_output(
         elif clean_path:
             loc_prefix = f"`{clean_path}` — "
 
-        block_lines = [f"- **[{sev}]** {badge} {loc_prefix}**{title}**"]
+        block_lines = [f"- **[{sev}]** {loc_prefix}**{title}**"]
         if explanation:
             for exp_line in explanation.splitlines():
                 block_lines.append(f"  {exp_line}" if exp_line else "")
@@ -622,15 +668,15 @@ def render_review_output(
 
     sections: list[str] = []
     summary_hdr = "### Review Summary" if is_en else "### 评审概览"
-    summary_lines = [summary_hdr, f"Review mode: {review_mode}"]
+    summary_lines = [summary_hdr]
     if overview_text:
-        summary_lines.extend(["", overview_text])
+        summary_lines.append(overview_text)
     sections.append("\n".join(summary_lines))
 
     if verified_list:
         verified_hdr = "### Verified Items" if is_en else "### 已核查项"
         sections.append(
-            "\n".join([verified_hdr, *(f"- ✅ {item}" for item in verified_list)])
+            "\n".join([verified_hdr, *(f"- {item}" for item in verified_list)])
         )
 
     if followup_list:
@@ -1140,7 +1186,7 @@ def run_pr_review(
             structured, diff_index, review_mode=review_mode, env=env
         )
     else:
-        final_review = ensure_bot_signature(scrubbed_text)
+        final_review = ensure_bot_signature(_clean_markdown_fallback(scrubbed_text))
         inline_comments = []
         blocking = has_blocking_findings(final_review)
 

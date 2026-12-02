@@ -211,7 +211,7 @@ class PRReviewAgentTests(unittest.TestCase):
                         {
                             "message": {
                                 "role": "assistant",
-                                "content": "**Findings**\n- None.\n\n**Summary**\nReview mode: initial\nNo blocking issues.\n\n**Testing**\nNot run (automation)",
+                                "content": "**Findings**\n- None.\n\n**Summary**\nReview mode: initial\n✅ No blocking issues.\n\n**Testing**\nNot run (automation)",
                             }
                         }
                     ]
@@ -283,6 +283,9 @@ class PRReviewAgentTests(unittest.TestCase):
             posted_json = json.loads(posted_calls[0][1] or "{}")
             self.assertEqual(posted_json["event"], "COMMENT")
             self.assertEqual(posted_json["commit_id"], "head_sha_1")
+            self.assertNotIn("Review mode:", posted_json["body"])
+            self.assertNotIn("✅", posted_json["body"])
+            self.assertIn("No blocking issues.", posted_json["body"])
             self.assertTrue(posted_json["body"].endswith(BOT_MARKER))
 
             # Verify stale-head check skips posting when live head moved during review
@@ -627,18 +630,18 @@ class PRReviewAgentTests(unittest.TestCase):
 
             structured_json = {
                 "language": "zh",
-                "overview": "本 PR 新增了分片拆分函数，核心循环结构清晰，但分片参数长度存在崩溃风险。",
-                "verified_ok": ["已确认未修改受保护配置目录。"],
+                "overview": "🔧 Review mode: initial\n✅ 本 PR 新增了分片拆分函数，核心循环结构清晰，但分片参数长度存在崩溃风险。",
+                "verified_ok": ["✅ 已确认未修改受保护配置目录。"],
                 "followup_resolutions": [],
                 "findings": [
                     {
                         "severity": "Major",
-                        "title": "split 分组向量与基因数量不等长",
+                        "title": "🟠 split 分组向量与基因数量不等长",
                         "path": "r-engine/R/scenic.R",
                         "start_line": 10,
                         "line": 11,
                         "side": "RIGHT",
-                        "explanation": "这里把长度仅为分片数的 partNames 传给了 split(genesLeft, ...)，运行期 R 会报错退出。",
+                        "explanation": "🔴 这里把长度仅为分片数的 partNames 传给了 split(genesLeft, ...)，运行期 R 会报错退出。",
                         "current_code": "genesSplit <- split(genesLeft, partNames)",
                         "suggested_code": "genesSplit <- split(\n  genesLeft,\n  ceiling(seq_along(genesLeft) / 2000)\n)",
                         "code_lang": "r",
@@ -749,6 +752,11 @@ class PRReviewAgentTests(unittest.TestCase):
             self.assertIn("（详见下方行内批注）", body1)
             self.assertIn("run_old(partNames)", body1)
             self.assertIn("run_new(chunk_size = 2000)", body1)
+            self.assertNotIn("Review mode:", body1)
+            self.assertNotIn("✅", body1)
+            for badge in ("🔴", "🟠", "🟡", "🟢", "🔧"):
+                self.assertNotIn(badge, body1)
+                self.assertNotIn(badge, str(inline_list[0]["body"]))
             self.assertTrue(has_blocking_findings(body1))
             self.assertTrue(body1.endswith(BOT_MARKER))
 
@@ -918,6 +926,10 @@ class PRReviewAgentTests(unittest.TestCase):
             rendered = posted_bodies[0]
             self.assertIn("### 上一轮问题复核", rendered)
             self.assertIn("(Major)", rendered)
+            self.assertNotIn("Review mode:", rendered)
+            self.assertNotIn("✅", rendered)
+            for badge in ("🔴", "🟠", "🟡", "🟢"):
+                self.assertNotIn(badge, rendered)
             self.assertFalse(has_blocking_findings(rendered))
 
         # Direct Chinese active-finding sanity check for has_blocking_findings.
