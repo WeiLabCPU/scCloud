@@ -211,7 +211,7 @@ class PRReviewAgentTests(unittest.TestCase):
                         {
                             "message": {
                                 "role": "assistant",
-                                "content": "**Findings**\n- None.\n\n**Summary**\nReview mode: initial\nNo blocking issues.\n\n**Testing**\nNot run (automation)",
+                                "content": "**Findings**\n- None.\n\n**Summary**\nReview mode: initial\n✅ No blocking issues.\n\n**Testing**\nNot run (automation)",
                             }
                         }
                     ]
@@ -283,6 +283,9 @@ class PRReviewAgentTests(unittest.TestCase):
             posted_json = json.loads(posted_calls[0][1] or "{}")
             self.assertEqual(posted_json["event"], "COMMENT")
             self.assertEqual(posted_json["commit_id"], "head_sha_1")
+            self.assertNotIn("Review mode:", posted_json["body"])
+            self.assertNotIn("✅", posted_json["body"])
+            self.assertIn("No blocking issues.", posted_json["body"])
             self.assertTrue(posted_json["body"].endswith(BOT_MARKER))
 
             # Verify stale-head check skips posting when live head moved during review

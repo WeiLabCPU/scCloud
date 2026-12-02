@@ -434,6 +434,11 @@ _REVIEW_MODE_PREFIX_RE = re.compile(
     r"^\s*Review\s+mode\s*:\s*[^\n]*(?:\n+|$)", re.IGNORECASE
 )
 _DECORATION_PREFIX_RE = re.compile(r"^[\s✅☑️✔️🔴🟠🟡🟢🔧]+")
+_FALLBACK_REVIEW_MODE_LINE_RE = re.compile(
+    r"^\s*(?:[-*]\s*)?Review\s+mode\s*:\s*.*$", re.IGNORECASE
+)
+_DECORATION_INLINE_RE = re.compile(r"[✅☑️✔️🔴🟠🟡🟢🔧]+\s*")
+_FENCE_LINE_RE = re.compile(r"^\s*(```+|~~~+)")
 _SEVERITY_CANONICAL: dict[str, str] = {
     "blocker": "Blocker",
     "critical": "Critical",
@@ -453,6 +458,32 @@ def _normalize_severity(raw: Any) -> str:
 def _strip_leading_decorations(text: str) -> str:
     """Strip leading status/severity emojis and redundant whitespace from LLM text."""
     return _DECORATION_PREFIX_RE.sub("", text).strip()
+
+
+def _clean_markdown_fallback(text: str) -> str:
+    """Remove Review mode labels and decorative emojis outside fenced code blocks."""
+    cleaned_lines: list[str] = []
+    in_fence = False
+    fence_char = ""
+    for line in (text or "").splitlines():
+        fence_match = _FENCE_LINE_RE.match(line)
+        if fence_match:
+            marker = fence_match.group(1)
+            if not in_fence:
+                in_fence = True
+                fence_char = marker[0]
+            elif marker[0] == fence_char:
+                in_fence = False
+                fence_char = ""
+            cleaned_lines.append(line)
+            continue
+        if in_fence:
+            cleaned_lines.append(line)
+            continue
+        if _FALLBACK_REVIEW_MODE_LINE_RE.match(line):
+            continue
+        cleaned_lines.append(_DECORATION_INLINE_RE.sub("", line))
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(cleaned_lines)).strip()
 
 
 def _format_fenced_code(code: str, lang: str = "") -> list[str]:
@@ -1155,7 +1186,7 @@ def run_pr_review(
             structured, diff_index, review_mode=review_mode, env=env
         )
     else:
-        final_review = ensure_bot_signature(scrubbed_text)
+        final_review = ensure_bot_signature(_clean_markdown_fallback(scrubbed_text))
         inline_comments = []
         blocking = has_blocking_findings(final_review)
 
