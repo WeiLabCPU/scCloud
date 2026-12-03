@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import ast
 import base64
 from dataclasses import dataclass, field, replace
 import importlib.util
@@ -460,6 +461,48 @@ def _strip_leading_decorations(text: str) -> str:
     return _DECORATION_PREFIX_RE.sub("", text).strip()
 
 
+def _coerce_text_field(raw: Any) -> str:
+    """Convert string or list-of-strings LLM output cleanly without Python list reprs."""
+    if isinstance(raw, list):
+        return "\n".join(str(x).strip() for x in raw if x is not None and str(x).strip())
+    return str(raw or "").strip()
+
+
+_EMPTY_GAP_PLACEHOLDERS: frozenset[str] = frozenset({"none", "n/a", "无", "暂无"})
+
+
+def _format_testing_gaps(raw: Any, env: Mapping[str, str] | None) -> str:
+    """Format string or list-valued testing_gaps as clean plain text or Markdown bullets."""
+    items: list[Any] | None = raw if isinstance(raw, list) else None
+    if items is None and isinstance(raw, str):
+        text_raw = raw.strip()
+        if text_raw.startswith("[") and text_raw.endswith("]"):
+            for parser in (json.loads, ast.literal_eval):
+                try:
+                    parsed = parser(text_raw)
+                    if isinstance(parsed, list):
+                        items = parsed
+                        break
+                except (ValueError, SyntaxError, json.JSONDecodeError):
+                    pass
+        if items is None:
+            cleaned = _strip_leading_decorations(_scrub_secrets(text_raw, env))
+            if not cleaned or cleaned.lower() in _EMPTY_GAP_PLACEHOLDERS:
+                return ""
+            return cleaned
+
+    if not items:
+        return ""
+    bullets: list[str] = []
+    for entry in items:
+        cleaned = _strip_leading_decorations(_scrub_secrets(str(entry or ""), env))
+        cleaned = re.sub(r"^\s*[-*•]\s+", "", cleaned).strip()
+        if not cleaned or cleaned.lower() in _EMPTY_GAP_PLACEHOLDERS:
+            continue
+        bullets.append(f"- {cleaned}")
+    return "\n".join(bullets)
+
+
 def _clean_markdown_fallback(text: str) -> str:
     """Remove Review mode labels and decorative emojis outside fenced code blocks."""
     cleaned_lines: list[str] = []
@@ -544,7 +587,7 @@ def render_review_output(
     _ = review_mode  # Preserved for caller compatibility without printing robotic mode labels.
     raw_lang = str(structured.get("language") or "").strip().lower()
     overview_raw = _strip_leading_decorations(
-        _scrub_secrets(str(structured.get("overview") or "").strip(), env)
+        _scrub_secrets(_coerce_text_field(structured.get("overview")), env)
     )
     overview_text = _strip_leading_decorations(
         _REVIEW_MODE_PREFIX_RE.sub("", overview_raw)
@@ -596,7 +639,7 @@ def render_review_output(
         ) or ("Untitled finding" if is_en else "未命名问题")
         explanation = _strip_leading_decorations(
             _scrub_secrets(
-                str(item.get("explanation") or item.get("reason") or "").strip(), env
+                _coerce_text_field(item.get("explanation") or item.get("reason")), env
             )
         )
         current_code = _scrub_secrets(
@@ -694,8 +737,8 @@ def render_review_output(
         findings_body = "- No issues found." if is_en else "- 未发现需要修改的问题。"
     sections.append(f"{findings_hdr}\n{findings_body}")
 
-    testing_text = _scrub_secrets(str(structured.get("testing_gaps") or "").strip(), env)
-    if testing_text and testing_text.lower() not in {"none", "n/a", "无", "暂无"}:
+    testing_text = _format_testing_gaps(structured.get("testing_gaps"), env)
+    if testing_text:
         testing_hdr = "### Testing Notes" if is_en else "### 测试建议"
         sections.append(f"{testing_hdr}\n{testing_text}")
 

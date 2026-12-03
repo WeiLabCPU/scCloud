@@ -658,7 +658,10 @@ class PRReviewAgentTests(unittest.TestCase):
                         "code_lang": "r",
                     },
                 ],
-                "testing_gaps": "补充多于 2000 个基因时的分片单元测试。",
+                "testing_gaps": [
+                    "- 补充多于 2000 个基因时的分片单元测试。",
+                    "✅ 覆盖空输入边界。",
+                ],
             }
 
             pr_meta = {
@@ -752,6 +755,11 @@ class PRReviewAgentTests(unittest.TestCase):
             self.assertIn("（详见下方行内批注）", body1)
             self.assertIn("run_old(partNames)", body1)
             self.assertIn("run_new(chunk_size = 2000)", body1)
+            self.assertIn(
+                "- 补充多于 2000 个基因时的分片单元测试。\n- 覆盖空输入边界。",
+                body1,
+            )
+            self.assertNotIn("['", body1)
             self.assertNotIn("Review mode:", body1)
             self.assertNotIn("✅", body1)
             for badge in ("🔴", "🟠", "🟡", "🟢", "🔧"):
