@@ -18,6 +18,13 @@ scenic_logcounts <- function(exprMat) {
   as.matrix(log2(exprMat + 1))
 }
 
+split_genie3_targets <- function(genesLeft, nParts) {
+  genesLeft <- sort(genesLeft)
+  nParts <- max(1L, as.integer(nParts))
+  partSize <- max(1L, ceiling(length(genesLeft) / nParts))
+  split(genesLeft, ceiling(seq_along(genesLeft) / partSize))
+}
+
 run_genie3_progress <- function(exprMat, scenicOptions, nParts, ntrees, nCores,
                                 send_msg, progress_start = 25, progress_end = 55) {
   genesLeft <- sort(rownames(exprMat))
@@ -25,8 +32,7 @@ run_genie3_progress <- function(exprMat, scenicOptions, nParts, ntrees, nCores,
   inputTFs <- allTFs[allTFs %in% rownames(exprMat)]
   if (length(inputTFs) == 0) stop("表达矩阵中没有可用于 GENIE3 的转录因子")
 
-  partNames <- as.character(seq_len(max(1L, as.integer(nParts))))
-  genesSplit <- suppressWarnings(split(genesLeft, partNames))
+  genesSplit <- split_genie3_targets(genesLeft, nParts)
   weightMatrices <- list()
   for (i in seq_along(genesSplit)) {
     pct <- round(progress_start + (progress_end - progress_start) *

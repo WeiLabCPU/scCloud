@@ -18,6 +18,22 @@ stopifnot(inherits(logcounts, "dgCMatrix"),
 empty_counts <- sparse_counts * 0
 stopifnot(inherits(scenic_logcounts(empty_counts), "dgCMatrix"),
           all(as.matrix(scenic_logcounts(empty_counts)) == 0))
+
+# GENIE3 target partitions must cover every gene exactly once, regardless of
+# whether the requested partition count divides the number of genes.
+genes <- sprintf("gene%04d", 1:4501)
+parts <- split_genie3_targets(genes, 3)
+stopifnot(
+  length(parts) == 3,
+  identical(sort(unlist(parts, use.names = FALSE)), genes),
+  length(unique(unlist(parts, use.names = FALSE))) == length(genes)
+)
+oversplit <- split_genie3_targets(genes[1:3], 10)
+stopifnot(
+  length(oversplit) == 3,
+  identical(sort(unlist(oversplit, use.names = FALSE)), genes[1:3])
+)
+
 set.seed(123)
 rankings <- AUCell::AUCell_buildRankings(logcounts, plotStats = FALSE,
                                        splitByBlocks = FALSE, verbose = FALSE)
