@@ -85,10 +85,27 @@ class UiPreviewWorkflowContractTest(unittest.TestCase):
         self.assertEqual(record_checkouts[0]["with"].get("path"), "harness")
         self.assertIn("default_branch", str(record_checkouts[0]["with"].get("ref", "")))
         self.assertIs(record_checkouts[0]["with"].get("persist-credentials"), False)
+        harness_sparse = str(record_checkouts[0]["with"].get("sparse-checkout", ""))
+        for required_sparse in (".github/ui-preview", "frontend", "nginx"):
+            self.assertIn(required_sparse, harness_sparse)
         self.assertEqual(record_checkouts[1]["with"].get("path"), "pr")
         self.assertEqual(record_checkouts[1]["with"].get("ref"), "${{ needs.detect.outputs.sha }}")
         self.assertIs(record_checkouts[1]["with"].get("persist-credentials"), False)
         self.assertIs(record_checkouts[1]["with"].get("allow-unsafe-pr-checkout"), True)
+
+        boot_step = next(
+            (s for s in record_job["steps"] if s.get("name") == "Boot 7-container PR stack & warm up real dataset"),
+            None,
+        )
+        self.assertIsNotNone(boot_step)
+        self.assertIn("BASE_SRC_DIR", boot_step.get("env", {}))
+
+        record_step = next(
+            (s for s in record_job["steps"] if s.get("name") == "Plan & record Playwright UI walkthrough"),
+            None,
+        )
+        self.assertIsNotNone(record_step)
+        self.assertEqual(record_step.get("env", {}).get("BASE_BEFORE_URL"), "http://127.0.0.1:18081")
 
         # Untrusted PR metadata must NEVER be interpolated directly into run: scripts,
         # and secrets.* inside record must ONLY be passed to trusted record.mjs (not run.sh).
@@ -214,6 +231,76 @@ const mdPages = renderPrSection({{
 }});
 assert.ok(mdPages.includes("[![播放录屏](https://github.com/WeiLabCPU/scCloud/blob/ui-previews/pr-112/abcdef1/poster.png?raw=true)](https://weilabcpu.github.io/scCloud/pr-112/abcdef1/)"));
 assert.ok(!mdPages.includes("preview.webp?raw=true"));
+
+const cmpManifest = {{
+  summary: "前后对比摘要",
+  comparison: true,
+  video: "preview.mp4",
+  webp: "preview.webp",
+  poster: "poster.png",
+  durationSec: 25,
+  scenes: [
+    {{
+      title: "差异基因",
+      shots: [
+        {{
+          file: "01-tab-after.png",
+          beforeFile: '01-tab-before"xss.png',
+          caption: "图例 | 切换 <script>alert(3)</script>",
+        }},
+        {{
+          file: "02-only-after.png",
+          caption: "仅 PR 新增页面",
+        }},
+      ],
+    }},
+  ],
+}};
+
+const cmpHtml = renderPlayerHtml({{
+  repo: "WeiLabCPU/scCloud",
+  pr: 112,
+  sha: "abcdef123456",
+  manifest: cmpManifest,
+}});
+assert.ok(cmpHtml.includes("max-width:1360px"));
+assert.ok(cmpHtml.includes('class="compare-grid"'));
+assert.ok(cmpHtml.includes("修改前（主干）"));
+assert.ok(cmpHtml.includes("修改后（当前 PR）"));
+assert.ok(cmpHtml.includes('src="01-tab-before&quot;xss.png"'));
+assert.ok(cmpHtml.includes('src="01-tab-after.png"'));
+assert.ok(!cmpHtml.includes("<script>alert(3)</script>"));
+assert.ok(cmpHtml.includes('src="02-only-after.png"'));
+
+const cmpMdPages = renderPrSection({{
+  repo: "WeiLabCPU/scCloud",
+  pr: 112,
+  sha: "abcdef123456",
+  manifest: cmpManifest,
+  runURL: "https://github.com/WeiLabCPU/scCloud/actions/runs/9",
+  pagesBase: "https://weilabcpu.github.io/scCloud/",
+  pagesLive: true,
+}});
+assert.ok(cmpMdPages.includes("前后状态对比截图（2 组）"));
+assert.ok(cmpMdPages.includes("[![播放前后对比录屏]"));
+assert.ok(cmpMdPages.includes("左：修改前主干 ｜ 右：修改后当前 PR"));
+assert.ok(cmpMdPages.includes("<table>"));
+assert.ok(cmpMdPages.includes("01-tab-before%22xss.png?raw=true"));
+assert.ok(cmpMdPages.includes("01-tab-after.png?raw=true"));
+assert.ok(!cmpMdPages.includes("<script>alert(3)</script>"));
+assert.ok(cmpMdPages.includes("02-only-after.png?raw=true"));
+
+const cmpMdNoVideo = renderPrSection({{
+  repo: "WeiLabCPU/scCloud",
+  pr: 112,
+  sha: "abcdef123456",
+  manifest: {{ comparison: true, scenes: cmpManifest.scenes }},
+  runURL: "",
+  pagesBase: null,
+  pagesLive: false,
+}});
+assert.ok(cmpMdNoVideo.includes("<table>"));
+assert.ok(cmpMdNoVideo.includes("01-tab-after.png?raw=true"));
 
 const gitEnv = buildGitAuthEnv("ghs_secret_tok", {{ PATH: "/usr/bin" }});
 assert.equal(gitEnv.GIT_TERMINAL_PROMPT, "0");
@@ -492,11 +579,115 @@ console.log("OK");
         proc = _run_node(script)
         self.assertEqual(proc.stdout.strip(), "OK")
 
+    def test_before_after_probe_pairing_and_ffmpeg_args(self) -> None:
+        class MockGatewayHandler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                if self.path == "/":
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(b"ok")
+                else:
+                    self.send_response(500)
+                    self.end_headers()
+
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+        class FailGatewayHandler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                self.send_response(503)
+                self.end_headers()
+
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+        ok_srv = HTTPServer(("127.0.0.1", 0), MockGatewayHandler)
+        bad_srv = HTTPServer(("127.0.0.1", 0), FailGatewayHandler)
+        t1 = threading.Thread(target=ok_srv.serve_forever, daemon=True)
+        t2 = threading.Thread(target=bad_srv.serve_forever, daemon=True)
+        t1.start()
+        t2.start()
+        try:
+            ok_url = f"http://127.0.0.1:{ok_srv.server_port}/"
+            bad_url = f"http://127.0.0.1:{bad_srv.server_port}"
+            script = f"""
+import assert from "node:assert/strict";
+import {{
+  probeBeforeBaseUrl,
+  buildSideBySideFfmpegArgs,
+  pairBeforeAfterShots,
+  stripShotKeys,
+}} from {json.dumps(RECORD_MJS.resolve().as_uri())};
+
+assert.equal(await probeBeforeBaseUrl({json.dumps(ok_url)}, "http://127.0.0.1:18080"), {json.dumps(ok_url.rstrip('/'))});
+assert.equal(await probeBeforeBaseUrl({json.dumps(ok_url)}, {json.dumps(ok_url.rstrip('/'))}), "");
+assert.equal(await probeBeforeBaseUrl("https://evil.example/app", "http://127.0.0.1:18080"), "");
+assert.equal(await probeBeforeBaseUrl({json.dumps(bad_url)}, "http://127.0.0.1:18080"), "");
+assert.equal(await probeBeforeBaseUrl("http://127.0.0.1:1", "http://127.0.0.1:18080"), "");
+
+const args = buildSideBySideFfmpegArgs({{
+  beforeVideoPath: "/tmp/before.webm",
+  beforeLeadSec: 1.25,
+  afterVideoPath: "/tmp/after.webm",
+  afterLeadSec: 2.5,
+  outMp4Path: "/tmp/preview.mp4",
+}});
+const idxBefore = args.indexOf("/tmp/before.webm");
+const idxAfter = args.indexOf("/tmp/after.webm");
+assert.ok(idxBefore > 0 && idxAfter > idxBefore, "beforeVideoPath must be input #0 (left) before afterVideoPath");
+assert.equal(args[args.indexOf("-ss") + 1], "1.25");
+assert.equal(args[idxAfter - 2], "2.50");
+const fc = args[args.indexOf("-filter_complex") + 1];
+assert.ok(fc.includes("scale=958:600"));
+assert.ok(fc.includes("pad=962:600"));
+assert.ok(fc.includes("hstack=inputs=2:shortest=0"));
+assert.ok(fc.includes("format=yuv420p"));
+
+const paired = pairBeforeAfterShots(
+  [
+    {{
+      title: "场景一",
+      shots: [
+        {{ shotKey: "0:0", file: "01-after.png", caption: "步骤A" }},
+        {{ shotKey: "0:1", file: "02-after.png", caption: "仅PR" }},
+      ],
+    }},
+  ],
+  [
+    {{
+      title: "场景一",
+      shots: [
+        {{ shotKey: "0:0", file: "01-before.png", caption: "步骤A" }},
+      ],
+    }},
+  ]
+);
+assert.equal(paired[0].shots[0].beforeFile, "01-before.png");
+assert.equal("shotKey" in paired[0].shots[0], false);
+assert.equal("beforeFile" in paired[0].shots[1], false);
+
+const stripped = stripShotKeys([{{ title: "T", shots: [{{ shotKey: "0:0", file: "a.png" }}] }}]);
+assert.equal("shotKey" in stripped[0].shots[0], false);
+console.log("OK");
+"""
+            proc = _run_node(script)
+            self.assertEqual(proc.stdout.strip(), "OK")
+        finally:
+            ok_srv.shutdown()
+            ok_srv.server_close()
+            bad_srv.shutdown()
+            bad_srv.server_close()
+
 
 class UiPreviewRunScriptTest(unittest.TestCase):
     def test_run_sh_syntax_and_shared_host_refusal(self) -> None:
         syntax = subprocess.run(["sh", "-n", str(RUN_SH)], capture_output=True, text=True)
         self.assertEqual(syntax.returncode, 0, syntax.stderr)
+        run_src = RUN_SH.read_text(encoding="utf-8")
+        self.assertIn("http://frontend-base:3000", run_src)
+        self.assertIn("nginx.base.conf", run_src)
+        self.assertIn("docker-compose.before.yml", run_src)
+        self.assertIn("up -d --no-deps frontend-base web-base", run_src)
 
         with tempfile.TemporaryDirectory(prefix="ui-preview-mock-") as tmp:
             bin_dir = Path(tmp) / "bin"

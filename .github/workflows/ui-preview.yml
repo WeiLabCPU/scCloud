@@ -77,7 +77,10 @@ jobs:
           ref: ${{ github.event.repository.default_branch }}
           path: harness
           persist-credentials: false
-          sparse-checkout: .github/ui-preview
+          sparse-checkout: |
+            .github/ui-preview
+            frontend
+            nginx
 
       - name: Checkout PR head commit
         uses: actions/checkout@v4
@@ -112,14 +115,17 @@ jobs:
         env:
           PR_DIR: ${{ github.workspace }}/pr
           HARNESS_DIR: ${{ github.workspace }}/harness/.github/ui-preview
+          BASE_SRC_DIR: ${{ github.workspace }}/harness
           WORK_DIR: ${{ runner.temp }}/sccloud-preview-work
           DIFF_FILE: ${{ runner.temp }}/pr-info/pr.diff
           OUT_DIR: ${{ runner.temp }}/ui-preview-out
+          PREVIEW_BEFORE_PORT: "18081"
         run: sh harness/.github/ui-preview/run.sh start
 
       - name: Plan & record Playwright UI walkthrough
         env:
           BASE_URL: http://127.0.0.1:18080
+          BASE_BEFORE_URL: http://127.0.0.1:18081
           SRC_DIR: ${{ runner.temp }}/sccloud-preview-work
           SEED_STATE_FILE: ${{ runner.temp }}/sccloud-preview-work/seed-state.json
           DIFF_FILE: ${{ runner.temp }}/pr-info/pr.diff

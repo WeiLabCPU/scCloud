@@ -9,13 +9,14 @@
    - 命中前端代码（`frontend/src/**`、`frontend/public/**` 等）、`nginx/`、`.github/ui-preview/`，或手动打上 **`ui-preview` 标签** / 通过 `workflow_dispatch` 指定 PR 号时触发；
    - 在 PR 描述底部写入/更新固定标记块 `<!-- sccloud-ui-preview:begin --> ... <!-- sccloud-ui-preview:end -->` 并上传 `pr-info` 工件。
 2. **`record`（隔离沙箱，`permissions: { contents: read }`，零仓库写权限）**
-   - `run.sh`、`seed.mjs`、`record.mjs` 与 `cursor.js` 仍从受信任 `main` 检出，防止恶意 Fork PR 篡改防泄密熔断逻辑；
+   - `run.sh`、`seed.mjs`、`record.mjs` 与 `cursor.js` 仍从受信任 `main` 检出，防止恶意 Fork PR 篡改防泄密熔断逻辑；同时按稀疏检出加载 `main` 的 `frontend/` 与 `nginx/` 用于前后对比；
    - PR 代码在独立临时目录编译并拉起完整 7 容器栈（`127.0.0.1:18080`）：若 Diff 涉及 `frontend/` 则现场 `docker build` PR 前端镜像，若涉及 `backend/` 则现场 `docker build` PR 后端镜像，R 脚本变更通过 Compose bind-mount 即时生效；
+   - 涉及前端或网关改动时，在同一预热后端旁以零重跑数据集的方式加起 `main` 基准前端与网关（`127.0.0.1:18081`），共享同一个 `backend:8000` / R 引擎实例；
    - [`seed.mjs`](./seed.mjs) 登录 `admin`，创建演示项目并将内置 [`demo_subset.rds`](../../r-engine/data/datasets/demo-test-subset/demo_subset.rds)（1,000 个细胞）按真实分片上传 + R 引擎解析 + 全流程 Phase 1（质控、标准化、PCA/Harmony/UMAP 聚类、细胞注释）与 Phase 2（`markers` 差异基因）完整跑通；
-   - [`record.mjs`](./record.mjs) 调用通用 `LLM_BASE_URL` + `LLM_API_KEY`（携带 `x-opencode-session` 路由头）结合 `pr.diff` 与真实页面 DOM 大纲动态编排操作步骤，使用 Chromium 2x + 红色鼠标轨迹/点击波纹 + 中文步骤字幕录制高清 MP4、WebP 动图与分步截图；任意截图前及操作后运行 `checkLeak()` 屏幕防泄密熔断扫描，发现密钥立即中止并清空所有产物。
+   - [`record.mjs`](./record.mjs) 调用通用 `LLM_BASE_URL` + `LLM_API_KEY`（携带 `x-opencode-session` 路由头）结合 `pr.diff` 与真实页面 DOM 大纲动态编排操作步骤，先在 PR 端（`18080`）录制并完成自愈修正，再将定稿步骤回放到 `main` 基准端（`18081`，兼容 PR 新增控件软跳过），使用 Chromium 2x + 红色鼠标轨迹/点击波纹 + 顶部标签（`修改前 · 主干` / `修改后 · 当前 PR`）+ 中文步骤字幕合成为单条 `1920x600` 左右分屏对比 MP4、WebP 动图与成对前后对比截图；任意截图前及操作后均执行 `checkLeak()` 屏幕防泄密熔断扫描，发现密钥立即中止并清空所有产物。
 3. **`publish`（受信任主干，绝不执行 PR 代码）**
    - 将产物及静态播放器页面以 `--orphan` 孤儿提交方式推送到 `ui-previews` 分支，并自动清理已关闭 PR 的旧目录；
-   - 更新 PR 描述底部标记块，展示摘要、实跑/录制告警（如有）、网页播放器链接、MP4 下载以及分步高清截图。
+   - 更新 PR 描述底部标记块，展示摘要、实跑/录制告警（如有）、网页对比播放器链接、MP4 下载以及左右并排的修改前后高清对比截图。
 
 ## 手动触发与排查
 
