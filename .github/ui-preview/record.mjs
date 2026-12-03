@@ -773,6 +773,55 @@ export function pickBestCandidateIndex(candidates = [], { queryText = "", prefer
   return ranked[0].index;
 }
 
+const FALLBACK_BODY_TEXT_SELECTOR = "body *:not(script):not(style):not(noscript):not(template)";
+
+/** Collect visibility, disabled state, parent-chain ancestry, and clickability for matched nodes. */
+export function inspectMatchedElementsInPage(els = []) {
+  const list = Array.isArray(els) ? els : [];
+  const ancestorOfByIndex = list.map(() => []);
+  const indexByElement = new Map(list.map((node, index) => [node, index]));
+  list.forEach((node, childIndex) => {
+    for (let parent = node?.parentElement; parent; parent = parent.parentElement) {
+      const parentIndex = indexByElement.get(parent);
+      if (parentIndex !== undefined) ancestorOfByIndex[parentIndex].push(childIndex);
+    }
+  });
+  const isGreyButton = (btn) => {
+    if (!btn || btn.tagName?.toLowerCase() !== "button") return false;
+    const op = btn.style?.opacity ?? "";
+    return btn.style?.cursor === "default" && op !== "" && Number.isFinite(Number(op)) && Number(op) <= 0.5;
+  };
+  const isElemDisabled = (el, s) => {
+    if (Boolean(el.disabled) || el.getAttribute?.("aria-disabled") === "true" || s.pointerEvents === "none" || isGreyButton(el)) {
+      return true;
+    }
+    const ancBtn = el.closest?.("button");
+    if (ancBtn && (Boolean(ancBtn.disabled) || ancBtn.getAttribute?.("aria-disabled") === "true" || isGreyButton(ancBtn))) {
+      return true;
+    }
+    return Boolean(el.closest?.("fieldset[disabled], [aria-disabled='true']"));
+  };
+  return list.map((el, idx) => {
+    const r = el.getBoundingClientRect();
+    const s = window.getComputedStyle(el);
+    const shown = r.width > 0 && r.height > 0 && s.visibility !== "hidden" && s.display !== "none" && Number(s.opacity) !== 0;
+    const isClickable =
+      s.cursor === "pointer" ||
+      Boolean(
+        el.closest?.(
+          "button, a, label, summary, .cursor-pointer, [role='button'], [role='tab'], [role='switch'], [role='menuitem'], [role='option'], [role='checkbox'], [role='radio']"
+        )
+      );
+    return {
+      shown,
+      disabled: isElemDisabled(el, s),
+      ancestorOf: ancestorOfByIndex[idx],
+      isClickable,
+      text: (el.innerText || el.textContent || "").replace(/\s+/g, " ").trim(),
+    };
+  });
+}
+
 /** Resolve whether a `scroll` step targets a viewport edge, DOM element, or wheel delta. */
 export function resolveScrollTargetMode(step = {}) {
   const toVal = String(step?.to || "").trim();
@@ -796,7 +845,7 @@ export function resolveScrollTargetMode(step = {}) {
   if (textVal && !hasDy) {
     return {
       mode: "into-view",
-      selector: targetVal || "*",
+      selector: targetVal || FALLBACK_BODY_TEXT_SELECTOR,
       text: textVal,
       fallbackText: "",
     };
@@ -1051,71 +1100,46 @@ export async function recordMain() {
       throw new Error(`nothing visible matches ${step.target}${step.text ? ` with "${step.text}"` : ""} (0 total)`);
     }
     const checkDisabled = ["click", "type", "select"].includes(step.do);
-    const domMeta = await loc
-      .evaluateAll((els) => {
-        const isGreyButton = (btn) => {
-          if (!btn || btn.tagName?.toLowerCase() !== "button") return false;
-          const op = btn.style?.opacity ?? "";
-          return btn.style?.cursor === "default" && op !== "" && Number.isFinite(Number(op)) && Number(op) <= 0.5;
-        };
-        const isElemDisabled = (el) => {
-          const s = window.getComputedStyle(el);
-          if (Boolean(el.disabled) || el.getAttribute?.("aria-disabled") === "true" || s.pointerEvents === "none" || isGreyButton(el)) {
-            return true;
-          }
-          const ancBtn = el.closest?.("button");
-          if (ancBtn && (Boolean(ancBtn.disabled) || ancBtn.getAttribute?.("aria-disabled") === "true" || isGreyButton(ancBtn))) {
-            return true;
-          }
-          return Boolean(el.closest?.("fieldset[disabled], [aria-disabled='true']"));
-        };
-        return els.map((el, idx) => {
-          const s = window.getComputedStyle(el);
-          const ancestorOf = [];
-          for (let j = 0; j < els.length; j++) {
-            if (j !== idx && el.contains(els[j])) ancestorOf.push(j);
-          }
-          const isClickable =
-            s.cursor === "pointer" ||
-            Boolean(
-              el.closest?.(
-                "button, a, label, summary, .cursor-pointer, [role='button'], [role='tab'], [role='switch'], [role='menuitem'], [role='option'], [role='checkbox'], [role='radio']"
-              )
-            );
-          return {
-            disabled: isElemDisabled(el),
-            ancestorOf,
-            isClickable,
-            text: (el.innerText || el.textContent || "").replace(/\s+/g, " ").trim(),
-          };
-        });
-      })
-      .catch(() => []);
+    const domMeta = await loc.evaluateAll(inspectMatchedElementsInPage).catch(() => null);
 
-    const limit = domMeta.length ? Math.min(n, domMeta.length) : n;
-    const candidates = [];
     let sawDisabled = false;
-    for (let i = 0; i < limit; i++) {
-      const one = loc.nth(i);
-      if (!(await one.isVisible())) continue;
-      const meta = domMeta[i] || { disabled: false, ancestorOf: [], isClickable: false, text: "" };
-      if (checkDisabled && meta.disabled) {
-        sawDisabled = true;
-        continue;
+    if (Array.isArray(domMeta) && domMeta.length > 0) {
+      const candidates = [];
+      for (let i = 0; i < Math.min(n, domMeta.length); i++) {
+        const meta = domMeta[i];
+        if (!meta?.shown) continue;
+        if (checkDisabled && meta.disabled) {
+          sawDisabled = true;
+          continue;
+        }
+        candidates.push({ index: i, ...meta });
       }
-      candidates.push({ index: i, ...meta });
-    }
-    if (candidates.length === 0) {
-      if (sawDisabled) {
-        throw new Error(
-          `matching ${step.target}${step.text ? ` with "${step.text}"` : ""} is disabled/inactive; use an enabled control instead`
-        );
+      const queryText = extractSelectorTextQuery(step.target, step.text);
+      const remaining = [...candidates];
+      while (remaining.length > 0) {
+        const chosenIdx = pickBestCandidateIndex(remaining, { queryText, preferClickable: step.do === "click" });
+        const one = loc.nth(chosenIdx);
+        if (await one.isVisible().catch(() => false)) {
+          return one;
+        }
+        const pos = remaining.findIndex((c) => c.index === chosenIdx);
+        if (pos === -1) break;
+        remaining.splice(pos, 1);
       }
-      throw new Error(`nothing visible matches ${step.target}${step.text ? ` with "${step.text}"` : ""} (${n} total)`);
+    } else {
+      for (let i = 0; i < n; i++) {
+        const one = loc.nth(i);
+        if (await one.isVisible().catch(() => false)) {
+          return one;
+        }
+      }
     }
-    const queryText = extractSelectorTextQuery(step.target, step.text);
-    const chosenIdx = pickBestCandidateIndex(candidates, { queryText, preferClickable: step.do === "click" });
-    return loc.nth(chosenIdx);
+    if (sawDisabled) {
+      throw new Error(
+        `matching ${step.target}${step.text ? ` with "${step.text}"` : ""} is disabled/inactive; use an enabled control instead`
+      );
+    }
+    throw new Error(`nothing visible matches ${step.target}${step.text ? ` with "${step.text}"` : ""} (${n} total)`);
   }
 
   async function pointAt(page, mouseState, loc) {
@@ -1201,7 +1225,7 @@ export async function recordMain() {
             loc = await locate(page, { ...step, do: "scroll", target: scrollPlan.selector, text: scrollPlan.text });
           } catch (err) {
             if (!scrollPlan.fallbackText) throw err;
-            loc = await locate(page, { do: "scroll", target: "*", text: scrollPlan.fallbackText });
+            loc = await locate(page, { do: "scroll", target: FALLBACK_BODY_TEXT_SELECTOR, text: scrollPlan.fallbackText });
           }
           await loc.scrollIntoViewIfNeeded().catch(() => {});
           await sleep(450);

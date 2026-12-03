@@ -1112,6 +1112,7 @@ import {{
   normalizeCssSelector,
   extractSelectorTextQuery,
   pickBestCandidateIndex,
+  inspectMatchedElementsInPage,
   resolveScrollTargetMode,
   outlineInPage,
 }} from {json.dumps(RECORD_MJS.resolve().as_uri())};
@@ -1254,6 +1255,89 @@ assert.deepEqual(
 assert.deepEqual(
   resolveScrollTargetMode({{ do: "scroll", target: "div.overflow-y-auto", dy: 300 }}),
   {{ mode: "wheel" }}
+);
+assert.deepEqual(
+  resolveScrollTargetMode({{ do: "scroll", text: "转录因子调控分析" }}),
+  {{
+    mode: "into-view",
+    selector: "body *:not(script):not(style):not(noscript):not(template)",
+    text: "转录因子调控分析",
+    fallbackText: "",
+  }}
+);
+
+// 6. inspectMatchedElementsInPage uses O(K*depth) parentElement chaining (no .contains calls).
+const mkNode = (tagName, {{ parentElement = null, text = "", width = 200, height = 36, style = {{}}, computed = {{}}, classNames = [] }} = {{}}) => {{
+  const node = {{
+    tagName,
+    parentElement,
+    innerText: text,
+    textContent: text,
+    style,
+    disabled: false,
+    classList: classNames,
+    getAttribute: () => null,
+    getBoundingClientRect: () => ({{ width, height, top: 0, bottom: height }}),
+    closest(sel) {{
+      const wantsBtn = sel === "button";
+      const wantsPointer = sel.includes(".cursor-pointer");
+      const wantsFieldset = sel.includes("fieldset[disabled]");
+      for (let cur = this; cur; cur = cur.parentElement) {{
+        const t = cur.tagName.toLowerCase();
+        if (wantsBtn && t === "button") return cur;
+        if (wantsPointer && (t === "button" || t === "a" || (cur.classList || []).includes("cursor-pointer"))) return cur;
+        if (wantsFieldset && cur.getAttribute?.("aria-disabled") === "true") return cur;
+      }}
+      return null;
+    }},
+    _computed: {{ visibility: "visible", display: "block", opacity: "1", pointerEvents: "auto", cursor: "auto", ...computed }},
+  }};
+  return node;
+}};
+const domBody = mkNode("BODY", {{ text: "拷贝数变异分析 转录因子调控分析" }});
+const outerDiv = mkNode("DIV", {{ parentElement: domBody, text: "拷贝数变异分析 转录因子调控分析" }});
+const cardDiv = mkNode("DIV", {{ parentElement: outerDiv, text: "转录因子调控分析 SCENIC" }});
+const headerDiv = mkNode("DIV", {{ parentElement: cardDiv, classNames: ["cursor-pointer"], computed: {{ cursor: "pointer" }}, text: "转录因子调控分析 SCENIC" }});
+const titleDiv = mkNode("DIV", {{ parentElement: headerDiv, text: "转录因子调控分析" }});
+const greyBtn = mkNode("BUTTON", {{ parentElement: domBody, style: {{ cursor: "default", opacity: "0.5" }}, text: "10. 转录因子调控" }});
+const greyChild = mkNode("DIV", {{ parentElement: greyBtn, text: "10. 转录因子调控" }});
+const hiddenDiv = mkNode("DIV", {{ parentElement: domBody, width: 0, height: 0, text: "转录因子调控分析" }});
+
+const chainNodes = [];
+let chainParent = domBody;
+for (let c = 0; c < 300; c++) {{
+  chainParent = mkNode("DIV", {{ parentElement: chainParent, text: "deep" }});
+  chainNodes.push(chainParent);
+}}
+
+const prevInspectWin = globalThis.window;
+globalThis.window = {{
+  getComputedStyle: (el) => el._computed || {{ visibility: "visible", display: "block", opacity: "1", pointerEvents: "auto", cursor: "auto" }},
+}};
+let domMeta = [];
+let chainMeta = [];
+try {{
+  domMeta = inspectMatchedElementsInPage([domBody, outerDiv, cardDiv, headerDiv, titleDiv, greyChild, hiddenDiv]);
+  chainMeta = inspectMatchedElementsInPage(chainNodes);
+}} finally {{
+  if (prevInspectWin === undefined) delete globalThis.window;
+  else globalThis.window = prevInspectWin;
+}}
+assert.deepEqual(domMeta[0].ancestorOf.slice(0, 4), [1, 2, 3, 4]);
+assert.deepEqual(domMeta[1].ancestorOf, [2, 3, 4]);
+assert.deepEqual(domMeta[4].ancestorOf, []);
+assert.equal(domMeta[4].isClickable, true);
+assert.equal(domMeta[5].disabled, true, "child inside greyed button must inherit disabled=true");
+assert.equal(domMeta[6].shown, false, "0x0 element must have shown=false");
+assert.equal(chainMeta[0].ancestorOf.length, 299);
+assert.equal(chainMeta[299].ancestorOf.length, 0);
+
+const liveCandidates = domMeta
+  .map((m, idx) => ({{ index: idx, ...m }}))
+  .filter((m) => m.shown && !m.disabled);
+assert.equal(
+  pickBestCandidateIndex(liveCandidates, {{ queryText: "转录因子调控分析", preferClickable: true }}),
+  4
 );
 console.log("OK");
 """
