@@ -1394,7 +1394,7 @@ function(req) {
   max_cells <- as.numeric(params$max_cells %||% 5000)
   genie3_cells <- as.integer(params$genie3_cells %||% 2000)
   genie3_trees <- as.integer(params$genie3_trees %||% 500)
-  genie3_cores <- as.integer(params$genie3_cores %||% max(n_cores, 16L))
+  genie3_cores <- as.integer(params$genie3_cores %||% n_cores)
 
   # 依赖自检：缺包时给出明确提示，而不是崩在 library()
   required_pkgs <- c("SCENIC", "RcisTarget", "GENIE3", "AUCell")

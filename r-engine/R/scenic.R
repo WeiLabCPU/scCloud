@@ -74,7 +74,7 @@ run_genie3_progress <- function(exprMat, scenicOptions, nParts, ntrees, nCores,
 #' @param maxCells 推断 regulon 时抽取的最大细胞数；默认 5000；仅限制网络推断，AUCell 仍对全部细胞评分
 #' @param genie3Cells GENIE3 训练细胞数；默认 2000，仅影响网络推断，AUCell 仍对全部细胞评分
 #' @param genie3Trees GENIE3 每棵树的树数；默认 500
-#' @param genie3Cores GENIE3 并行核数；默认至少 16
+#' @param genie3Cores GENIE3 并行核数；默认跟随 nCores
 #' @param progress_callback 进度回调函数 function(pct, msg)
 #' @return list(plot_path, stat_plot_path, heatmap_path, table_path, stats, scenic_data)
 RunScenic <- function(pro, outdir, ref = "hg38", nCores = 16,
@@ -95,7 +95,7 @@ RunScenic <- function(pro, outdir, ref = "hg38", nCores = 16,
   if (length(genie3Trees) != 1L || !is.finite(genie3Trees) || genie3Trees < 50) genie3Trees <- 500
   genie3Trees <- as.integer(genie3Trees)
   if (is.null(genie3Cores) || length(genie3Cores) != 1L || !is.finite(genie3Cores) || genie3Cores < 1) {
-    genie3Cores <- max(nCores, 16L)
+    genie3Cores <- nCores
   }
   genie3Cores <- max(1L, min(as.integer(genie3Cores), available_cores))
 
