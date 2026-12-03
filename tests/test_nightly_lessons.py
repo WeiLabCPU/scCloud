@@ -22,10 +22,13 @@ for extra in (ROOT / "scripts", ROOT / "tests"):
 
 from check_lessons_delta import compute_delta, parse_cursor_sha, write_github_outputs  # noqa: E402
 from nightly_lessons_agent import (  # noqa: E402
+    _build_prompts,
     _call_llm_turn,
+    _extract_pr_numbers_from_log,
     _rank_candidate_models,
     _resolve_openai_url,
     _select_preferred_model,
+    _summarize_merged_pr,
     is_allowed_write_path,
     resolve_llm_config,
     update_lessons_cursor,
@@ -127,6 +130,7 @@ class NightlyLessonsTests(unittest.TestCase):
             "docs/code-standards.md",
             "docs/subsystems/README.md",
             "docs/contributors.md",
+            "tests/test_promoted_lints.py",
             "tests/test_new_guard.py",
             "backend/tests/test_regression.py",
         )
@@ -430,6 +434,91 @@ class NightlyLessonsTests(unittest.TestCase):
         sent_payload = json.loads(captured_reqs[0].data.decode("utf-8"))  # type: ignore[attr-defined]
         self.assertTrue(sent_payload["stream"])
         self.assertNotIn("temperature", sent_payload)
+
+    def test_extract_pr_numbers_from_log(self) -> None:
+        log_text = (
+            "383cb47 Merge pull request #120 from WeiLabCPU/fix/frontier-models\n"
+            "a421b48 Merge pull request #119 from WeiLabCPU/fix/smoke\n"
+            "0f040a0 feat(ci): run smoke test (#118)\n"
+            "e598c03 Merge pull request #120 from duplicate\n"
+            "deadbee (#0) ignored invalid number\n"
+        )
+        self.assertEqual(_extract_pr_numbers_from_log(log_text), [120, 119, 118])
+        self.assertEqual(_extract_pr_numbers_from_log("chore: plain commit"), [])
+
+    def test_summarize_merged_pr_fields_and_truncation(self) -> None:
+        pr_payload = {
+            "number": 120,
+            "title": "feat(ci): frontier ranking",
+            "author": {"login": "cangiolo"},
+            "mergedAt": "2026-11-30T13:36:14Z",
+            "reviewDecision": "APPROVED",
+            "url": "https://github.com/WeiLabCPU/scCloud/pull/120",
+            "body": "B" * 2000,
+            "reviews": [
+                {"author": {"login": "rev1"}, "state": "COMMENTED", "body": ""},
+                {"author": {"login": "rev2"}, "state": "APPROVED", "body": ""},
+                {
+                    "author": {"login": "rev3"},
+                    "state": "CHANGES_REQUESTED",
+                    "body": "Fix SSE timeout handling",
+                },
+            ],
+            "comments": [
+                {"author": {"login": "c1"}, "body": "   "},
+                {"author": {"login": "c2"}, "body": "Checked on staging"},
+            ],
+        }
+        inline_comments = [
+            {"path": "a.py", "line": 42, "user": {"login": "u1"}, "body": "Add unit test"},
+            {"path": "b.py", "original_line": 10, "user": {"login": "u2"}, "body": "  "},
+            {"path": "c.py", "original_line": 18, "user": {"login": "u3"}, "body": "Null guard"},
+        ]
+        summary = _summarize_merged_pr(pr_payload, inline_comments)
+        self.assertEqual(summary["number"], 120)
+        self.assertEqual(summary["author"], "cangiolo")
+        self.assertEqual(len(summary["body"]), 1500)
+        self.assertEqual(
+            summary["reviews"],
+            [
+                {"author": "rev2", "state": "APPROVED", "body": ""},
+                {
+                    "author": "rev3",
+                    "state": "CHANGES_REQUESTED",
+                    "body": "Fix SSE timeout handling",
+                },
+            ],
+        )
+        self.assertEqual(
+            summary["inline_comments"],
+            [
+                {"path": "a.py", "line": 42, "author": "u1", "body": "Add unit test"},
+                {"path": "c.py", "line": 18, "author": "u3", "body": "Null guard"},
+            ],
+        )
+        self.assertEqual(
+            summary["issue_comments"],
+            [{"author": "c2", "body": "Checked on staging"}],
+        )
+
+    def test_build_prompts_includes_routing_and_pr_context(self) -> None:
+        ctx = {
+            "lessons": "<!-- reviewed-through: 50cfc14 (2026-12-01 00:00 +0800) -->",
+            "code_standards": "# rules",
+            "promoted_lints": "class PromotedLintsTest(unittest.TestCase): pass",
+            "commit_log": "--- abc feat: test",
+            "diff_stat": "1 file changed",
+            "diff_patch": "+x = 1",
+            "pr_notes": '[{"number": 120}]',
+        }
+        sys_prompt, usr_prompt = _build_prompts("50cfc14", "abcdef1", ctx)
+        self.assertIn("tests/test_promoted_lints.py", sys_prompt)
+        self.assertIn("Level 2 静态 Lint", sys_prompt)
+        self.assertIn("Level 3 行为单测", sys_prompt)
+        self.assertIn("Level 4 文字规范", sys_prompt)
+        self.assertIn("严禁为凑数", sys_prompt)
+        self.assertIn("PromotedLintsTest", usr_prompt)
+        self.assertIn('[{"number": 120}]', usr_prompt)
 
 
 if __name__ == "__main__":

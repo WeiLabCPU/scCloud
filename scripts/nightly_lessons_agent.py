@@ -32,6 +32,7 @@ EXACT_ALLOWED_PATHS: frozenset[str] = frozenset(
         "docs/code-standards.md",
         "docs/subsystems/README.md",
         "docs/contributors.md",
+        "tests/test_promoted_lints.py",
     }
 )
 
@@ -41,6 +42,7 @@ PROTECTED_TEST_PATHS: frozenset[str] = frozenset(
         "tests/test_protected_paths_gate.py",
         "tests/test_static_contracts.py",
         "tests/test_nightly_lessons.py",
+        "tests/test_pr_review_agent.py",
     }
 )
 
@@ -49,6 +51,8 @@ SECRET_ENV_KEYS: tuple[str, ...] = (
     "OPENAI_API_KEY",
     "ANTHROPIC_API_KEY",
 )
+
+ALL_SCRUB_ENV_KEYS: tuple[str, ...] = (*SECRET_ENV_KEYS, "GH_TOKEN", "GITHUB_TOKEN")
 
 PREFERRED_AUTO_MODELS: tuple[str, ...] = (
     "gpt-6-luna",
@@ -174,7 +178,7 @@ def _emit_github_masks(env: Mapping[str, str]) -> None:
     """Register secret values as GitHub Actions log masks before any I/O."""
     if env.get("GITHUB_ACTIONS", "").lower() != "true":
         return
-    for key in SECRET_ENV_KEYS:
+    for key in ALL_SCRUB_ENV_KEYS:
         val = env.get(key, "").strip()
         if val:
             for line in val.splitlines():
@@ -183,10 +187,10 @@ def _emit_github_masks(env: Mapping[str, str]) -> None:
 
 
 def _scrub_secrets(text: str, env: Mapping[str, str] | None = None) -> str:
-    """Remove any configured API key values from diagnostic text."""
+    """Remove any configured API key or GitHub token values from diagnostic text."""
     env = os.environ if env is None else env
     cleaned = text
-    for key in SECRET_ENV_KEYS:
+    for key in ALL_SCRUB_ENV_KEYS:
         val = env.get(key, "").strip()
         if val and len(val) >= 6:
             cleaned = cleaned.replace(val, "***")
@@ -522,25 +526,7 @@ def _build_review_context(
         max_chars=24000,
     )
 
-    pr_notes = "(gh unavailable or no recent PR review notes)"
-    if shutil.which("gh") and (os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")):
-        rc, pr_json = _run_cmd(
-            repo_root,
-            [
-                "gh",
-                "pr",
-                "list",
-                "--state",
-                "all",
-                "--limit",
-                "10",
-                "--json",
-                "number,title,state,mergedAt,reviewDecision,url",
-            ],
-            max_chars=5000,
-        )
-        if rc == 0 and pr_json:
-            pr_notes = pr_json
+    pr_notes = _collect_merged_pr_details(repo_root, rev_range)
 
     def _read_truncated(rel: str, limit: int = 8000) -> str:
         path = repo_root / rel
@@ -554,11 +540,208 @@ def _build_review_context(
         "code_standards": _read_truncated("docs/code-standards.md", 12000),
         "contributors": _read_truncated("docs/contributors.md", 5000),
         "subsystems": _read_truncated("docs/subsystems/README.md", 6000),
+        "promoted_lints": _read_truncated("tests/test_promoted_lints.py", 6000),
         "commit_log": commit_log or "(no commits)",
         "diff_stat": diff_stat or "(no diff)",
         "diff_patch": diff_patch or "(no diff)",
         "pr_notes": pr_notes,
     }
+
+
+_PR_NUM_RE = re.compile(r"(?:Merge pull request #(\d+)\b|\(#(\d+)\))")
+
+
+def _extract_pr_numbers_from_log(log_text: str) -> list[int]:
+    """Extract unique positive PR numbers from merge commits and squash titles in order."""
+    numbers: list[int] = []
+    seen: set[int] = set()
+    for match in _PR_NUM_RE.finditer(log_text):
+        raw = match.group(1) or match.group(2)
+        if not raw:
+            continue
+        num = int(raw)
+        if num > 0 and num not in seen:
+            seen.add(num)
+            numbers.append(num)
+    return numbers
+
+
+def _extract_login(item: Mapping[str, Any], key: str) -> str:
+    """Safely extract GitHub login string from nested actor dict `item[key]`."""
+    actor = item.get(key)
+    return str(actor.get("login") or "") if isinstance(actor, Mapping) else ""
+
+
+def _summarize_merged_pr(
+    pr_obj: Mapping[str, Any],
+    inline_comments: list[Mapping[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Extract compact, bounded fields from a PR view payload and inline diff comments."""
+    reviews_out: list[dict[str, str]] = []
+    for rev in pr_obj.get("reviews") or []:
+        if not isinstance(rev, Mapping):
+            continue
+        rev_body = str(rev.get("body") or "").strip()
+        rev_state = str(rev.get("state") or "").strip()
+        if not rev_body and rev_state not in {
+            "APPROVED",
+            "CHANGES_REQUESTED",
+            "DISMISSED",
+        }:
+            continue
+        reviews_out.append(
+            {
+                "author": _extract_login(rev, "author"),
+                "state": rev_state,
+                "body": rev_body[:500],
+            }
+        )
+        if len(reviews_out) >= 10:
+            break
+
+    inline_out: list[dict[str, Any]] = []
+    for item in inline_comments or []:
+        if not isinstance(item, Mapping):
+            continue
+        item_body = str(item.get("body") or "").strip()
+        if not item_body:
+            continue
+        inline_out.append(
+            {
+                "path": str(item.get("path") or ""),
+                "line": item.get("line") or item.get("original_line"),
+                "author": _extract_login(item, "user"),
+                "body": item_body[:400],
+            }
+        )
+        if len(inline_out) >= 15:
+            break
+
+    issue_out: list[dict[str, str]] = []
+    for cmt in pr_obj.get("comments") or []:
+        if not isinstance(cmt, Mapping):
+            continue
+        cmt_body = str(cmt.get("body") or "").strip()
+        if not cmt_body:
+            continue
+        issue_out.append(
+            {
+                "author": _extract_login(cmt, "author"),
+                "body": cmt_body[:400],
+            }
+        )
+        if len(issue_out) >= 10:
+            break
+
+    return {
+        "number": pr_obj.get("number"),
+        "title": str(pr_obj.get("title") or ""),
+        "author": _extract_login(pr_obj, "author"),
+        "mergedAt": pr_obj.get("mergedAt"),
+        "reviewDecision": pr_obj.get("reviewDecision"),
+        "url": str(pr_obj.get("url") or ""),
+        "body": str(pr_obj.get("body") or "").strip()[:1500],
+        "reviews": reviews_out,
+        "inline_comments": inline_out,
+        "issue_comments": issue_out,
+    }
+
+
+def _run_gh_json(repo_root: Path, args: list[str]) -> Any | None:
+    """Execute a gh CLI command and parse stdout JSON cleanly without stderr mixing."""
+    proc = subprocess.run(
+        ["gh", *args],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0 or not proc.stdout.strip():
+        return None
+    try:
+        return json.loads(proc.stdout)
+    except json.JSONDecodeError:
+        return None
+
+
+def _collect_merged_pr_details(repo_root: Path, rev_range: str) -> str:
+    """Collect detailed PR bodies, reviews, and inline comments for PRs merged in rev_range."""
+    _, full_log = _run_cmd(
+        repo_root,
+        ["git", "-c", "core.quotepath=false", "log", "--format=%h %s%n%b", rev_range],
+        max_chars=24000,
+    )
+    pr_numbers = _extract_pr_numbers_from_log(full_log)[:8]
+
+    if not shutil.which("gh") or not (
+        os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
+    ):
+        return f"(gh unavailable; detected PR numbers from git log: {pr_numbers})"
+
+    if not pr_numbers:
+        _, sha_out = _run_cmd(
+            repo_root,
+            ["git", "log", "--no-merges", "--format=%H", rev_range],
+            max_chars=4000,
+        )
+        seen = set(pr_numbers)
+        for sha in [s.strip() for s in sha_out.splitlines() if s.strip()][:5]:
+            pulls_data = _run_gh_json(
+                repo_root, ["api", f"repos/{{owner}}/{{repo}}/commits/{sha}/pulls"]
+            )
+            if isinstance(pulls_data, list):
+                for item in pulls_data:
+                    if isinstance(item, Mapping):
+                        num = item.get("number")
+                        if isinstance(num, int) and num > 0 and num not in seen:
+                            seen.add(num)
+                            pr_numbers.append(num)
+            if len(pr_numbers) >= 8:
+                break
+
+    summaries: list[dict[str, Any]] = []
+    for pr_num in pr_numbers[:8]:
+        pr_data = _run_gh_json(
+            repo_root,
+            [
+                "pr",
+                "view",
+                str(pr_num),
+                "--json",
+                "number,title,author,mergedAt,reviewDecision,url,body,reviews,comments",
+            ],
+        )
+        if not isinstance(pr_data, Mapping):
+            continue
+        inline_raw = _run_gh_json(
+            repo_root, ["api", f"repos/{{owner}}/{{repo}}/pulls/{pr_num}/comments"]
+        )
+        inline_list = (
+            [c for c in inline_raw if isinstance(c, Mapping)]
+            if isinstance(inline_raw, list)
+            else None
+        )
+        summaries.append(_summarize_merged_pr(pr_data, inline_list))
+
+    if summaries:
+        return json.dumps(summaries, ensure_ascii=False, indent=2)[:12000]
+
+    fallback = _run_gh_json(
+        repo_root,
+        [
+            "pr",
+            "list",
+            "--state",
+            "merged",
+            "--limit",
+            "5",
+            "--json",
+            "number,title,mergedAt,reviewDecision,url",
+        ],
+    )
+    if fallback is not None:
+        return json.dumps(fallback, ensure_ascii=False, indent=2)[:12000]
+    return "(gh unavailable or no recent PR review notes)"
 
 
 OPENAI_TOOLS: list[dict[str, Any]] = [
@@ -598,9 +781,10 @@ OPENAI_TOOLS: list[dict[str, Any]] = [
         "function": {
             "name": "write_allowed_file",
             "description": (
-                "Write full contents to an allowlisted governance/lesson/test file "
+                "Write full contents to an allowlisted governance/lesson/lint/test file "
                 "(LESSONS.md, docs/code-standards.md, docs/subsystems/README.md, "
-                "docs/contributors.md, or a new/existing non-protected tests/*.py or backend/tests/*.py)."
+                "docs/contributors.md, tests/test_promoted_lints.py for Level 2 promoted static lints, "
+                "or a new/existing non-protected tests/*.py or backend/tests/*.py)."
             ),
             "parameters": {
                 "type": "object",
@@ -629,6 +813,16 @@ ANTHROPIC_TOOLS: list[dict[str, Any]] = [
         "input_schema": item["function"]["parameters"],
     }
     for item in OPENAI_TOOLS
+]
+
+READ_ONLY_TOOL_NAMES: frozenset[str] = frozenset({"read_file", "search_code"})
+
+READ_ONLY_OPENAI_TOOLS: list[dict[str, Any]] = [
+    item for item in OPENAI_TOOLS if item["function"]["name"] in READ_ONLY_TOOL_NAMES
+]
+
+READ_ONLY_ANTHROPIC_TOOLS: list[dict[str, Any]] = [
+    item for item in ANTHROPIC_TOOLS if item["name"] in READ_ONLY_TOOL_NAMES
 ]
 
 
@@ -698,7 +892,7 @@ class ToolExecutor:
             return (
                 f"ERROR: path '{rel}' is not in the nightly agent allowlist "
                 "(LESSONS.md, docs/{code-standards,contributors}.md, docs/subsystems/README.md, "
-                "or non-protected tests/*.py / backend/tests/*.py)."
+                "tests/test_promoted_lints.py, or non-protected tests/*.py / backend/tests/*.py)."
             )
         target = self.repo_root.joinpath(*_split_clean_rel_path(rel))  # type: ignore[arg-type]
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -815,6 +1009,9 @@ def _call_llm_turn(
     *,
     use_tools: bool,
     env: Mapping[str, str],
+    openai_tools: list[dict[str, Any]] | None = None,
+    anthropic_tools: list[dict[str, Any]] | None = None,
+    force_text: bool = False,
 ) -> tuple[str, list[dict[str, Any]], Any]:
     """Call OpenAI or Anthropic endpoint cleanly and return (text, tool_calls, raw_msg)."""
     if cfg.provider == "anthropic":
@@ -832,7 +1029,9 @@ def _call_llm_turn(
             "messages": messages,
         }
         if use_tools:
-            payload["tools"] = ANTHROPIC_TOOLS
+            payload["tools"] = ANTHROPIC_TOOLS if anthropic_tools is None else anthropic_tools
+            if force_text:
+                payload["tool_choice"] = {"type": "none"}
         data = _http_post_json(url, headers, payload, env)
         blocks = data.get("content") or []
         texts = [b.get("text", "") for b in blocks if b.get("type") == "text"]
@@ -860,8 +1059,8 @@ def _call_llm_turn(
         "stream": True,
     }
     if use_tools:
-        payload["tools"] = OPENAI_TOOLS
-        payload["tool_choice"] = "auto"
+        payload["tools"] = OPENAI_TOOLS if openai_tools is None else openai_tools
+        payload["tool_choice"] = "none" if force_text else "auto"
     data = _http_post_openai_chat(url, headers, payload, env)
     choice = (data.get("choices") or [{}])[0]
     msg = choice.get("message") or {}
@@ -912,25 +1111,39 @@ def _build_prompts(last_sha: str, new_sha: str, ctx: dict[str, str]) -> tuple[st
         "你是 scCloud 仓库的每晚提交复盘与规则自演进 Agent。\n"
         f"当前东八区日期：{today_cst}。\n"
         "职责：\n"
-        "1. 审查给定 commit 窗口内是否存在【二次返工】、【带病合入】、【验证过薄】或【规范违背】。\n"
+        "1. 重点结合 `last_sha..new_sha` 区间内已合并 PR 的正文（`Not run`、`Break it on purpose` 说明）、"
+        "Review 意见、行内评论以及 git commit/diff，审查是否存在"
+        "【二次返工】、【带病合入与跨端 Grep 盲区】、【验证过薄】或【规范违背】。\n"
         "2. 严格遵守 LESSONS.md 结构契约（`tests/test_static_contracts.py` 会机器校验）：\n"
         "   - 保持首行 `<!-- reviewed-through: ... -->` 与两个章节标题不变；\n"
         "   - 活跃条目计数格式必须为 `- Seen N× (YYYY-MM-DD)`（注意是 `×`）；\n"
         "   - **按不同自然日累加**：若新命中已有活跃条目且最后日期不是今天，才 `Seen N×` +1 并更新日期；同一天 (`"
         + today_cst
         + "`) 已计过则不重复加 1；\n"
-        "   - **禁止在 `活跃观察教训` 留下 `Seen 3×`**：任一条目一旦达到 `Seen 3×`，必须同步将其核心规则写入 `docs/code-standards.md`（并更新末尾映射表）、必要时补充单测（`tests/*.py` 或 `backend/tests/*.py`），并将原条目移至 `已晋升至代码标准` 归档区；\n"
         "   - 若本次新增提交平稳规范、无新教训且无需更新已有计数，不要强行凑条目，保持活跃条目原样即可。\n"
-        "3. 如需改文件，请调用 `write_allowed_file`；若工具不可用，仅输出单个 ```json 块：`{\"edits\": [{\"path\": ..., \"content\": ...}], \"summary\": \"...\"}`（若无需修改，`edits` 为 `[]`）。"
+        "3. **`Seen 3×` 晋升按四级防呆硬化阶梯分流（并非所有规则都能写成 Lint，严禁凑假测试）**：\n"
+        "   - 禁止在 `活跃观察教训` 留下 `Seen 3×`：任一条目一旦达到 `Seen 3×`，必须将原条目移至 `已晋升至代码标准` 归档区，"
+        "将核心规则写入 `docs/code-standards.md`（同步更新第 8 节映射表），并按实际可落地到的最高层级分流处理：\n"
+        "     a) **Level 2 静态 Lint**（适用于可静态判定的代码/配置禁忌，如危险 API 调用、配置遗漏、越层引用）："
+        "保留 `tests/test_promoted_lints.py` 中已有测试，在 `PromotedLintsTest` 类内新增直接扫描仓库真实源码的 AST/正则守卫"
+        "（报错须指明 `file:line` 与修复方法，严禁外网请求），并在映射表登记 `tests/test_promoted_lints.py`；\n"
+        "     b) **Level 3 行为单测**（适用于静态扫不出、但可给定输入测运行行为边界的规则）："
+        "在非受保护的 `tests/test_*.py` 或 `backend/tests/test_*.py` 补充零外网依赖的行为单测；\n"
+        "     c) **Level 4 文字规范**（适用于协作流程、Git/PR 操作纪律或跨端主观语义判断，"
+        "确实无法通过代码结构或单测机器判定的规则）：仅写入 `docs/code-standards.md`（或 `docs/contributors.md`）"
+        "并在映射表标注 `Level 4 文字规范`，**严禁为凑数编写扫描文档关键字或恒真断言的假 Lint**。\n"
+        "4. 修改任意文件后，在结束前务必调用 `run_checks` 验证 `exit_code=0`；若工具不可用，仅输出单个 ```json 块："
+        "`{\"edits\": [{\"path\": ..., \"content\": ...}], \"summary\": \"...\"}`（若无需修改，`edits` 为 `[]`）。"
     )
     user_prompt = (
-        f"请复盘 `main` 分支从 `{last_sha}` 到 `{new_sha}` 的增量提交。\n\n"
+        f"请复盘 `main` 分支从 `{last_sha}` 到 `{new_sha}` 的增量提交与合并 PR。\n\n"
         f"## 当前 LESSONS.md\n```markdown\n{ctx['lessons']}\n```\n\n"
         f"## 当前 docs/code-standards.md\n```markdown\n{ctx['code_standards']}\n```\n\n"
+        f"## 当前 tests/test_promoted_lints.py\n```python\n{ctx.get('promoted_lints', '(missing)')}\n```\n\n"
         f"## 新增非 lessons/release 提交日志\n```\n{ctx['commit_log']}\n```\n\n"
         f"## 变更统计 (diff --stat)\n```\n{ctx['diff_stat']}\n```\n\n"
         f"## 关键变更补丁 (截断展示)\n```diff\n{ctx['diff_patch']}\n```\n\n"
-        f"## 近期 PR 状态参考\n```json\n{ctx['pr_notes']}\n```\n"
+        f"## 本次区间合并 PR 详情与评审记录\n```json\n{ctx['pr_notes']}\n```\n"
     )
     return system_prompt, user_prompt
 
