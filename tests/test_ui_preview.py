@@ -681,7 +681,7 @@ console.log("OK");
     def test_seed_warmup_retry_and_fail_fast(self) -> None:
         script = f"""
 import assert from "node:assert/strict";
-import {{ runWarmupPipelineWithRetry }} from {json.dumps(SEED_MJS.resolve().as_uri())};
+import {{ ensurePipelineStopped, runWarmupPipelineWithRetry }} from {json.dumps(SEED_MJS.resolve().as_uri())};
 
 let calls = 0;
 let retries = 0;
@@ -724,6 +724,84 @@ assert.equal(caught.attempts, 2);
 assert.equal(caught.pipelineId, "pipe-bad");
 assert.equal(caught.pipelineStatus, "cancelled");
 assert.ok(caught.message.includes("连续 2 次未成功"));
+
+let runningCalls = 0;
+let runningRetries = 0;
+let runningCaught = null;
+try {{
+  await runWarmupPipelineWithRetry({{
+    maxAttempts: 2,
+    retryDelayMs: 0,
+    onRetry: () => {{ runningRetries++; }},
+    runAttempt: async () => {{
+      runningCalls++;
+      return {{ pipelineId: "pipe-running", pipelineStatus: "running", pipelineError: "timed out" }};
+    }},
+  }});
+}} catch (err) {{
+  runningCaught = err;
+}}
+assert.ok(runningCaught);
+assert.equal(runningCalls, 1, "must not start a second pipeline while old pipeline is still running");
+assert.equal(runningRetries, 0);
+assert.equal(runningCaught.attempts, 1);
+assert.equal(runningCaught.pipelineStatus, "running");
+
+let nonRetryCalls = 0;
+let nonRetryCaught = null;
+try {{
+  await runWarmupPipelineWithRetry({{
+    maxAttempts: 2,
+    retryDelayMs: 0,
+    runAttempt: async () => {{
+      nonRetryCalls++;
+      const err = new Error("pipeline timed out");
+      err.pipelineId = "pipe-timeout";
+      err.pipelineStatus = "failed";
+      err.retryable = false;
+      throw err;
+    }},
+  }});
+}} catch (err) {{
+  nonRetryCaught = err;
+}}
+assert.ok(nonRetryCaught);
+assert.equal(nonRetryCalls, 1);
+assert.equal(nonRetryCaught.attempts, 1);
+
+const cancelledRequests = [];
+const stoppedRes = await ensurePipelineStopped(
+  "http://127.0.0.1:18080",
+  {{ Authorization: "Bearer tok" }},
+  "pipe-cancel",
+  {{
+    maxChecks: 3,
+    pollMs: 0,
+    apiJsonFn: async (_base, apiPath, init = {{}}) => {{
+      cancelledRequests.push(`${{init.method || "GET"}} ${{apiPath}}`);
+      if (init.method === "POST") return {{ status: "cancelled" }};
+      return {{ status: "cancelled" }};
+    }},
+  }}
+);
+assert.deepEqual(stoppedRes, {{ stopped: true, status: "cancelled" }});
+assert.deepEqual(cancelledRequests, ["POST /api/pipeline/pipe-cancel/cancel", "GET /api/pipeline/pipe-cancel"]);
+
+const stuckRes = await ensurePipelineStopped(
+  "http://127.0.0.1:18080",
+  {{ Authorization: "Bearer tok" }},
+  "pipe-stuck",
+  {{
+    maxChecks: 2,
+    pollMs: 0,
+    sleepFn: async () => {{}},
+    apiJsonFn: async (_base, _path, init = {{}}) => {{
+      if (init.method === "POST") throw new Error("400");
+      return {{ status: "running" }};
+    }},
+  }}
+);
+assert.deepEqual(stuckRes, {{ stopped: false, status: "running" }});
 console.log("OK");
 """
         proc = _run_node(script)

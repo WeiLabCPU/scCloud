@@ -110,7 +110,41 @@ async function pollPipeline(baseUrl, headers, pipelineId, targetStatuses, timeou
     }
     await sleep(2000);
   }
-  throw new Error(`pipeline ${pipelineId} timed out waiting for ${targetStatuses.join("/")}`);
+  const err = new Error(`pipeline ${pipelineId} timed out waiting for ${targetStatuses.join("/")}`);
+  err.pipelineId = pipelineId;
+  err.pipelineStatus = lastStatus || "running";
+  err.retryable = false;
+  throw err;
+}
+
+export async function ensurePipelineStopped(
+  baseUrl,
+  headers,
+  pipelineId,
+  { apiJsonFn = apiJson, sleepFn = sleep, maxChecks = 5, pollMs = 1000 } = {}
+) {
+  if (!pipelineId) {
+    return { stopped: true, status: "failed" };
+  }
+  await apiJsonFn(baseUrl, `/api/pipeline/${pipelineId}/cancel`, {
+    method: "POST",
+    headers,
+  }).catch(() => null);
+  let lastKnownStatus = "running";
+  const checks = Math.max(1, maxChecks);
+  for (let i = 0; i < checks; i++) {
+    const p = await apiJsonFn(baseUrl, `/api/pipeline/${pipelineId}`, { headers }).catch(() => null);
+    if (p?.status) {
+      lastKnownStatus = p.status;
+      if (!["running", "pending"].includes(p.status)) {
+        return { stopped: true, status: p.status };
+      }
+    }
+    if (i + 1 < checks && pollMs > 0) {
+      await sleepFn(pollMs);
+    }
+  }
+  return { stopped: false, status: lastKnownStatus };
 }
 
 export async function runWarmupPipelineWithRetry({
@@ -124,8 +158,11 @@ export async function runWarmupPipelineWithRetry({
   let lastPipelineId = null;
   let lastStatus = "failed";
   let lastError = "未知错误";
+  let attemptsUsed = 0;
+  let canRetry = true;
 
   for (let attempt = 1; attempt <= total; attempt++) {
+    attemptsUsed = attempt;
     try {
       const res = await runAttempt(attempt);
       if (res?.pipelineId != null) {
@@ -141,14 +178,19 @@ export async function runWarmupPipelineWithRetry({
       }
       lastStatus = res?.pipelineStatus || "failed";
       lastError = res?.pipelineError || `pipeline ended with status=${lastStatus}`;
+      canRetry = res?.retryable !== false && lastStatus !== "running" && lastStatus !== "pending";
     } catch (err) {
       if (err?.pipelineId != null) {
         lastPipelineId = err.pipelineId;
       }
       lastStatus = err?.pipelineStatus || "failed";
       lastError = err?.message || String(err);
+      canRetry = err?.retryable !== false && lastStatus !== "running" && lastStatus !== "pending";
     }
 
+    if (!canRetry) {
+      break;
+    }
     if (attempt < total) {
       await onRetry?.(attempt, total, lastError);
       if (retryDelayMs > 0) {
@@ -157,11 +199,15 @@ export async function runWarmupPipelineWithRetry({
     }
   }
 
-  const finalErr = new Error(`端到端预热连续 ${total} 次未成功: ${lastError}`);
+  const msg =
+    !canRetry && attemptsUsed < total
+      ? `端到端预热未成功（旧流水线仍在运行或不可重试，已停止重试）: ${lastError}`
+      : `端到端预热连续 ${attemptsUsed} 次未成功: ${lastError}`;
+  const finalErr = new Error(msg);
   finalErr.pipelineId = lastPipelineId;
   finalErr.pipelineStatus = lastStatus;
   finalErr.pipelineError = finalErr.message;
-  finalErr.attempts = total;
+  finalErr.attempts = attemptsUsed;
   throw finalErr;
 }
 
@@ -284,6 +330,7 @@ export async function seedMain() {
     let attemptPipelineId = null;
     let attemptStatus = "failed";
     let attemptError = null;
+    let retryable = true;
     try {
       const params = buildDefaultPipelineParams({ rdsFilePath: completedUpload.path, groupBy });
       log(`starting real end-to-end Phase 1 + markers pipeline (attempt ${attempt}/${maxAttempts}, group_by=${groupBy}) ...`);
@@ -326,14 +373,22 @@ export async function seedMain() {
         attemptStatus = state.status;
       }
     } catch (err) {
-      attemptStatus = "failed";
       attemptError = `端到端分析预热异常: ${err.message}`;
       log(attemptError);
+      if (attemptPipelineId) {
+        const stopInfo = await ensurePipelineStopped(baseUrl, authHeaders, attemptPipelineId);
+        attemptStatus = stopInfo.status || err.pipelineStatus || "running";
+        retryable = err.retryable !== false && stopInfo.stopped;
+      } else {
+        attemptStatus = err.pipelineStatus || "failed";
+        retryable = err.retryable !== false;
+      }
     }
     return {
       pipelineId: attemptPipelineId,
       pipelineStatus: attemptStatus,
       pipelineError: attemptError,
+      retryable,
     };
   };
 
