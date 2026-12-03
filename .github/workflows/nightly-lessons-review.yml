@@ -1,0 +1,148 @@
+name: Nightly LESSONS Review
+
+on:
+  schedule:
+    # 15:30 UTC == 23:30 CST (+08:00)
+    - cron: "30 15 * * *"
+  workflow_dispatch:
+    inputs:
+      force_run:
+        description: "Run Stage 2 review even when Stage 1 detects no substantive delta"
+        required: false
+        type: boolean
+        default: false
+      dry_run:
+        description: "Run review and verification without committing or pushing to main"
+        required: false
+        type: boolean
+        default: false
+
+concurrency:
+  group: nightly-lessons-review
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  check-delta:
+    name: Stage 1 - Check Main Delta
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      has_delta: ${{ steps.delta.outputs.has_delta }}
+      last_sha: ${{ steps.delta.outputs.last_sha }}
+      new_sha: ${{ steps.delta.outputs.new_sha }}
+      commit_count: ${{ steps.delta.outputs.commit_count }}
+
+    steps:
+      - name: Checkout main (full history for cursor diff)
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Detect substantive commits since LESSONS cursor
+        id: delta
+        run: python3 scripts/check_lessons_delta.py --head HEAD
+
+  review-and-evolve:
+    name: Stage 2 - Agent Review & Self-Evolution
+    needs: check-delta
+    if: ${{ needs.check-delta.outputs.has_delta == 'true' || inputs.force_run == true }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: read
+      issues: read
+
+    steps:
+      - name: Checkout main (with push token)
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          token: ${{ secrets.RELEASE_PLEASE_TOKEN || github.token }}
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: backend/pyproject.toml
+
+      - name: Install backend test dependencies
+        run: pip install -e "./backend[dev]"
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install frontend dependencies
+        run: npm --prefix frontend ci
+
+      - name: Run nightly LESSONS review agent
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LLM_API_KEY: ${{ secrets.LLM_API_KEY || secrets.OPENAI_API_KEY || secrets.ANTHROPIC_API_KEY }}
+          LLM_BASE_URL: ${{ vars.LLM_BASE_URL || secrets.LLM_BASE_URL }}
+          LLM_MODEL: ${{ vars.LLM_MODEL || secrets.LLM_MODEL }}
+          LLM_PROVIDER: ${{ vars.LLM_PROVIDER || secrets.LLM_PROVIDER }}
+          LAST_SHA: ${{ needs.check-delta.outputs.last_sha }}
+          NEW_SHA: ${{ needs.check-delta.outputs.new_sha }}
+          DRY_RUN: ${{ inputs.dry_run == true }}
+        run: |
+          set -eu
+          if [ "$DRY_RUN" = "true" ]; then
+            python3 scripts/nightly_lessons_agent.py --last-sha "$LAST_SHA" --new-sha "$NEW_SHA" --dry-run
+          else
+            python3 scripts/nightly_lessons_agent.py --last-sha "$LAST_SHA" --new-sha "$NEW_SHA"
+          fi
+
+      - name: Verify full repository checks
+        run: sh ./scripts/run-checks.sh
+
+      - name: Show dry-run diff (no commit/push)
+        if: ${{ inputs.dry_run == true }}
+        run: |
+          git status --short
+          git diff
+
+      - name: Commit and push LESSONS updates to main
+        if: ${{ inputs.dry_run != true }}
+        env:
+          NEW_SHA: ${{ needs.check-delta.outputs.new_sha }}
+        run: |
+          set -eu
+          git config user.name "sccloud-lessons-bot[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          if [ -z "$(git status --porcelain)" ]; then
+            echo "No workspace changes to commit."
+            exit 0
+          fi
+
+          for target in LESSONS.md docs/code-standards.md docs/subsystems/README.md docs/contributors.md tests backend/tests; do
+            if [ -e "$target" ]; then
+              git add -- "$target"
+            fi
+          done
+
+          if git diff --cached --quiet; then
+            echo "No allowlisted changes staged."
+            exit 0
+          fi
+
+          git commit -m "docs(lessons): nightly review through ${NEW_SHA}"
+          git pull --rebase origin main
+          git push origin HEAD:main
