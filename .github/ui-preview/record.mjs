@@ -270,13 +270,25 @@ export function outlineInPage() {
     const text = own(e);
     const r = e.getBoundingClientRect();
     const away = r.top >= fold ? " (below the fold)" : "";
+    const s = window.getComputedStyle(e);
+    const inOp = e.style?.opacity ?? "";
+    const isDis =
+      Boolean(e.disabled) ||
+      e.getAttribute("aria-disabled") === "true" ||
+      s.pointerEvents === "none" ||
+      (tag === "button" &&
+        e.style?.cursor === "default" &&
+        inOp !== "" &&
+        Number.isFinite(Number(inOp)) &&
+        Number(inOp) <= 0.5);
+    const disTag = isDis ? " [disabled]" : "";
     const interesting = cls || data || e.id || text || aria || /^(button|a|input|select|textarea|label|h\d|table)$/.test(tag);
     if (interesting) {
       lines.push(
-        `${"  ".repeat(Math.min(depth, 10))}${tag}${e.id ? "#" + e.id : ""}${cls}${data}${aria ? " " + aria : ""}${text ? ` "${text}"` : ""}${away}`
+        `${"  ".repeat(Math.min(depth, 10))}${tag}${e.id ? "#" + e.id : ""}${cls}${data}${aria ? " " + aria : ""}${disTag}${text ? ` "${text}"` : ""}${away}`
       );
     }
-    const scrolls = /auto|scroll|overlay/.test(window.getComputedStyle(e).overflowY) && e.scrollHeight > e.clientHeight + 1;
+    const scrolls = /auto|scroll|overlay/.test(s.overflowY) && e.scrollHeight > e.clientHeight + 1;
     for (const c of e.children) walk(c, interesting ? depth + 1 : depth, scrolls ? Math.min(fold, r.bottom) : fold);
   };
   walk(document.body, 0, window.innerHeight);
@@ -619,6 +631,61 @@ export function pairBeforeAfterShots(afterScenes = [], beforeScenes = []) {
   });
 }
 
+export function isDisabledControlMeta({
+  tagName = "",
+  disabled = false,
+  ariaDisabled = "",
+  pointerEvents = "",
+  inlineCursor = "",
+  inlineOpacity = "",
+} = {}) {
+  if (disabled || ariaDisabled === "true" || pointerEvents === "none") {
+    return true;
+  }
+  if (
+    String(tagName || "").toLowerCase() === "button" &&
+    inlineCursor === "default" &&
+    inlineOpacity !== "" &&
+    inlineOpacity != null &&
+    Number.isFinite(Number(inlineOpacity)) &&
+    Number(inlineOpacity) <= 0.5
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export function buildRetryPlanPrompt(previousErrors = []) {
+  const errLines = (previousErrors || []).map((e) => `- ${e}`).join("\n");
+  return (
+    `Previous recording attempt ended with unrecovered errors:\n${errLines || "- unknown error"}\n\n` +
+    `Re-plan a clean walkthrough JSON from scratch using ONLY visible, enabled controls from the live DOM outlines. ` +
+    `Never target controls marked [disabled] or selectors that failed above.`
+  );
+}
+
+export function shouldFailRecording(manifest) {
+  if (!manifest || manifest.leak) return true;
+  if (Array.isArray(manifest.errors) && manifest.errors.length > 0) return true;
+  return false;
+}
+
+export async function executePlanWithRetry({ runAttempt, maxAttempts = 2, onRetry = null }) {
+  const total = Math.max(1, Number(maxAttempts) || 1);
+  let lastRes = null;
+  for (let attempt = 1; attempt <= total; attempt++) {
+    const res = await runAttempt(attempt, lastRes);
+    lastRes = res;
+    if (res?.leak || !(Array.isArray(res?.errors) && res.errors.length > 0)) {
+      return { ...res, attempts: attempt };
+    }
+    if (attempt < total) {
+      await onRetry?.(attempt, total, res.errors);
+    }
+  }
+  return { ...lastRes, attempts: total };
+}
+
 export const GUIDE = `You plan a concise screen recording of scCloud v2, a single-cell RNA-seq web platform rendered in Chromium at ${VIEW.width}x${VIEW.height}.
 The app is running live inside a 7-container stack against real data seeded by seed.mjs:
 - Logged in as admin ("PBMC 免疫亚群演示分析", built from r-engine/data/datasets/demo-test-subset/demo_subset.rds: 1,000 human PBMC cells across 2 samples).
@@ -638,7 +705,7 @@ Rules:
 1. Plan ONLY from the PR diff and live DOM outlines. If the PR title/body claims UI changes not present in the diff, note that in "mismatch".
 2. Use CSS selectors matching the live outlines (or elements revealed after clicking a step/tab/button). Custom dropdowns (MultiSelectDropdown) render a trigger <button> and <button> option items when opened (never <input type="checkbox">). Never click anything matching /退出|登出|删除|清空|注销/.
 3. Keep it focused: 1-3 scenes, <= 12 steps per scene. Take "shot" at key states before and after interactions; consecutive scenes with the same "start" stay in the live SPA page without reloading so in-memory React/session state persists.
-4. For PipelineView changes (e.g. markers, enrich, annotate, plots), start at "analysis" and click the matching left sidebar step first!
+4. For PipelineView changes: completed steps (1-4: 数据预处理与标准化, 降维与聚类, 细胞注释, 差异基因) can be clicked directly in the left sidebar. NEVER click inactive/greyed sidebar steps marked [disabled] (steps 5-10 when unexecuted). To inspect or configure Phase2ParamPage (enrich, cellchat, wgcna, monocle, infercnv, scenic), start at "analysis", click the top button "重新配置后续分析", and then click the target module card header (e.g. "转录因子调控分析") to expand its parameter inputs.
 5. Captions and scene titles say only what action is being taken or what area to look at (e.g. "首次打开「单簇特征分布图」标签页", "点击「生成表达特征图」后的结果区"), never what the result is or should be — the reviewer judges correctness from the picture, and the sandbox may differ from what you expect; never name anything the diff does not add.
 6. Reply with JSON only:
 {
@@ -664,7 +731,6 @@ Rules:
 }`;
 
 export async function recordMain() {
-  const { chromium } = await import("playwright");
   const OUT = ensureSafeOutDir(process.env.OUT_DIR || "ui-preview-out");
   const BASE = (process.env.BASE_URL || "http://127.0.0.1:18080").replace(/\/$/, "");
   const diff = await fs.readFile(process.env.DIFF_FILE || "/dev/null", "utf8").catch(() => "");
@@ -688,9 +754,15 @@ export async function recordMain() {
     leak: false,
     skipped: null,
   };
+
+  await fs.mkdir(OUT, { recursive: true });
   if (seedState?.pipelineError) {
     manifest.errors.push(seedState.pipelineError);
+    await fs.writeFile(path.join(OUT, "manifest.json"), JSON.stringify(manifest, null, 2), "utf8");
+    throw new Error(`seed warm-up failed: ${seedState.pipelineError}`);
   }
+
+  const { chromium } = await import("playwright");
 
   const needles = buildSecretNeedles({
     secretsEnv: process.env.SECRETS || "",
@@ -704,7 +776,6 @@ export async function recordMain() {
     log("before/after comparison enabled against base:", beforeBaseUrl);
   }
 
-  await fs.mkdir(OUT, { recursive: true });
   const browser = await chromium.launch({ headless: true }).catch(() =>
     chromium.launch({ headless: true, channel: "chrome" })
   );
@@ -826,9 +897,40 @@ export async function recordMain() {
     let loc = page.locator(step.target);
     if (step.text) loc = loc.filter({ hasText: step.text });
     const n = await loc.count();
+    const checkDisabled = ["click", "type", "select"].includes(step.do);
+    let sawDisabled = false;
     for (let i = 0; i < n; i++) {
       const one = loc.nth(i);
-      if (await one.isVisible()) return one;
+      if (!(await one.isVisible())) continue;
+      if (checkDisabled) {
+        const disabled = await one
+          .evaluate((el) => {
+            const tag = el.tagName.toLowerCase();
+            const s = window.getComputedStyle(el);
+            const inOp = el.style?.opacity ?? "";
+            return (
+              Boolean(el.disabled) ||
+              el.getAttribute("aria-disabled") === "true" ||
+              s.pointerEvents === "none" ||
+              (tag === "button" &&
+                el.style?.cursor === "default" &&
+                inOp !== "" &&
+                Number.isFinite(Number(inOp)) &&
+                Number(inOp) <= 0.5)
+            );
+          })
+          .catch(() => false);
+        if (disabled) {
+          sawDisabled = true;
+          continue;
+        }
+      }
+      return one;
+    }
+    if (sawDisabled) {
+      throw new Error(
+        `matching ${step.target}${step.text ? ` with "${step.text}"` : ""} is disabled/inactive; use an enabled control instead`
+      );
     }
     throw new Error(`nothing visible matches ${step.target}${step.text ? ` with "${step.text}"` : ""} (${n} total)`);
   }
@@ -1014,7 +1116,7 @@ export async function recordMain() {
   }
   await inspectCtx.close();
 
-  // Phase 2: plan walkthrough scenes with LLM (or explicit PLAN_FILE).
+  // Phase 2 & 3: plan walkthrough scenes + record PR ("after") walkthrough with retry on failure.
   const srcCtx = await extractCodeContext(diff, process.env.SRC_DIR);
   const ask = [
     { role: "system", content: GUIDE },
@@ -1031,151 +1133,218 @@ export async function recordMain() {
     },
   ];
 
-  let plan;
-  try {
-    plan = process.env.PLAN_FILE
-      ? JSON.parse(await fs.readFile(process.env.PLAN_FILE, "utf8"))
-      : await callLlmJson(ask);
-  } catch (err) {
-    manifest.errors.push(`plan: ${err.message}`);
-    plan = null;
-  }
+  const cleanOutArtifacts = async () => {
+    for (const f of await fs.readdir(OUT).catch(() => [])) {
+      await fs.rm(path.join(OUT, f), { recursive: true, force: true });
+    }
+  };
 
-  if (!plan || plan.ui_change === false || !plan.scenes?.length) {
-    manifest.summary = plan?.summary || "";
-    manifest.skipped = plan ? "no visible UI change found in the diff" : "no plan";
+  const maxRecordAttempts = process.env.PLAN_FILE
+    ? 1
+    : Math.max(1, Number(process.env.RECORD_MAX_ATTEMPTS || 2) || 2);
+
+  const runRecordingAttempt = async (attempt, prevAttempt) => {
+    await cleanOutArtifacts();
+    shotN = 0;
+
+    const attemptErrors = [];
+    const attemptRepaired = [];
+    const messages = [...ask];
+    if (attempt > 1 && prevAttempt) {
+      if (prevAttempt.plan) {
+        messages.push({ role: "assistant", content: JSON.stringify(prevAttempt.plan) });
+      }
+      messages.push({ role: "user", content: buildRetryPlanPrompt(prevAttempt.errors) });
+    }
+
+    let plan = null;
+    try {
+      plan = process.env.PLAN_FILE
+        ? JSON.parse(await fs.readFile(process.env.PLAN_FILE, "utf8"))
+        : await callLlmJson(messages);
+    } catch (err) {
+      attemptErrors.push(`plan: ${err.message}`);
+      plan = null;
+    }
+
+    let skippedReason = null;
     if (!plan) {
-      plan = {
-        summary: "默认全流程实跑界面巡检",
-        scenes: [
-          {
-            title: "全流程分析结果页",
-            start: "analysis",
-            steps: [{ do: "shot", name: "analysis-overview", caption: "PBMC 演示项目实跑分析结果" }],
-          },
-        ],
-      };
-    } else {
+      skippedReason = "no plan";
+    } else if (plan.ui_change === false || !plan.scenes?.length) {
+      skippedReason = "no visible UI change found in the diff";
       plan.scenes = [];
     }
-  }
 
-  manifest.summary = plan.summary || manifest.summary || "";
-  manifest.mismatch = plan.mismatch || "";
-  manifest.unseen = plan.unseen || "";
-  log("plan summary:", manifest.summary);
+    const attemptSummary = plan?.summary || "";
+    const attemptMismatch = plan?.mismatch || "";
+    const attemptUnseen = plan?.unseen || "";
+    log(`plan summary (attempt ${attempt}/${maxRecordAttempts}):`, attemptSummary || skippedReason || "(none)");
 
-  // Phase 3: record 2x video & screenshots (After/PR first, then Before/main replay).
-  if (plan.scenes.length) {
     const afterScenes = [];
     const replayScenes = [];
-    const rec = await browser.newContext({ ...ctxOpts, recordVideo: { dir: path.join(OUT, "raw"), size: VIEW } });
-    await installNetworkSandbox(rec);
-    await installAuthInitScript(rec, plan.scenes[0]?.start || "analysis");
-    if (compareMode) {
-      await rec.addInitScript((b) => {
-        window.__UI_PREVIEW_BADGE = b;
-      }, { text: "修改后 · 当前 PR", tone: "after" });
-    }
-    await rec.addInitScript({ path: path.join(here, "cursor.js") });
-    const page = await rec.newPage();
-
-    const afterMouse = { x: VIEW.width / 2, y: VIEW.height / 2 };
-    const began = Date.now();
-    let at = null;
-    let totalRepairs = 0;
+    let afterVideoPath = null;
     let interactive = false;
     let lead = 0;
 
-    const plannedScenes = plan.scenes.slice(0, 4);
-    for (let sceneIdx = 0; sceneIdx < plannedScenes.length; sceneIdx++) {
-      const s = plannedScenes[sceneIdx];
-      const scene = { title: s.title || "", shots: [] };
-      const replayScene = { title: s.title || "", start: s.start || "analysis", opened: false, executedSteps: [] };
-      afterScenes.push(scene);
-      replayScenes.push(replayScene);
+    if (plan?.scenes?.length) {
+      const rec = await browser.newContext({ ...ctxOpts, recordVideo: { dir: path.join(OUT, "raw"), size: VIEW } });
       try {
-        await caption(page, scene.title);
-        await go(page, BASE, afterMouse, s.start || "analysis", at);
-        if (!at) lead = Math.max(0, (Date.now() - began) / 1000 - 0.4);
-        at = s.start || "analysis";
-        replayScene.opened = true;
-      } catch (err) {
-        manifest.errors.push(`${scene.title}: open ${s.start}: ${err.message}`);
-        if (manifest.leak) break;
-        continue;
-      }
+        await installNetworkSandbox(rec);
+        await installAuthInitScript(rec, plan.scenes[0]?.start || "analysis");
+        if (compareMode) {
+          await rec.addInitScript((b) => {
+            window.__UI_PREVIEW_BADGE = b;
+          }, { text: "修改后 · 当前 PR", tone: "after" });
+        }
+        await rec.addInitScript({ path: path.join(here, "cursor.js") });
+        const page = await rec.newPage();
 
-      let steps = (s.steps || []).slice(0, 20);
-      let sceneRepairs = 0;
-      for (let i = 0; i < steps.length; i++) {
-        const step = steps[i];
-        if (["click", "hover", "type", "select", "press", "scroll"].includes(step.do)) interactive = true;
-        const t0 = Date.now();
-        const shotKey = step.do === "shot" ? `${sceneIdx}:${scene.shots.length}` : "";
-        try {
-          const res = await runStep(page, afterMouse, step, scene, {
-            isBefore: false,
-            fileSuffix: compareMode ? "-after" : "",
-            shotKey,
-          });
-          replayScene.executedSteps.push({
-            ...step,
-            elapsedMs: Date.now() - t0,
-            ...(step.do === "shot"
-              ? { shotKey, shotSeq: res.seq, fallbackClip: res.clip || null }
-              : {}),
-          });
-        } catch (err) {
-          if (manifest.leak) break;
-          const msg = err.message.split("\n")[0];
-          const errLabel = `${scene.title} · ${step.do} ${step.target || step.name || ""}: ${msg}`;
-          log("step failed:", msg);
-          let repaired = false;
-          if (sceneRepairs < 4 && totalRepairs < 10 && resolveLlmConfig().apiKey) {
-            sceneRepairs++;
-            totalRepairs++;
+        const afterMouse = { x: VIEW.width / 2, y: VIEW.height / 2 };
+        const began = Date.now();
+        let at = null;
+        let totalRepairs = 0;
+
+        const plannedScenes = plan.scenes.slice(0, 4);
+        for (let sceneIdx = 0; sceneIdx < plannedScenes.length; sceneIdx++) {
+          const s = plannedScenes[sceneIdx];
+          const scene = { title: s.title || "", shots: [] };
+          const replayScene = { title: s.title || "", start: s.start || "analysis", opened: false, executedSteps: [] };
+          afterScenes.push(scene);
+          replayScenes.push(replayScene);
+          try {
+            await caption(page, scene.title);
+            await go(page, BASE, afterMouse, s.start || "analysis", at);
+            if (!at) lead = Math.max(0, (Date.now() - began) / 1000 - 0.4);
+            at = s.start || "analysis";
+            replayScene.opened = true;
+          } catch (err) {
+            attemptErrors.push(`${scene.title}: open ${s.start}: ${err.message}`);
+            if (manifest.leak) break;
+            continue;
+          }
+
+          let steps = (s.steps || []).slice(0, 20);
+          let sceneRepairs = 0;
+          for (let i = 0; i < steps.length; i++) {
+            const step = steps[i];
+            if (["click", "hover", "type", "select", "press", "scroll"].includes(step.do)) interactive = true;
+            const t0 = Date.now();
+            const shotKey = step.do === "shot" ? `${sceneIdx}:${scene.shots.length}` : "";
             try {
-              const currentOutline = await page.evaluate(outlineInPage);
-              const fix = await callLlmJson([
-                ...ask,
-                { role: "assistant", content: JSON.stringify(plan) },
-                {
-                  role: "user",
-                  content: buildRepairPrompt({
-                    sceneTitle: scene.title,
-                    errorMessage: msg,
-                    remainingSteps: steps.slice(i),
-                    currentOutline,
-                  }),
-                },
-              ]);
-              if (Array.isArray(fix.steps) && fix.steps.length > 0) {
-                steps = mergeRepairedSteps(steps.slice(0, i + 1), steps.slice(i + 1), fix.steps);
-                manifest.repaired.push(errLabel);
-                repaired = true;
-                log("repaired scene with", fix.steps.length, "replacement steps");
+              const res = await runStep(page, afterMouse, step, scene, {
+                isBefore: false,
+                fileSuffix: compareMode ? "-after" : "",
+                shotKey,
+              });
+              replayScene.executedSteps.push({
+                ...step,
+                elapsedMs: Date.now() - t0,
+                ...(step.do === "shot"
+                  ? { shotKey, shotSeq: res.seq, fallbackClip: res.clip || null }
+                  : {}),
+              });
+            } catch (err) {
+              if (manifest.leak) break;
+              const msg = err.message.split("\n")[0];
+              const errLabel = `${scene.title} · ${step.do} ${step.target || step.name || ""}: ${msg}`;
+              log("step failed:", msg);
+              let repaired = false;
+              if (sceneRepairs < 4 && totalRepairs < 10 && resolveLlmConfig().apiKey) {
+                sceneRepairs++;
+                totalRepairs++;
+                try {
+                  const currentOutline = await page.evaluate(outlineInPage);
+                  const fix = await callLlmJson([
+                    ...messages,
+                    { role: "assistant", content: JSON.stringify(plan) },
+                    {
+                      role: "user",
+                      content: buildRepairPrompt({
+                        sceneTitle: scene.title,
+                        errorMessage: msg,
+                        remainingSteps: steps.slice(i),
+                        currentOutline,
+                      }),
+                    },
+                  ]);
+                  if (Array.isArray(fix.steps) && fix.steps.length > 0) {
+                    steps = mergeRepairedSteps(steps.slice(0, i + 1), steps.slice(i + 1), fix.steps);
+                    attemptRepaired.push(errLabel);
+                    repaired = true;
+                    log("repaired scene with", fix.steps.length, "replacement steps");
+                  }
+                } catch (err2) {
+                  attemptErrors.push(`repair: ${err2.message}`);
+                }
               }
-            } catch (err2) {
-              manifest.errors.push(`repair: ${err2.message}`);
+              if (!repaired) {
+                attemptErrors.push(errLabel);
+                // Abort scene on unrecoverable interactive step so later shots never capture un-clicked views.
+                if (step.do !== "shot") break;
+              }
             }
           }
-          if (!repaired) {
-            manifest.errors.push(errLabel);
-            // Abort scene on unrecoverable interactive step so later shots never capture un-clicked views.
-            if (step.do !== "shot") break;
-          }
+          if (manifest.leak) break;
+          await caption(page, "");
+          await sleep(500);
         }
+
+        afterVideoPath = await page.video().path().catch(() => null);
+      } finally {
+        await rec.close().catch(() => {});
       }
-      if (manifest.leak) break;
-      await caption(page, "");
-      await sleep(500);
     }
 
-    const afterVideoPath = await page.video().path().catch(() => null);
-    await rec.close();
+    return {
+      plan,
+      summary: attemptSummary,
+      mismatch: attemptMismatch,
+      unseen: attemptUnseen,
+      skipped: skippedReason,
+      afterScenes,
+      replayScenes,
+      repaired: attemptRepaired,
+      errors: attemptErrors,
+      leak: manifest.leak,
+      afterVideoPath,
+      interactive,
+      lead,
+    };
+  };
 
-    const hasRecordedContent = !manifest.leak && (interactive || plan.scenes.length > 1 || afterScenes.some((sc) => sc.shots.length));
+  const finalAttempt = await executePlanWithRetry({
+    runAttempt: runRecordingAttempt,
+    maxAttempts: maxRecordAttempts,
+    onRetry: (attempt, total, errs) =>
+      log(`recording attempt ${attempt}/${total} ended with ${errs.length} error(s); retrying fresh walkthrough ...`),
+  });
+
+  manifest.summary = finalAttempt.summary;
+  manifest.mismatch = finalAttempt.mismatch;
+  manifest.unseen = finalAttempt.unseen;
+  manifest.skipped = finalAttempt.skipped;
+  manifest.repaired = finalAttempt.repaired;
+  manifest.errors = finalAttempt.errors;
+  manifest.leak = Boolean(finalAttempt.leak);
+
+  if (shouldFailRecording(manifest)) {
+    await cleanOutArtifacts();
+    manifest.comparison = false;
+    manifest.scenes = [];
+    manifest.video = null;
+    manifest.webp = null;
+    manifest.poster = null;
+    manifest.durationSec = 0;
+    await browser.close();
+    await fs.writeFile(path.join(OUT, "manifest.json"), JSON.stringify(manifest, null, 2), "utf8");
+    log("done:", JSON.stringify({ comparison: false, shots: 0, video: null, leak: manifest.leak, errors: manifest.errors.length }));
+    throw new Error(`UI preview failed: ${manifest.leak ? "secret leak detected" : manifest.errors.join("; ")}`);
+  }
+
+  // Phase 4: replay finalized walkthrough on base ("before") gateway and composite media.
+  if (finalAttempt.plan?.scenes?.length) {
+    const { afterScenes, replayScenes, afterVideoPath, interactive, lead } = finalAttempt;
+    const hasRecordedContent = !manifest.leak && (interactive || finalAttempt.plan.scenes.length > 1 || afterScenes.some((sc) => sc.shots.length));
     const hasReplayWork = !manifest.leak && replayScenes.some((sc) => sc.opened && sc.executedSteps.length);
     const beforeScenes = [];
     let beforeVideoPath = null;
@@ -1184,59 +1353,76 @@ export async function recordMain() {
     if (compareMode && hasRecordedContent && hasReplayWork) {
       log("replaying finalized walkthrough on base (before) gateway:", beforeBaseUrl);
       const recBefore = await browser.newContext({ ...ctxOpts, recordVideo: { dir: path.join(OUT, "raw-before"), size: VIEW } });
-      await installNetworkSandbox(recBefore);
-      await installAuthInitScript(recBefore, replayScenes[0]?.start || "analysis");
-      await recBefore.addInitScript((b) => {
-        window.__UI_PREVIEW_BADGE = b;
-      }, { text: "修改前 · 主干", tone: "before" });
-      await recBefore.addInitScript({ path: path.join(here, "cursor.js") });
-      const pageBefore = await recBefore.newPage();
+      try {
+        await installNetworkSandbox(recBefore);
+        await installAuthInitScript(recBefore, replayScenes[0]?.start || "analysis");
+        await recBefore.addInitScript((b) => {
+          window.__UI_PREVIEW_BADGE = b;
+        }, { text: "修改前 · 主干", tone: "before" });
+        await recBefore.addInitScript({ path: path.join(here, "cursor.js") });
+        const pageBefore = await recBefore.newPage();
 
-      const beforeMouse = { x: VIEW.width / 2, y: VIEW.height / 2 };
-      const beforeBegan = Date.now();
-      let beforeAt = null;
+        const beforeMouse = { x: VIEW.width / 2, y: VIEW.height / 2 };
+        const beforeBegan = Date.now();
+        let beforeAt = null;
 
-      for (const rs of replayScenes) {
-        const bScene = { title: rs.title, shots: [] };
-        beforeScenes.push(bScene);
-        if (!rs.opened || !rs.executedSteps.length) continue;
-        try {
-          await caption(pageBefore, bScene.title);
-          await go(pageBefore, beforeBaseUrl, beforeMouse, rs.start || "analysis", beforeAt);
-          if (!beforeAt) beforeLead = Math.max(0, (Date.now() - beforeBegan) / 1000 - 0.4);
-          beforeAt = rs.start || "analysis";
-        } catch (err) {
-          if (manifest.leak) break;
-          log("before replay open skipped:", err.message.split("\n")[0]);
-          continue;
-        }
-
-        for (const step of rs.executedSteps) {
-          const st0 = Date.now();
+        for (const rs of replayScenes) {
+          const bScene = { title: rs.title, shots: [] };
+          beforeScenes.push(bScene);
+          if (!rs.opened || !rs.executedSteps.length) continue;
           try {
-            await runStep(pageBefore, beforeMouse, step, bScene, {
-              isBefore: true,
-              fileSuffix: "-before",
-              shotKey: step.shotKey || "",
-              shotSeq: step.shotSeq || 0,
-            });
+            await caption(pageBefore, bScene.title);
+            await go(pageBefore, beforeBaseUrl, beforeMouse, rs.start || "analysis", beforeAt);
+            if (!beforeAt) beforeLead = Math.max(0, (Date.now() - beforeBegan) / 1000 - 0.4);
+            beforeAt = rs.start || "analysis";
           } catch (err) {
             if (manifest.leak) break;
-            log("before replay step soft-skipped:", step.do, step.target || step.name || "", err.message.split("\n")[0]);
+            log("before replay open skipped:", err.message.split("\n")[0]);
+            continue;
+          }
+
+          for (const step of rs.executedSteps) {
+            const st0 = Date.now();
+            try {
+              await runStep(pageBefore, beforeMouse, step, bScene, {
+                isBefore: true,
+                fileSuffix: "-before",
+                shotKey: step.shotKey || "",
+                shotSeq: step.shotSeq || 0,
+              });
+            } catch (err) {
+              if (manifest.leak) break;
+              log("before replay step soft-skipped:", step.do, step.target || step.name || "", err.message.split("\n")[0]);
+            }
+            if (manifest.leak) break;
+            const elapsed = Date.now() - st0;
+            if (step.elapsedMs && elapsed < step.elapsedMs) {
+              await sleep(Math.min(2200, step.elapsedMs - elapsed));
+            }
           }
           if (manifest.leak) break;
-          const elapsed = Date.now() - st0;
-          if (step.elapsedMs && elapsed < step.elapsedMs) {
-            await sleep(Math.min(2200, step.elapsedMs - elapsed));
-          }
+          await caption(pageBefore, "");
+          await sleep(500);
         }
-        if (manifest.leak) break;
-        await caption(pageBefore, "");
-        await sleep(500);
-      }
 
-      beforeVideoPath = await pageBefore.video().path().catch(() => null);
-      await recBefore.close();
+        beforeVideoPath = await pageBefore.video().path().catch(() => null);
+      } finally {
+        await recBefore.close().catch(() => {});
+      }
+    }
+
+    if (shouldFailRecording(manifest)) {
+      await cleanOutArtifacts();
+      manifest.comparison = false;
+      manifest.scenes = [];
+      manifest.video = null;
+      manifest.webp = null;
+      manifest.poster = null;
+      manifest.durationSec = 0;
+      await browser.close();
+      await fs.writeFile(path.join(OUT, "manifest.json"), JSON.stringify(manifest, null, 2), "utf8");
+      log("done:", JSON.stringify({ comparison: false, shots: 0, video: null, leak: manifest.leak, errors: manifest.errors.length }));
+      throw new Error(`UI preview failed: ${manifest.leak ? "secret leak detected" : manifest.errors.join("; ")}`);
     }
 
     manifest.scenes = compareMode ? pairBeforeAfterShots(afterScenes, beforeScenes) : stripShotKeys(afterScenes);
@@ -1342,16 +1528,6 @@ export async function recordMain() {
   }
 
   await browser.close();
-  if (manifest.leak) {
-    for (const f of await fs.readdir(OUT)) {
-      await fs.rm(path.join(OUT, f), { recursive: true, force: true });
-    }
-    manifest.comparison = false;
-    manifest.scenes = [];
-    manifest.video = null;
-    manifest.webp = null;
-    manifest.poster = null;
-  }
   await fs.writeFile(path.join(OUT, "manifest.json"), JSON.stringify(manifest, null, 2), "utf8");
   log("done:", JSON.stringify({ comparison: manifest.comparison, shots: manifest.scenes.reduce((n, s) => n + s.shots.length, 0), video: manifest.video, leak: manifest.leak, errors: manifest.errors.length }));
 }

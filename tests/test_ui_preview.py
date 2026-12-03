@@ -678,6 +678,428 @@ console.log("OK");
             bad_srv.shutdown()
             bad_srv.server_close()
 
+    def test_seed_warmup_retry_and_fail_fast(self) -> None:
+        script = f"""
+import assert from "node:assert/strict";
+import {{
+  ensurePipelineStopped,
+  executeSingleWarmupAttempt,
+  runWarmupPipelineWithRetry,
+}} from {json.dumps(SEED_MJS.resolve().as_uri())};
+
+let calls = 0;
+let retries = 0;
+const recovered = await runWarmupPipelineWithRetry({{
+  maxAttempts: 2,
+  retryDelayMs: 0,
+  onRetry: () => {{ retries++; }},
+  runAttempt: async () => {{
+    calls++;
+    if (calls === 1) {{
+      return {{ pipelineId: "pipe-1", pipelineStatus: "failed", pipelineError: "Phase 1 实跑失败 (reduce)" }};
+    }}
+    return {{ pipelineId: "pipe-2", pipelineStatus: "completed", pipelineError: null }};
+  }},
+}});
+assert.equal(calls, 2);
+assert.equal(retries, 1);
+assert.equal(recovered.pipelineId, "pipe-2");
+assert.equal(recovered.pipelineStatus, "completed");
+assert.equal(recovered.attempts, 2);
+
+let failCalls = 0;
+let caught = null;
+try {{
+  await runWarmupPipelineWithRetry({{
+    maxAttempts: 2,
+    retryDelayMs: 0,
+    runAttempt: async () => {{
+      failCalls++;
+      if (failCalls === 1) throw new Error("network hiccup");
+      return {{ pipelineId: "pipe-bad", pipelineStatus: "cancelled", pipelineError: "Phase 1 实跑失败 (qc)" }};
+    }},
+  }});
+}} catch (err) {{
+  caught = err;
+}}
+assert.ok(caught, "repeated warmup failures must throw instead of succeeding");
+assert.equal(failCalls, 2);
+assert.equal(caught.attempts, 2);
+assert.equal(caught.pipelineId, "pipe-bad");
+assert.equal(caught.pipelineStatus, "cancelled");
+assert.ok(caught.message.includes("连续 2 次未成功"));
+
+let runningCalls = 0;
+let runningRetries = 0;
+let runningCaught = null;
+try {{
+  await runWarmupPipelineWithRetry({{
+    maxAttempts: 2,
+    retryDelayMs: 0,
+    onRetry: () => {{ runningRetries++; }},
+    runAttempt: async () => {{
+      runningCalls++;
+      return {{ pipelineId: "pipe-running", pipelineStatus: "running", pipelineError: "timed out" }};
+    }},
+  }});
+}} catch (err) {{
+  runningCaught = err;
+}}
+assert.ok(runningCaught);
+assert.equal(runningCalls, 1, "must not start a second pipeline while old pipeline is still running");
+assert.equal(runningRetries, 0);
+assert.equal(runningCaught.attempts, 1);
+assert.equal(runningCaught.pipelineStatus, "running");
+
+let nonRetryCalls = 0;
+let nonRetryCaught = null;
+try {{
+  await runWarmupPipelineWithRetry({{
+    maxAttempts: 2,
+    retryDelayMs: 0,
+    runAttempt: async () => {{
+      nonRetryCalls++;
+      const err = new Error("pipeline timed out");
+      err.pipelineId = "pipe-timeout";
+      err.pipelineStatus = "failed";
+      err.retryable = false;
+      throw err;
+    }},
+  }});
+}} catch (err) {{
+  nonRetryCaught = err;
+}}
+assert.ok(nonRetryCaught);
+assert.equal(nonRetryCalls, 1);
+assert.equal(nonRetryCaught.attempts, 1);
+
+const cancelledRequests = [];
+const stoppedRes = await ensurePipelineStopped(
+  "http://127.0.0.1:18080",
+  {{ Authorization: "Bearer tok" }},
+  "pipe-cancel",
+  {{
+    maxChecks: 3,
+    pollMs: 0,
+    apiJsonFn: async (_base, apiPath, init = {{}}) => {{
+      cancelledRequests.push(`${{init.method || "GET"}} ${{apiPath}}`);
+      if (init.method === "POST") return {{ status: "cancelled" }};
+      return {{ status: "cancelled" }};
+    }},
+  }}
+);
+assert.deepEqual(stoppedRes, {{ stopped: true, status: "cancelled" }});
+assert.deepEqual(cancelledRequests, ["POST /api/pipeline/pipe-cancel/cancel", "GET /api/pipeline/pipe-cancel"]);
+
+const stuckRes = await ensurePipelineStopped(
+  "http://127.0.0.1:18080",
+  {{ Authorization: "Bearer tok" }},
+  "pipe-stuck",
+  {{
+    maxChecks: 2,
+    pollMs: 0,
+    sleepFn: async () => {{}},
+    apiJsonFn: async (_base, _path, init = {{}}) => {{
+      if (init.method === "POST") throw new Error("400");
+      return {{ status: "running" }};
+    }},
+  }}
+);
+assert.deepEqual(stuckRes, {{ stopped: false, status: "running" }});
+
+let createPostCalls = 0;
+let createCaught = null;
+try {{
+  await runWarmupPipelineWithRetry({{
+    maxAttempts: 2,
+    retryDelayMs: 0,
+    runAttempt: (attempt) =>
+      executeSingleWarmupAttempt({{
+        attempt,
+        maxAttempts: 2,
+        baseUrl: "http://127.0.0.1:18080",
+        authHeaders: {{ Authorization: "Bearer tok" }},
+        jsonHeaders: {{ Authorization: "Bearer tok", "Content-Type": "application/json" }},
+        projectId: 1,
+        rdsFilePath: "/data/projects/demo.rds",
+        logFn: () => {{}},
+        apiJsonFn: async (_base, apiPath, init = {{}}) => {{
+          if (apiPath === "/api/pipeline" && init.method === "POST") {{
+            createPostCalls++;
+            throw new Error("socket hang up");
+          }}
+          throw new Error("unexpected api call");
+        }},
+      }}),
+  }});
+}} catch (err) {{
+  createCaught = err;
+}}
+assert.ok(createCaught, "network failure after POST /api/pipeline must fail fast without retrying");
+assert.equal(createPostCalls, 1, "indeterminate POST /api/pipeline failure must not issue a second POST");
+assert.equal(createCaught.attempts, 1);
+
+let recoveryPostCalls = 0;
+let resumedPipe = "";
+const recoveredFull = await runWarmupPipelineWithRetry({{
+  maxAttempts: 2,
+  retryDelayMs: 0,
+  runAttempt: (attempt) =>
+    executeSingleWarmupAttempt({{
+      attempt,
+      maxAttempts: 2,
+      baseUrl: "http://127.0.0.1:18080",
+      authHeaders: {{ Authorization: "Bearer tok" }},
+      jsonHeaders: {{ Authorization: "Bearer tok", "Content-Type": "application/json" }},
+      projectId: 1,
+      rdsFilePath: "/data/projects/demo.rds",
+      logFn: () => {{}},
+      apiJsonFn: async (_base, apiPath) => {{
+        if (apiPath === "/api/pipeline") {{
+          recoveryPostCalls++;
+          return {{ pipeline_id: recoveryPostCalls === 1 ? "pipe-a" : "pipe-b" }};
+        }}
+        if (apiPath === "/api/pipeline/pipe-b/resume") {{
+          resumedPipe = "pipe-b";
+          return {{ status: "running" }};
+        }}
+        throw new Error(`unexpected apiPath: ${{apiPath}}`);
+      }},
+      pollPipelineFn: async (_base, _headers, pid, targets) => {{
+        if (pid === "pipe-a") {{
+          return {{ status: "failed", error_step: "reduce", error_msg: "Non-finite" }};
+        }}
+        if (pid === "pipe-b" && targets.includes("paused")) {{
+          return {{ status: "paused" }};
+        }}
+        return {{ status: "completed", tasks: [{{ id: "t1" }}] }};
+      }},
+    }}),
+}});
+assert.equal(recoveryPostCalls, 2);
+assert.equal(resumedPipe, "pipe-b");
+assert.equal(recoveredFull.pipelineId, "pipe-b");
+assert.equal(recoveredFull.pipelineStatus, "completed");
+assert.equal(recoveredFull.attempts, 2);
+console.log("OK");
+"""
+        proc = _run_node(script)
+        self.assertEqual(proc.stdout.strip(), "OK")
+
+    def test_disabled_control_detection_and_outline_markers(self) -> None:
+        script = f"""
+import assert from "node:assert/strict";
+import {{ GUIDE, isDisabledControlMeta, outlineInPage }} from {json.dumps(RECORD_MJS.resolve().as_uri())};
+
+assert.equal(isDisabledControlMeta({{ tagName: "BUTTON", disabled: true }}), true);
+assert.equal(isDisabledControlMeta({{ tagName: "BUTTON", ariaDisabled: "true" }}), true);
+assert.equal(isDisabledControlMeta({{ tagName: "BUTTON", pointerEvents: "none" }}), true);
+assert.equal(
+  isDisabledControlMeta({{ tagName: "BUTTON", inlineCursor: "default", inlineOpacity: "0.5" }}),
+  true
+);
+assert.equal(
+  isDisabledControlMeta({{ tagName: "BUTTON", inlineCursor: "", inlineOpacity: "0.3" }}),
+  false
+);
+assert.equal(
+  isDisabledControlMeta({{ tagName: "DIV", inlineCursor: "default", inlineOpacity: "0.5" }}),
+  false
+);
+
+assert.ok(GUIDE.includes("重新配置后续分析"));
+assert.ok(GUIDE.includes("[disabled]"));
+
+const mkBtn = (text, {{ disabled = false, ariaDisabled = null, style = {{}}, computed = {{}} }} = {{}}) => ({{
+  tagName: "BUTTON",
+  id: "",
+  classList: [],
+  attributes: ariaDisabled ? [{{ name: "aria-disabled", value: ariaDisabled }}] : [],
+  childNodes: [{{ nodeType: 3, textContent: text }}],
+  children: [],
+  disabled,
+  style,
+  scrollHeight: 36,
+  clientHeight: 36,
+  hasAttribute: () => false,
+  getAttribute: (k) => (k === "aria-disabled" ? ariaDisabled : null),
+  getBoundingClientRect: () => ({{ width: 180, height: 36, top: 20, bottom: 56 }}),
+  _computed: {{ visibility: "visible", display: "block", opacity: "1", overflowY: "visible", pointerEvents: "auto", ...computed }},
+}});
+
+const bGrey = mkBtn("10. 转录因子调控", {{ style: {{ cursor: "default", opacity: "0.5" }} }});
+const bNative = mkBtn("原生禁用", {{ disabled: true }});
+const bAria = mkBtn("无障碍禁用", {{ ariaDisabled: "true" }});
+const bPtr = mkBtn("禁点按钮", {{ computed: {{ pointerEvents: "none" }} }});
+const bActive = mkBtn("重新配置后续分析", {{ style: {{ opacity: "0.3" }} }});
+const body = {{
+  tagName: "BODY",
+  id: "",
+  classList: [],
+  attributes: [],
+  childNodes: [],
+  children: [bGrey, bNative, bAria, bPtr, bActive],
+  scrollHeight: 400,
+  clientHeight: 400,
+  hasAttribute: () => false,
+  getAttribute: () => null,
+  getBoundingClientRect: () => ({{ width: 1280, height: 800, top: 0, bottom: 800 }}),
+  _computed: {{ visibility: "visible", display: "block", opacity: "1", overflowY: "visible", pointerEvents: "auto" }},
+}};
+
+const prevWindow = globalThis.window;
+const prevDocument = globalThis.document;
+globalThis.window = {{
+  innerHeight: 800,
+  getComputedStyle: (el) => el._computed || {{ visibility: "visible", display: "block", opacity: "1", overflowY: "visible" }},
+}};
+globalThis.document = {{ body }};
+let outline = "";
+try {{
+  outline = outlineInPage();
+}} finally {{
+  if (prevWindow === undefined) delete globalThis.window;
+  else globalThis.window = prevWindow;
+  if (prevDocument === undefined) delete globalThis.document;
+  else globalThis.document = prevDocument;
+}}
+
+const outlineLines = outline.split("\\n");
+assert.ok(outlineLines.some((l) => l.includes("[disabled]") && l.includes("10. 转录因子调控")));
+assert.ok(outlineLines.some((l) => l.includes("[disabled]") && l.includes("原生禁用")));
+assert.ok(outlineLines.some((l) => l.includes("[disabled]") && l.includes("无障碍禁用")));
+assert.ok(outlineLines.some((l) => l.includes("[disabled]") && l.includes("禁点按钮")));
+const activeLine = outlineLines.find((l) => l.includes("重新配置后续分析"));
+assert.ok(activeLine && !activeLine.includes("[disabled]"), `active semi-transparent button misclassified: ${{activeLine}}`);
+console.log("OK");
+"""
+        proc = _run_node(script)
+        self.assertEqual(proc.stdout.strip(), "OK")
+
+    def test_record_retry_fail_fast_and_incomplete_publish(self) -> None:
+        script = f"""
+import assert from "node:assert/strict";
+import {{
+  buildRetryPlanPrompt,
+  executePlanWithRetry,
+  shouldFailRecording,
+}} from {json.dumps(RECORD_MJS.resolve().as_uri())};
+import {{
+  formatIncompletePreviewSection,
+  shouldPublishPreviewMedia,
+}} from {json.dumps(PUBLISH_MJS.resolve().as_uri())};
+
+let attempts = 0;
+let retries = 0;
+const okRes = await executePlanWithRetry({{
+  maxAttempts: 2,
+  onRetry: () => {{ retries++; }},
+  runAttempt: async () => {{
+    attempts++;
+    if (attempts === 1) return {{ errors: ["bad selector"], leak: false }};
+    return {{ errors: [], repaired: ["recovered-once"], leak: false }};
+  }},
+}});
+assert.equal(attempts, 2);
+assert.equal(retries, 1);
+assert.equal(okRes.attempts, 2);
+assert.equal(shouldFailRecording(okRes), false);
+
+let leakCalls = 0;
+const leakRes = await executePlanWithRetry({{
+  maxAttempts: 2,
+  runAttempt: async () => {{
+    leakCalls++;
+    return {{ errors: ["secret leak"], leak: true }};
+  }},
+}});
+assert.equal(leakCalls, 1, "secret leak must never retry");
+assert.equal(shouldFailRecording(leakRes), true);
+
+let badCalls = 0;
+const badRes = await executePlanWithRetry({{
+  maxAttempts: 2,
+  runAttempt: async () => {{
+    badCalls++;
+    return {{ errors: [`attempt-${{badCalls}} failed`], leak: false }};
+  }},
+}});
+assert.equal(badCalls, 2);
+assert.equal(shouldFailRecording(badRes), true);
+assert.equal(shouldFailRecording({{ errors: [], repaired: ["self-healed"], leak: false }}), false);
+
+const retryPrompt = buildRetryPlanPrompt(["GENIE3 参数输入 · failed"]);
+assert.ok(retryPrompt.includes("GENIE3 参数输入 · failed"));
+assert.ok(retryPrompt.includes("[disabled]"));
+
+const validManifest = {{
+  video: "preview.mp4",
+  scenes: [{{ title: "S", shots: [{{ file: "01.png" }}] }}],
+  errors: [],
+  leak: false,
+}};
+assert.equal(shouldPublishPreviewMedia(validManifest, "success"), true);
+assert.equal(shouldPublishPreviewMedia({{ ...validManifest, errors: ["err"] }}, "success"), false);
+assert.equal(shouldPublishPreviewMedia({{ ...validManifest, leak: true }}, "success"), false);
+assert.equal(shouldPublishPreviewMedia(validManifest, "failure"), false);
+
+const leakMd = formatIncompletePreviewSection({{
+  sha: "abcdef1234",
+  recordResult: "failure",
+  manifest: {{ leak: true, errors: ["sk-secret"] }},
+  runURL: "https://github.com/WeiLabCPU/scCloud/actions/runs/99",
+}});
+assert.ok(leakMd.includes("密钥"));
+assert.ok(!leakMd.includes("sk-secret"));
+
+const skipMd = formatIncompletePreviewSection({{
+  sha: "abcdef1234",
+  recordResult: "success",
+  manifest: {{ skipped: "no visible UI change found in the diff", errors: [] }},
+  runURL: "",
+}});
+assert.ok(skipMd.includes("跳过预览录制"));
+
+const errMd = formatIncompletePreviewSection({{
+  sha: "abcdef1234",
+  recordResult: "failure",
+  manifest: {{ errors: ['ERR <script>alert(1)</script> [x](https://evil.example)'] }},
+  runURL: "https://github.com/WeiLabCPU/scCloud/actions/runs/100",
+}});
+assert.ok(errMd.includes("⚠️ 预览预热或录制未通过"));
+assert.ok(errMd.includes("已拦截无效录屏发布"));
+assert.ok(errMd.includes("失败原因（1）"));
+assert.ok(!errMd.includes("<script>alert(1)</script>"));
+assert.ok(!errMd.includes("[x](https://evil.example)"));
+console.log("OK");
+"""
+        proc = _run_node(script)
+        self.assertEqual(proc.stdout.strip(), "OK")
+
+        with tempfile.TemporaryDirectory(prefix="ui-preview-seed-fail-") as tmp:
+            root = Path(tmp)
+            out_dir = root / "out"
+            seed_file = root / "seed-state.json"
+            seed_file.write_text(
+                json.dumps({"pipelineError": "Phase 1 实跑失败 (reduce)"}),
+                encoding="utf-8",
+            )
+            env = os.environ.copy()
+            env["OUT_DIR"] = str(out_dir)
+            env["SEED_STATE_FILE"] = str(seed_file)
+            run_proc = subprocess.run(
+                ["node", str(RECORD_MJS)],
+                cwd=str(REPO_ROOT),
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(run_proc.returncode, 0)
+            manifest = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
+            self.assertIsNone(manifest["video"])
+            self.assertEqual(manifest["scenes"], [])
+            self.assertIn("Phase 1 实跑失败 (reduce)", manifest["errors"])
+
 
 class UiPreviewRunScriptTest(unittest.TestCase):
     def test_run_sh_syntax_and_shared_host_refusal(self) -> None:
