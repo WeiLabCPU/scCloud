@@ -681,7 +681,11 @@ console.log("OK");
     def test_seed_warmup_retry_and_fail_fast(self) -> None:
         script = f"""
 import assert from "node:assert/strict";
-import {{ ensurePipelineStopped, runWarmupPipelineWithRetry }} from {json.dumps(SEED_MJS.resolve().as_uri())};
+import {{
+  ensurePipelineStopped,
+  executeSingleWarmupAttempt,
+  runWarmupPipelineWithRetry,
+}} from {json.dumps(SEED_MJS.resolve().as_uri())};
 
 let calls = 0;
 let retries = 0;
@@ -802,6 +806,81 @@ const stuckRes = await ensurePipelineStopped(
   }}
 );
 assert.deepEqual(stuckRes, {{ stopped: false, status: "running" }});
+
+let createPostCalls = 0;
+let createCaught = null;
+try {{
+  await runWarmupPipelineWithRetry({{
+    maxAttempts: 2,
+    retryDelayMs: 0,
+    runAttempt: (attempt) =>
+      executeSingleWarmupAttempt({{
+        attempt,
+        maxAttempts: 2,
+        baseUrl: "http://127.0.0.1:18080",
+        authHeaders: {{ Authorization: "Bearer tok" }},
+        jsonHeaders: {{ Authorization: "Bearer tok", "Content-Type": "application/json" }},
+        projectId: 1,
+        rdsFilePath: "/data/projects/demo.rds",
+        logFn: () => {{}},
+        apiJsonFn: async (_base, apiPath, init = {{}}) => {{
+          if (apiPath === "/api/pipeline" && init.method === "POST") {{
+            createPostCalls++;
+            throw new Error("socket hang up");
+          }}
+          throw new Error("unexpected api call");
+        }},
+      }}),
+  }});
+}} catch (err) {{
+  createCaught = err;
+}}
+assert.ok(createCaught, "network failure after POST /api/pipeline must fail fast without retrying");
+assert.equal(createPostCalls, 1, "indeterminate POST /api/pipeline failure must not issue a second POST");
+assert.equal(createCaught.attempts, 1);
+
+let recoveryPostCalls = 0;
+let resumedPipe = "";
+const recoveredFull = await runWarmupPipelineWithRetry({{
+  maxAttempts: 2,
+  retryDelayMs: 0,
+  runAttempt: (attempt) =>
+    executeSingleWarmupAttempt({{
+      attempt,
+      maxAttempts: 2,
+      baseUrl: "http://127.0.0.1:18080",
+      authHeaders: {{ Authorization: "Bearer tok" }},
+      jsonHeaders: {{ Authorization: "Bearer tok", "Content-Type": "application/json" }},
+      projectId: 1,
+      rdsFilePath: "/data/projects/demo.rds",
+      logFn: () => {{}},
+      apiJsonFn: async (_base, apiPath) => {{
+        if (apiPath === "/api/pipeline") {{
+          recoveryPostCalls++;
+          return {{ pipeline_id: recoveryPostCalls === 1 ? "pipe-a" : "pipe-b" }};
+        }}
+        if (apiPath === "/api/pipeline/pipe-b/resume") {{
+          resumedPipe = "pipe-b";
+          return {{ status: "running" }};
+        }}
+        throw new Error(`unexpected apiPath: ${{apiPath}}`);
+      }},
+      pollPipelineFn: async (_base, _headers, pid, targets) => {{
+        if (pid === "pipe-a") {{
+          return {{ status: "failed", error_step: "reduce", error_msg: "Non-finite" }};
+        }}
+        if (pid === "pipe-b" && targets.includes("paused")) {{
+          return {{ status: "paused" }};
+        }}
+        return {{ status: "completed", tasks: [{{ id: "t1" }}] }};
+      }},
+    }}),
+}});
+assert.equal(recoveryPostCalls, 2);
+assert.equal(resumedPipe, "pipe-b");
+assert.equal(recoveredFull.pipelineId, "pipe-b");
+assert.equal(recoveredFull.pipelineStatus, "completed");
+assert.equal(recoveredFull.attempts, 2);
 console.log("OK");
 """
         proc = _run_node(script)

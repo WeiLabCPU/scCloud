@@ -211,6 +211,93 @@ export async function runWarmupPipelineWithRetry({
   throw finalErr;
 }
 
+export async function executeSingleWarmupAttempt({
+  attempt,
+  maxAttempts,
+  baseUrl,
+  authHeaders,
+  jsonHeaders,
+  projectId,
+  rdsFilePath,
+  groupBy = "Sample",
+  totalCells = 1000,
+  apiJsonFn = apiJson,
+  pollPipelineFn = pollPipeline,
+  ensureStoppedFn = ensurePipelineStopped,
+  logFn = log,
+}) {
+  let attemptPipelineId = null;
+  let attemptStatus = "failed";
+  let attemptError = null;
+  let retryable = true;
+  let pipelineCreateStarted = false;
+  try {
+    const params = buildDefaultPipelineParams({ rdsFilePath, groupBy });
+    logFn(`starting real end-to-end Phase 1 + markers pipeline (attempt ${attempt}/${maxAttempts}, group_by=${groupBy}) ...`);
+    pipelineCreateStarted = true;
+    const created = await apiJsonFn(baseUrl, "/api/pipeline", {
+      method: "POST",
+      headers: jsonHeaders,
+      body: JSON.stringify({
+        project_id: projectId,
+        params,
+        sample_groups: {},
+        total_cells: totalCells,
+      }),
+    });
+    if (!created?.pipeline_id) {
+      const err = new Error("POST /api/pipeline missing pipeline_id");
+      err.retryable = false;
+      throw err;
+    }
+    attemptPipelineId = created.pipeline_id;
+
+    let state = await pollPipelineFn(baseUrl, authHeaders, attemptPipelineId, ["paused", "completed"], 360000);
+    if (state.status === "failed" || state.status === "cancelled") {
+      attemptStatus = state.status;
+      attemptError = `Phase 1 实跑失败 (${state.error_step || "unknown"}): ${state.error_msg || state.status}`;
+      logFn(attemptError);
+    } else if (state.status === "paused") {
+      logFn(`Phase 1 complete; resuming Phase 2 (markers) on pipeline ${attemptPipelineId} ...`);
+      await apiJsonFn(baseUrl, `/api/pipeline/${attemptPipelineId}/resume`, {
+        method: "POST",
+        headers: jsonHeaders,
+        body: JSON.stringify({
+          params: { markers: params.markers },
+          enabled_steps: ["markers"],
+        }),
+      });
+      state = await pollPipelineFn(baseUrl, authHeaders, attemptPipelineId, ["completed"], 300000);
+      attemptStatus = state.status;
+      if (state.status === "failed" || state.status === "cancelled") {
+        attemptError = `Phase 2 实跑失败 (${state.error_step || "unknown"}): ${state.error_msg || state.status}`;
+        logFn(attemptError);
+      } else {
+        logFn(`end-to-end pipeline ${attemptPipelineId} completed (${state.tasks?.length || 0} tasks)!`);
+      }
+    } else {
+      attemptStatus = state.status;
+    }
+  } catch (err) {
+    attemptError = `端到端分析预热异常: ${err.message}`;
+    logFn(attemptError);
+    if (attemptPipelineId) {
+      const stopInfo = await ensureStoppedFn(baseUrl, authHeaders, attemptPipelineId);
+      attemptStatus = stopInfo.status || err.pipelineStatus || "running";
+      retryable = err.retryable !== false && stopInfo.stopped;
+    } else {
+      attemptStatus = err.pipelineStatus || "failed";
+      retryable = !pipelineCreateStarted && err.retryable !== false;
+    }
+  }
+  return {
+    pipelineId: attemptPipelineId,
+    pipelineStatus: attemptStatus,
+    pipelineError: attemptError,
+    retryable,
+  };
+}
+
 export async function seedMain() {
   const baseUrl = (process.env.BASE_URL || "http://127.0.0.1:18080").replace(/\/$/, "");
   const workDir = process.env.WORK_DIR || process.cwd();
@@ -326,72 +413,6 @@ export async function seedMain() {
   const maxAttempts = Math.max(1, Number(process.env.SEED_MAX_ATTEMPTS || 2) || 2);
   const groupBy = chooseDefaultGroupColumn(inspected.metadata_columns);
 
-  const runSingleWarmupAttempt = async (attempt) => {
-    let attemptPipelineId = null;
-    let attemptStatus = "failed";
-    let attemptError = null;
-    let retryable = true;
-    try {
-      const params = buildDefaultPipelineParams({ rdsFilePath: completedUpload.path, groupBy });
-      log(`starting real end-to-end Phase 1 + markers pipeline (attempt ${attempt}/${maxAttempts}, group_by=${groupBy}) ...`);
-      const created = await apiJson(baseUrl, "/api/pipeline", {
-        method: "POST",
-        headers: jsonHeaders,
-        body: JSON.stringify({
-          project_id: project.id,
-          params,
-          sample_groups: {},
-          total_cells: inspected.n_cells || 1000,
-        }),
-      });
-      attemptPipelineId = created.pipeline_id;
-
-      let state = await pollPipeline(baseUrl, authHeaders, attemptPipelineId, ["paused", "completed"], 360000);
-      if (state.status === "failed" || state.status === "cancelled") {
-        attemptStatus = state.status;
-        attemptError = `Phase 1 实跑失败 (${state.error_step || "unknown"}): ${state.error_msg || state.status}`;
-        log(attemptError);
-      } else if (state.status === "paused") {
-        log(`Phase 1 complete; resuming Phase 2 (markers) on pipeline ${attemptPipelineId} ...`);
-        await apiJson(baseUrl, `/api/pipeline/${attemptPipelineId}/resume`, {
-          method: "POST",
-          headers: jsonHeaders,
-          body: JSON.stringify({
-            params: { markers: params.markers },
-            enabled_steps: ["markers"],
-          }),
-        });
-        state = await pollPipeline(baseUrl, authHeaders, attemptPipelineId, ["completed"], 300000);
-        attemptStatus = state.status;
-        if (state.status === "failed" || state.status === "cancelled") {
-          attemptError = `Phase 2 实跑失败 (${state.error_step || "unknown"}): ${state.error_msg || state.status}`;
-          log(attemptError);
-        } else {
-          log(`end-to-end pipeline ${attemptPipelineId} completed (${state.tasks?.length || 0} tasks)!`);
-        }
-      } else {
-        attemptStatus = state.status;
-      }
-    } catch (err) {
-      attemptError = `端到端分析预热异常: ${err.message}`;
-      log(attemptError);
-      if (attemptPipelineId) {
-        const stopInfo = await ensurePipelineStopped(baseUrl, authHeaders, attemptPipelineId);
-        attemptStatus = stopInfo.status || err.pipelineStatus || "running";
-        retryable = err.retryable !== false && stopInfo.stopped;
-      } else {
-        attemptStatus = err.pipelineStatus || "failed";
-        retryable = err.retryable !== false;
-      }
-    }
-    return {
-      pipelineId: attemptPipelineId,
-      pipelineStatus: attemptStatus,
-      pipelineError: attemptError,
-      retryable,
-    };
-  };
-
   let pipelineId = null;
   let pipelineStatus = null;
   let pipelineError = null;
@@ -399,7 +420,18 @@ export async function seedMain() {
 
   try {
     const res = await runWarmupPipelineWithRetry({
-      runAttempt: runSingleWarmupAttempt,
+      runAttempt: (attempt) =>
+        executeSingleWarmupAttempt({
+          attempt,
+          maxAttempts,
+          baseUrl,
+          authHeaders,
+          jsonHeaders,
+          projectId: project.id,
+          rdsFilePath: completedUpload.path,
+          groupBy,
+          totalCells: inspected.n_cells || 1000,
+        }),
       maxAttempts,
       onRetry: (attempt, total, errMsg) =>
         log(`warmup attempt ${attempt}/${total} failed (${errMsg}); retrying with a fresh pipeline ...`),
