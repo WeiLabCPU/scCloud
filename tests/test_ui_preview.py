@@ -906,6 +906,10 @@ assert.equal(
   isDisabledControlMeta({{ tagName: "DIV", inlineCursor: "default", inlineOpacity: "0.5" }}),
   false
 );
+assert.equal(
+  isDisabledControlMeta({{ tagName: "DIV", ancestorDisabled: true }}),
+  true
+);
 
 assert.ok(GUIDE.includes("重新配置后续分析"));
 assert.ok(GUIDE.includes("[disabled]"));
@@ -1099,6 +1103,162 @@ console.log("OK");
             self.assertIsNone(manifest["video"])
             self.assertEqual(manifest["scenes"], [])
             self.assertIn("Phase 1 实跑失败 (reduce)", manifest["errors"])
+
+    def test_record_locator_leaf_disambiguation_selector_escape_and_scroll_modes(self) -> None:
+        script = f"""
+import assert from "node:assert/strict";
+import {{
+  GUIDE,
+  normalizeCssSelector,
+  extractSelectorTextQuery,
+  pickBestCandidateIndex,
+  resolveScrollTargetMode,
+  outlineInPage,
+}} from {json.dumps(RECORD_MJS.resolve().as_uri())};
+
+assert.ok(GUIDE.includes("div.cursor-pointer"), "GUIDE should instruct clicking div.cursor-pointer headers on Phase2ParamPage");
+
+// 1. Leaf-first & clickable-preference disambiguation when matching by text.
+const nestedCandidates = [
+  {{ index: 0, ancestorOf: [1, 2, 3, 4], isClickable: false, text: "拷贝数变异分析 转录因子调控分析" }},
+  {{ index: 1, ancestorOf: [2, 3, 4], isClickable: false, text: "拷贝数变异分析 转录因子调控分析" }},
+  {{ index: 2, ancestorOf: [3, 4], isClickable: false, text: "转录因子调控分析 SCENIC" }},
+  {{ index: 3, ancestorOf: [4], isClickable: true, text: "转录因子调控分析 SCENIC" }},
+  {{ index: 4, ancestorOf: [], isClickable: true, text: "转录因子调控分析" }},
+];
+assert.equal(
+  pickBestCandidateIndex(nestedCandidates, {{ queryText: "转录因子调控分析", preferClickable: true }}),
+  4,
+  "must reject ancestor containers and pick innermost exact match"
+);
+
+// Non-clickable banner earlier in DOM must lose to clickable card header when preferClickable=true.
+const bannerVsCard = [
+  {{ index: 0, ancestorOf: [], isClickable: false, text: "转录因子调控分析" }},
+  {{ index: 1, ancestorOf: [], isClickable: true, text: "转录因子调控分析 SCENIC — 推断" }},
+];
+assert.equal(
+  pickBestCandidateIndex(bannerVsCard, {{ queryText: "转录因子调控分析", preferClickable: true }}),
+  1
+);
+
+// Exact text beats longer partial match among clickable siblings.
+const partialVsExact = [
+  {{ index: 0, ancestorOf: [], isClickable: true, text: "转录因子调控分析（高级设置）" }},
+  {{ index: 1, ancestorOf: [], isClickable: true, text: "转录因子调控分析" }},
+];
+assert.equal(
+  pickBestCandidateIndex(partialVsExact, {{ queryText: "转录因子调控分析", preferClickable: true }}),
+  1
+);
+
+// Plain CSS selector without text query keeps first visible match.
+assert.equal(
+  pickBestCandidateIndex(nestedCandidates, {{ queryText: "", preferClickable: true }}),
+  0
+);
+
+// 2. Query extraction from step.text or :has-text(...).
+assert.equal(extractSelectorTextQuery("div.cursor-pointer", "  转录因子调控分析 "), "转录因子调控分析");
+assert.equal(extractSelectorTextQuery('div:has-text("转录因子调控分析")', ""), "转录因子调控分析");
+assert.equal(extractSelectorTextQuery("div.card", ""), "");
+
+// 3. Tailwind class escaping in normalizeCssSelector (fractional + slash classes, idempotent, preserves attrs/:has-text).
+assert.equal(
+  normalizeCssSelector("button.w-full.px-4.py-2.5.rounded"),
+  "button.w-full.px-4.py-2\\\\.5.rounded"
+);
+assert.equal(
+  normalizeCssSelector("button.w-full.px-4.py-2\\\\.5.rounded"),
+  "button.w-full.px-4.py-2\\\\.5.rounded",
+  "normalizeCssSelector must be idempotent"
+);
+assert.equal(
+  normalizeCssSelector("div.w-1/2.bg-black/50"),
+  "div.w-1\\\\/2.bg-black\\\\/50"
+);
+assert.equal(
+  normalizeCssSelector('a[href="/v1.2/item"]'),
+  'a[href="/v1.2/item"]'
+);
+assert.equal(
+  normalizeCssSelector('div:has-text("1.5")'),
+  'div:has-text("1.5")'
+);
+assert.equal(
+  normalizeCssSelector("text=py-2.5"),
+  "text=py-2.5"
+);
+
+// 4. outlineInPage filters py-2.5/w-1/2 and prioritizes cursor-pointer inside top 4 classes.
+const cardHeader = {{
+  tagName: "DIV",
+  id: "",
+  classList: ["px-4", "py-2.5", "flex", "w-1/2", "items-center", "justify-between", "cursor-pointer"],
+  attributes: [],
+  childNodes: [{{ nodeType: 3, textContent: "转录因子调控分析" }}],
+  children: [],
+  style: {{}},
+  scrollHeight: 40,
+  clientHeight: 40,
+  hasAttribute: () => false,
+  getAttribute: () => null,
+  getBoundingClientRect: () => ({{ width: 600, height: 40, top: 100, bottom: 140 }}),
+}};
+const body = {{
+  tagName: "BODY",
+  id: "",
+  classList: [],
+  attributes: [],
+  childNodes: [],
+  children: [cardHeader],
+  style: {{}},
+  scrollHeight: 400,
+  clientHeight: 400,
+  hasAttribute: () => false,
+  getAttribute: () => null,
+  getBoundingClientRect: () => ({{ width: 1280, height: 800, top: 0, bottom: 800 }}),
+}};
+const prevWindow = globalThis.window;
+const prevDocument = globalThis.document;
+globalThis.window = {{
+  innerHeight: 800,
+  getComputedStyle: () => ({{ visibility: "visible", display: "block", opacity: "1", overflowY: "visible", pointerEvents: "auto" }}),
+}};
+globalThis.document = {{ body }};
+let outline = "";
+try {{
+  outline = outlineInPage();
+}} finally {{
+  if (prevWindow === undefined) delete globalThis.window;
+  else globalThis.window = prevWindow;
+  if (prevDocument === undefined) delete globalThis.document;
+  else globalThis.document = prevDocument;
+}}
+assert.ok(!outline.includes("py-2.5"), `fractional class leaked into outline: ${{outline}}`);
+assert.ok(!outline.includes("w-1/2"), `slash class leaked into outline: ${{outline}}`);
+assert.ok(outline.includes("div.cursor-pointer.px-4.flex.items-center"), `cursor-pointer missing or unordered: ${{outline}}`);
+
+// 5. Scroll target mode resolution ("bottom", "top", text fallback, wheel).
+assert.deepEqual(resolveScrollTargetMode({{ do: "scroll", to: "bottom" }}), {{ mode: "edge", edge: "bottom" }});
+assert.deepEqual(resolveScrollTargetMode({{ do: "scroll", to: "TOP" }}), {{ mode: "edge", edge: "top" }});
+assert.deepEqual(resolveScrollTargetMode({{ do: "scroll", target: "bottom" }}), {{ mode: "edge", edge: "bottom" }});
+assert.deepEqual(
+  resolveScrollTargetMode({{ do: "scroll", to: "转录因子调控分析" }}),
+  {{ mode: "into-view", selector: "转录因子调控分析", text: "", fallbackText: "转录因子调控分析" }}
+);
+assert.deepEqual(
+  resolveScrollTargetMode({{ do: "scroll", target: "div.cursor-pointer", text: "转录因子调控分析" }}),
+  {{ mode: "into-view", selector: "div.cursor-pointer", text: "转录因子调控分析", fallbackText: "" }}
+);
+assert.deepEqual(
+  resolveScrollTargetMode({{ do: "scroll", target: "div.overflow-y-auto", dy: 300 }}),
+  {{ mode: "wheel" }}
+);
+console.log("OK");
+"""
+        proc = _run_node(script)
+        self.assertEqual(proc.stdout.strip(), "OK")
 
 
 class UiPreviewRunScriptTest(unittest.TestCase):
