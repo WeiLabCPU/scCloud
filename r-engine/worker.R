@@ -12,6 +12,20 @@
 suppressMessages({ library(redux); library(jsonlite) })
 `%||%` <- function(a, b) if (is.null(a) || length(a) == 0) b else a
 
+# 原子写 JSON：临时文件 + rename，避免不同容器用户的固定文件覆盖失败。
+write_json_atomic <- function(object, path, ...) {
+  tmp <- tempfile(
+    pattern = paste0(".", basename(path), ".tmp."),
+    tmpdir = dirname(path)
+  )
+  on.exit(if (file.exists(tmp)) unlink(tmp), add = TRUE)
+  jsonlite::write_json(object, tmp, ...)
+  if (!file.rename(tmp, path)) {
+    stop("无法写入结果文件: ", path)
+  }
+  invisible(path)
+}
+
 # 加载 C 小助手：正确 reap 子进程，避免 R 的 system(wait=FALSE) 留下僵尸
 # reap.so 在 Dockerfile 里用 R CMD SHLIB 编译
 tryCatch(dyn.load("/app/reap.so"), error = function(e) {
@@ -166,7 +180,7 @@ repeat {
       existing <- if (file.exists(metrics_file)) jsonlite::read_json(metrics_file) else list()
       if (!is.list(existing) || length(existing) == 0 || is.null(names(existing))) existing <- list()
       existing[[length(existing) + 1]] <- entry
-      jsonlite::write_json(existing, metrics_file, auto_unbox = TRUE, pretty = TRUE)
+      write_json_atomic(existing, metrics_file, auto_unbox = TRUE, pretty = TRUE)
     }, error = function(e) message("[worker] metrics persistence failed: ", conditionMessage(e)))
   }
 

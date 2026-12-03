@@ -79,6 +79,22 @@ make_output_name <- function(project_path, step_num, step_name, suffix, ext) {
   paste0(proj, "_", step_name, "_", ts, "_", suffix, ".", ext)
 }
 
+# 原子写 JSON：先写同目录临时文件，再用 rename 替换固定名。
+# 固定 JSON 可能由其他容器用户创建；直接覆盖会 Permission denied，
+# 但只要项目目录可写，rename 就能原子替换目标文件。
+write_json_atomic <- function(object, path, ...) {
+  tmp <- tempfile(
+    pattern = paste0(".", basename(path), ".tmp."),
+    tmpdir = dirname(path)
+  )
+  on.exit(if (file.exists(tmp)) unlink(tmp), add = TRUE)
+  jsonlite::write_json(object, tmp, ...)
+  if (!file.rename(tmp, path)) {
+    stop("无法写入结果文件: ", path)
+  }
+  invisible(path)
+}
+
 #' 保存文件并同时创建管道链名副本
 #' @param archive_path 归档路径（带时间戳的完整路径）
 #' @param canonical_path 管道链路径（固定名称，供下一步读取）
@@ -1764,7 +1780,7 @@ function(req) {
     )
 
     result_path <- file.path(project_path, "marker_expr_result.json")
-    jsonlite::write_json(result_data, result_path, auto_unbox = TRUE)
+    write_json_atomic(result_data, result_path, auto_unbox = TRUE)
 
     return(result_data)
   }
@@ -1830,7 +1846,7 @@ function(req) {
     )
 
     result_path <- file.path(project_path, "marker_expr_result.json")
-    jsonlite::write_json(result_data, result_path, auto_unbox = TRUE)
+    write_json_atomic(result_data, result_path, auto_unbox = TRUE)
 
     report(100, paste0(cell_type, " Marker 表达图生成完成"))
 
@@ -3411,7 +3427,7 @@ function(req) {
     data_paths = all_data_paths,
     stats = all_stats
   )
-  jsonlite::write_json(result_data, result_json, auto_unbox = TRUE, pretty = TRUE)
+  write_json_atomic(result_data, result_json, auto_unbox = TRUE, pretty = TRUE)
 
   gc(verbose = FALSE)
   list(
