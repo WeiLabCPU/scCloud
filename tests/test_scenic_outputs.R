@@ -18,6 +18,22 @@ stopifnot(inherits(logcounts, "dgCMatrix"),
 empty_counts <- sparse_counts * 0
 stopifnot(inherits(scenic_logcounts(empty_counts), "dgCMatrix"),
           all(as.matrix(scenic_logcounts(empty_counts)) == 0))
+
+# GENIE3 target partitions must cover every gene exactly once, regardless of
+# whether the requested partition count divides the number of genes.
+genes <- sprintf("gene%04d", 1:4501)
+parts <- split_genie3_targets(genes, 3)
+stopifnot(
+  length(parts) == 3,
+  identical(sort(unlist(parts, use.names = FALSE)), genes),
+  length(unique(unlist(parts, use.names = FALSE))) == length(genes)
+)
+oversplit <- split_genie3_targets(genes[1:3], 10)
+stopifnot(
+  length(oversplit) == 3,
+  identical(sort(unlist(oversplit, use.names = FALSE)), genes[1:3])
+)
+
 set.seed(123)
 rankings <- AUCell::AUCell_buildRankings(logcounts, plotStats = FALSE,
                                        splitByBlocks = FALSE, verbose = FALSE)
@@ -45,13 +61,18 @@ route <- eval(route_expr[[1]])
 create_progress_reporter <- function(...) function(...) invisible(NULL)
 open_plot_device <- function(path, ...) grDevices::pdf(path)
 sync_celltype_from_json <- function(pro, project_path) pro
+# The route's dependency preflight is unrelated to this parameter-forwarding test.
+requireNamespace <- function(...) TRUE
 
 project <- tempfile("scenic-project-")
 dir.create(project)
 on.exit_cleanup <- function() unlink(project, recursive = TRUE)
 saveRDS(list(), file.path(project, "seurat_annotated.rds"))
-RunScenic <- function(pro, outdir, ref, nCores, maxCells, plot_format, ...) {
-  stopifnot(maxCells == 1234, plot_format == "pdf")
+RunScenic <- function(pro, outdir, ref, nCores, maxCells, genie3Cells,
+                      genie3Trees, genie3Cores, plot_format, ...) {
+  stopifnot(maxCells == 1234, plot_format == "pdf",
+            nCores == 2, genie3Cells == 1111, genie3Trees == 222,
+            genie3Cores == 2)
   output <- function(name) {
     path <- file.path(outdir, name)
     writeLines("result", path)
@@ -64,7 +85,9 @@ RunScenic <- function(pro, outdir, ref, nCores, maxCells, plot_format, ...) {
        n_cells_sub = 1234, regulons = c("TF1", "TF2"))
 }
 result <- route(list(postBody = jsonlite::toJSON(list(
-  project_path = project, params = list(max_cells = 1234, plot_format = "pdf")
+  project_path = project,
+  params = list(max_cells = 1234, plot_format = "pdf", n_cores = 2,
+                genie3_cells = 1111, genie3_trees = 222)
 ), auto_unbox = TRUE)))
 paths <- unlist(c(result$plot_paths, result$data_paths))
 stopifnot(length(paths) == 7L, all(file.exists(paths)),

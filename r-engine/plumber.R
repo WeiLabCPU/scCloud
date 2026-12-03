@@ -1406,8 +1406,11 @@ function(req) {
   report <- create_progress_reporter(task_id)
 
   ref <- params$ref %||% "hg38"
-  n_cores <- as.integer(params$n_cores %||% 8)
+  n_cores <- as.integer(params$n_cores %||% 16)
   max_cells <- as.numeric(params$max_cells %||% 5000)
+  genie3_cells <- as.integer(params$genie3_cells %||% 2000)
+  genie3_trees <- as.integer(params$genie3_trees %||% 500)
+  genie3_cores <- as.integer(params$genie3_cores %||% n_cores)
 
   # 依赖自检：缺包时给出明确提示，而不是崩在 library()
   required_pkgs <- c("SCENIC", "RcisTarget", "GENIE3", "AUCell")
@@ -1444,6 +1447,9 @@ function(req) {
     ref = ref,
     nCores = n_cores,
     maxCells = max_cells,
+    genie3Cells = genie3_cells,
+    genie3Trees = genie3_trees,
+    genie3Cores = genie3_cores,
     plot_format = plot_format,
     dbDir = "/app/data/cistarget",
     progress_callback = report

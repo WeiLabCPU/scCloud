@@ -18,6 +18,52 @@ scenic_logcounts <- function(exprMat) {
   as.matrix(log2(exprMat + 1))
 }
 
+split_genie3_targets <- function(genesLeft, nParts) {
+  genesLeft <- sort(genesLeft)
+  nParts <- max(1L, as.integer(nParts))
+  partSize <- max(1L, ceiling(length(genesLeft) / nParts))
+  split(genesLeft, ceiling(seq_along(genesLeft) / partSize))
+}
+
+run_genie3_progress <- function(exprMat, scenicOptions, nParts, ntrees, nCores,
+                                send_msg, progress_start = 25, progress_end = 55) {
+  genesLeft <- sort(rownames(exprMat))
+  allTFs <- SCENIC:::getDbTfs(scenicOptions)
+  inputTFs <- allTFs[allTFs %in% rownames(exprMat)]
+  if (length(inputTFs) == 0) stop("表达矩阵中没有可用于 GENIE3 的转录因子")
+
+  genesSplit <- split_genie3_targets(genesLeft, nParts)
+  weightMatrices <- list()
+  for (i in seq_along(genesSplit)) {
+    pct <- round(progress_start + (progress_end - progress_start) *
+                   (i - 1) / max(1, length(genesSplit)))
+    send_msg(pct, sprintf("GENIE3 第 %d/%d 分片（%d 个靶基因，%d 棵树，%d 核）...",
+                          i, length(genesSplit), length(genesSplit[[i]]), ntrees, nCores))
+    set.seed(SCENIC:::getSettings(scenicOptions, "seed"))
+    weightMatrix <- GENIE3::GENIE3(
+      exprMat, regulators = inputTFs, nCores = nCores,
+      targets = genesSplit[[i]], nTrees = ntrees
+    )
+    fileName <- gsub(".Rds$", paste0("_part_", i, ".Rds"),
+                     SCENIC:::getIntName(scenicOptions, "genie3wm"))
+    saveRDS(weightMatrix, file = fileName)
+    weightMatrices[[i]] <- weightMatrix
+  }
+
+  linkList_list <- lapply(weightMatrices, function(weightMatrix) {
+    GENIE3::getLinkList(weightMatrix,
+      threshold = SCENIC:::getSettings(scenicOptions, "modules/weightThreshold"))
+  })
+  linkList <- do.call(rbind, linkList_list)
+  colnames(linkList) <- c("TF", "Target", "weight")
+  linkList <- linkList[order(linkList[, "weight"], decreasing = TRUE), ]
+  linkList <- unique(linkList)
+  rownames(linkList) <- NULL
+  saveRDS(linkList, file = SCENIC:::getIntName(scenicOptions, "genie3ll"))
+  send_msg(progress_end, sprintf("GENIE3 完成：%d 条 TF-靶基因连接", nrow(linkList)))
+  invisible(linkList)
+}
+
 #' SCENIC 转录因子调控分析
 #'
 #' @param pro     Seurat 对象（需含 RNA assay 的 counts 层，且已完成注释含 CellType）
@@ -26,10 +72,14 @@ scenic_logcounts <- function(exprMat) {
 #' @param nCores  并行核数
 #' @param dbDir   cisTarget 数据库目录
 #' @param maxCells 推断 regulon 时抽取的最大细胞数；默认 5000；仅限制网络推断，AUCell 仍对全部细胞评分
+#' @param genie3Cells GENIE3 训练细胞数；默认 2000，仅影响网络推断，AUCell 仍对全部细胞评分
+#' @param genie3Trees GENIE3 每棵树的树数；默认 500
+#' @param genie3Cores GENIE3 并行核数；默认跟随 nCores
 #' @param progress_callback 进度回调函数 function(pct, msg)
 #' @return list(plot_path, stat_plot_path, heatmap_path, table_path, stats, scenic_data)
-RunScenic <- function(pro, outdir, ref = "hg38", nCores = 8,
+RunScenic <- function(pro, outdir, ref = "hg38", nCores = 16,
                       dbDir = "/app/data/cistarget", maxCells = 5000,
+                      genie3Cells = 2000, genie3Trees = 500, genie3Cores = NULL,
                       plot_format = "png",
                       progress_callback = NULL) {
 
@@ -40,6 +90,14 @@ RunScenic <- function(pro, outdir, ref = "hg38", nCores = 8,
   if (is.na(available_cores)) available_cores <- 1L
   if (length(nCores) != 1L || !is.finite(nCores) || nCores < 1) stop("n_cores 必须为正整数")
   nCores <- min(as.integer(nCores), available_cores)
+  if (length(genie3Cells) != 1L || !is.finite(genie3Cells) || genie3Cells < 100) genie3Cells <- 2000
+  genie3Cells <- as.integer(genie3Cells)
+  if (length(genie3Trees) != 1L || !is.finite(genie3Trees) || genie3Trees < 50) genie3Trees <- 500
+  genie3Trees <- as.integer(genie3Trees)
+  if (is.null(genie3Cores) || length(genie3Cores) != 1L || !is.finite(genie3Cores) || genie3Cores < 1) {
+    genie3Cores <- nCores
+  }
+  genie3Cores <- max(1L, min(as.integer(genie3Cores), available_cores))
 
   send_msg <- function(pct, msg) {
     if (!is.null(progress_callback)) progress_callback(pct, msg)
@@ -207,12 +265,25 @@ RunScenic <- function(pro, outdir, ref = "hg38", nCores = 8,
   # -------------------------------------------------------------------
   # 6. 共表达网络: 相关性 + Genie3（最耗时阶段）
   # -------------------------------------------------------------------
-  send_msg(25, "计算 TF-靶基因相关性（Genie3，最耗时）...")
-  runCorrelation(exprMat_filtered, scenicOptions)
+  net_cells <- min(ncol(exprMat_filtered), max(100L, genie3Cells))
+  if (net_cells < ncol(exprMat_filtered)) {
+    set.seed(124)
+    exprMat_net <- exprMat_filtered[, sample(colnames(exprMat_filtered), net_cells), drop = FALSE]
+  } else {
+    exprMat_net <- exprMat_filtered
+  }
+  send_msg(25, sprintf("计算 TF-靶基因相关性（GENIE3 使用 %d/%d 个细胞）...",
+                       ncol(exprMat_net), ncol(exprMat_filtered)))
+  runCorrelation(exprMat_net, scenicOptions)
 
-  exprMat_log <- log2(exprMat_filtered + 1)
+  send_msg(28, sprintf("GENIE3 推断共表达网络（%d 细胞 × %d 基因，%d 棵树）...",
+                       ncol(exprMat_net), nrow(exprMat_net), genie3Trees))
+  exprMat_log <- log2(exprMat_net + 1)
   nParts <- ceiling(nrow(exprMat_log) / 2000)
-  runGenie3(exprMat_log, scenicOptions, nParts = nParts)
+  run_genie3_progress(
+    exprMat_log, scenicOptions, nParts = nParts,
+    ntrees = genie3Trees, nCores = genie3Cores, send_msg = send_msg
+  )
   gc(verbose = FALSE)
 
   # -------------------------------------------------------------------

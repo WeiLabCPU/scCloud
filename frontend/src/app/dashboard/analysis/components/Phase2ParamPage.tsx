@@ -31,7 +31,7 @@ const DEFAULT_PARAMS = {
   cellchat: { species: "Human", db_use: "Secreted", thresh: 0.05, min_cells: 10, prob_method: "triMean", top_pathways: 1, remove_isolate: false, plot_format: "png" },
   infercnv: { cutoff_gene: 0.1, num_threads: 4, species: "Human", infer_df: [] as { cellType: string; refType: string }[], plot_format: "png" },
   wgcna: { interest_types: [] as string[], min_fraction: 0.05, sft_threshold: 0.8, module_score: "Seurat", k: 25, max_shared: 10, min_cells: 100, n_hubs: 10, n_genes_score: 25, plot_format: "png" },
-  scenic: { ref: "hg38", n_cores: 8, max_cells: 5000, plot_format: "png" },
+  scenic: { ref: "hg38", n_cores: 16, max_cells: 5000, genie3_cells: 2000, genie3_trees: 500, plot_format: "png" },
 };
 
 /** 从 marker_table 推导 original_celltype -> celltype 的重命名映射（仅一对一） */
@@ -512,10 +512,16 @@ export default function Phase2ParamPage({ pipeline, token, onComplete, species =
                       <label className="text-xs">并行核数
                         <NumberInput value={params.scenic.n_cores} min={1} max={64} step={1} onChange={v => updateParam("scenic", "n_cores", v)} className={selectCls} style={selectStyle} />
                       </label>
+                      <label className="text-xs">GENIE3 训练细胞数
+                        <NumberInput value={params.scenic.genie3_cells} min={300} max={5000} step={100} onChange={v => updateParam("scenic", "genie3_cells", v)} className={selectCls} style={selectStyle} />
+                      </label>
+                      <label className="text-xs">GENIE3 树数
+                        <NumberInput value={params.scenic.genie3_trees} min={100} max={1000} step={100} onChange={v => updateParam("scenic", "genie3_trees", v)} className={selectCls} style={selectStyle} />
+                      </label>
                     </div>
                     <p className="text-[10px]" style={{ color: "var(--clr-text-faint)" }}>
                       {scenicRefs.length ? "仅列出当前物种已挂载的参考数据库。" : "当前物种尚未配置 SCENIC 数据库，请联系管理员。"}
-                      网络推断默认最多抽样 5,000 个细胞；AUCell 对全部细胞评分，大样本仍需充足内存。
+                      网络推断默认用 2,000 个细胞、500 棵树；AUCell 仍对全部细胞评分。提高该值可增强精度，但运行时间会明显增加。
                     </p>
                   </div>
                 )}
