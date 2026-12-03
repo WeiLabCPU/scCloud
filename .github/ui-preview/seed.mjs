@@ -113,6 +113,58 @@ async function pollPipeline(baseUrl, headers, pipelineId, targetStatuses, timeou
   throw new Error(`pipeline ${pipelineId} timed out waiting for ${targetStatuses.join("/")}`);
 }
 
+export async function runWarmupPipelineWithRetry({
+  runAttempt,
+  maxAttempts = 2,
+  retryDelayMs = 3000,
+  sleepFn = sleep,
+  onRetry = null,
+}) {
+  const total = Math.max(1, Number(maxAttempts) || 1);
+  let lastPipelineId = null;
+  let lastStatus = "failed";
+  let lastError = "未知错误";
+
+  for (let attempt = 1; attempt <= total; attempt++) {
+    try {
+      const res = await runAttempt(attempt);
+      if (res?.pipelineId != null) {
+        lastPipelineId = res.pipelineId;
+      }
+      if (res?.pipelineStatus === "completed" && !res?.pipelineError) {
+        return {
+          pipelineId: res.pipelineId ?? null,
+          pipelineStatus: "completed",
+          pipelineError: null,
+          attempts: attempt,
+        };
+      }
+      lastStatus = res?.pipelineStatus || "failed";
+      lastError = res?.pipelineError || `pipeline ended with status=${lastStatus}`;
+    } catch (err) {
+      if (err?.pipelineId != null) {
+        lastPipelineId = err.pipelineId;
+      }
+      lastStatus = err?.pipelineStatus || "failed";
+      lastError = err?.message || String(err);
+    }
+
+    if (attempt < total) {
+      await onRetry?.(attempt, total, lastError);
+      if (retryDelayMs > 0) {
+        await sleepFn(retryDelayMs);
+      }
+    }
+  }
+
+  const finalErr = new Error(`端到端预热连续 ${total} 次未成功: ${lastError}`);
+  finalErr.pipelineId = lastPipelineId;
+  finalErr.pipelineStatus = lastStatus;
+  finalErr.pipelineError = finalErr.message;
+  finalErr.attempts = total;
+  throw finalErr;
+}
+
 export async function seedMain() {
   const baseUrl = (process.env.BASE_URL || "http://127.0.0.1:18080").replace(/\/$/, "");
   const workDir = process.env.WORK_DIR || process.cwd();
@@ -225,56 +277,86 @@ export async function seedMain() {
     ensembl_version: inspected.ensembl_version || "unknown",
   };
 
-  let pipelineId = null;
-  let pipelineStatus = null;
-  let pipelineError = null;
+  const maxAttempts = Math.max(1, Number(process.env.SEED_MAX_ATTEMPTS || 2) || 2);
+  const groupBy = chooseDefaultGroupColumn(inspected.metadata_columns);
 
-  try {
-    const groupBy = chooseDefaultGroupColumn(inspected.metadata_columns);
-    const params = buildDefaultPipelineParams({ rdsFilePath: completedUpload.path, groupBy });
-    log(`starting real end-to-end Phase 1 + markers pipeline (group_by=${groupBy}) ...`);
-    const created = await apiJson(baseUrl, "/api/pipeline", {
-      method: "POST",
-      headers: jsonHeaders,
-      body: JSON.stringify({
-        project_id: project.id,
-        params,
-        sample_groups: {},
-        total_cells: inspected.n_cells || 1000,
-      }),
-    });
-    pipelineId = created.pipeline_id;
-
-    let state = await pollPipeline(baseUrl, authHeaders, pipelineId, ["paused", "completed"], 360000);
-    if (state.status === "failed") {
-      pipelineStatus = state.status;
-      pipelineError = `Phase 1 实跑失败 (${state.error_step || "unknown"}): ${state.error_msg || "未知错误"}`;
-      log(pipelineError);
-    } else if (state.status === "paused") {
-      log(`Phase 1 complete; resuming Phase 2 (markers) on pipeline ${pipelineId} ...`);
-      await apiJson(baseUrl, `/api/pipeline/${pipelineId}/resume`, {
+  const runSingleWarmupAttempt = async (attempt) => {
+    let attemptPipelineId = null;
+    let attemptStatus = "failed";
+    let attemptError = null;
+    try {
+      const params = buildDefaultPipelineParams({ rdsFilePath: completedUpload.path, groupBy });
+      log(`starting real end-to-end Phase 1 + markers pipeline (attempt ${attempt}/${maxAttempts}, group_by=${groupBy}) ...`);
+      const created = await apiJson(baseUrl, "/api/pipeline", {
         method: "POST",
         headers: jsonHeaders,
         body: JSON.stringify({
-          params: { markers: params.markers },
-          enabled_steps: ["markers"],
+          project_id: project.id,
+          params,
+          sample_groups: {},
+          total_cells: inspected.n_cells || 1000,
         }),
       });
-      state = await pollPipeline(baseUrl, authHeaders, pipelineId, ["completed"], 300000);
-      pipelineStatus = state.status;
-      if (state.status === "failed") {
-        pipelineError = `Phase 2 实跑失败 (${state.error_step || "unknown"}): ${state.error_msg || "未知错误"}`;
-        log(pipelineError);
+      attemptPipelineId = created.pipeline_id;
+
+      let state = await pollPipeline(baseUrl, authHeaders, attemptPipelineId, ["paused", "completed"], 360000);
+      if (state.status === "failed" || state.status === "cancelled") {
+        attemptStatus = state.status;
+        attemptError = `Phase 1 实跑失败 (${state.error_step || "unknown"}): ${state.error_msg || state.status}`;
+        log(attemptError);
+      } else if (state.status === "paused") {
+        log(`Phase 1 complete; resuming Phase 2 (markers) on pipeline ${attemptPipelineId} ...`);
+        await apiJson(baseUrl, `/api/pipeline/${attemptPipelineId}/resume`, {
+          method: "POST",
+          headers: jsonHeaders,
+          body: JSON.stringify({
+            params: { markers: params.markers },
+            enabled_steps: ["markers"],
+          }),
+        });
+        state = await pollPipeline(baseUrl, authHeaders, attemptPipelineId, ["completed"], 300000);
+        attemptStatus = state.status;
+        if (state.status === "failed" || state.status === "cancelled") {
+          attemptError = `Phase 2 实跑失败 (${state.error_step || "unknown"}): ${state.error_msg || state.status}`;
+          log(attemptError);
+        } else {
+          log(`end-to-end pipeline ${attemptPipelineId} completed (${state.tasks?.length || 0} tasks)!`);
+        }
       } else {
-        log(`end-to-end pipeline ${pipelineId} completed (${state.tasks?.length || 0} tasks)!`);
+        attemptStatus = state.status;
       }
-    } else {
-      pipelineStatus = state.status;
+    } catch (err) {
+      attemptStatus = "failed";
+      attemptError = `端到端分析预热异常: ${err.message}`;
+      log(attemptError);
     }
+    return {
+      pipelineId: attemptPipelineId,
+      pipelineStatus: attemptStatus,
+      pipelineError: attemptError,
+    };
+  };
+
+  let pipelineId = null;
+  let pipelineStatus = null;
+  let pipelineError = null;
+  let warmupFailure = null;
+
+  try {
+    const res = await runWarmupPipelineWithRetry({
+      runAttempt: runSingleWarmupAttempt,
+      maxAttempts,
+      onRetry: (attempt, total, errMsg) =>
+        log(`warmup attempt ${attempt}/${total} failed (${errMsg}); retrying with a fresh pipeline ...`),
+    });
+    pipelineId = res.pipelineId;
+    pipelineStatus = res.pipelineStatus;
+    pipelineError = res.pipelineError;
   } catch (err) {
-    pipelineStatus = "failed";
-    pipelineError = `端到端分析预热异常: ${err.message}`;
-    log(pipelineError);
+    warmupFailure = err;
+    pipelineId = err.pipelineId ?? null;
+    pipelineStatus = err.pipelineStatus || "failed";
+    pipelineError = err.pipelineError || err.message;
   }
 
   const seedState = {
@@ -295,6 +377,9 @@ export async function seedMain() {
   await fs.mkdir(path.dirname(stateFile), { recursive: true });
   await fs.writeFile(stateFile, JSON.stringify(seedState, null, 2), "utf8");
   log(`wrote seed state to ${stateFile}`);
+  if (warmupFailure) {
+    throw warmupFailure;
+  }
 }
 
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);

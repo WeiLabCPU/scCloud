@@ -388,6 +388,40 @@ async function detectCmd() {
   console.log(`detect pr=#${pr} run=${shouldRun} sha=${p.head.sha.slice(0, 7)} files=${changed.filter(isPreviewableFile).length}`);
 }
 
+export function shouldPublishPreviewMedia(manifest, recordResult = "success") {
+  if (recordResult !== "success" || !manifest || manifest.leak) {
+    return false;
+  }
+  if (Array.isArray(manifest.errors) && manifest.errors.length > 0) {
+    return false;
+  }
+  return Boolean(manifest.scenes?.some((s) => s.shots?.length) || manifest.video);
+}
+
+export function formatIncompletePreviewSection({ sha, recordResult = "failure", manifest = null, runURL = "" }) {
+  const shortSha = escapeHtml(String(sha || "").slice(0, 7));
+  const errors = Array.isArray(manifest?.errors) ? manifest.errors : [];
+  const isCleanSkip =
+    recordResult === "success" &&
+    manifest?.skipped === "no visible UI change found in the diff" &&
+    errors.length === 0;
+  const safeStatus = sanitizeMarkdownText(recordResult || "failure");
+  const why = manifest?.leak
+    ? "录制时检测到屏幕疑似出现密钥，已自动熔断并清空预览产物"
+    : isCleanSkip
+    ? "未检测到可见界面变化，跳过预览录制"
+    : `⚠️ 预览预热或录制未通过（状态：${safeStatus}，已拦截无效录屏发布）`;
+  let md = `---\n### 🎬 界面预览\n\n<sub><code>${shortSha}</code> · ${why}${runURL ? ` · [运行记录](${runURL})` : ""}</sub>`;
+  if (!manifest?.leak && errors.length > 0) {
+    const safeErrors = errors
+      .slice(0, 6)
+      .map((e) => `- ${sanitizeMarkdownText(e)}`)
+      .join("\n");
+    md += `\n\n<details>\n<summary>失败原因（${errors.length}）</summary>\n\n${safeErrors}\n\n</details>`;
+  }
+  return md;
+}
+
 async function publishCmd() {
   const repo = process.env.REPO || process.env.GITHUB_REPOSITORY;
   const token = process.env.GH_TOKEN || process.env.GITHUB_TOKEN;
@@ -412,19 +446,9 @@ async function publishCmd() {
 
   if (recordResult === "cancelled" && !manifest) return;
 
-  if (!manifest || manifest.leak || (!manifest.scenes?.some((s) => s.shots?.length) && !manifest.video)) {
-    const why = manifest?.leak
-      ? "录制时检测到屏幕疑似出现密钥，已自动熔断并清空预览产物"
-      : manifest?.skipped === "no visible UI change found in the diff"
-      ? "未检测到可见界面变化，跳过预览录制"
-      : `录制未完成（${recordResult}）`;
-    await patchPrBlock(
-      repo,
-      token,
-      pr,
-      `---\n### 🎬 界面预览\n\n<sub><code>${sha.slice(0, 7)}</code> · ${why}${runURL ? ` · [运行记录](${runURL})` : ""}</sub>`,
-      sha
-    );
+  if (!shouldPublishPreviewMedia(manifest, recordResult)) {
+    const md = formatIncompletePreviewSection({ sha, recordResult, manifest, runURL });
+    await patchPrBlock(repo, token, pr, md, sha);
     return;
   }
 
