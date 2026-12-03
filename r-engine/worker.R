@@ -14,7 +14,10 @@ suppressMessages({ library(redux); library(jsonlite) })
 
 # 原子写 JSON：临时文件 + rename，避免不同容器用户的固定文件覆盖失败。
 write_json_atomic <- function(object, path, ...) {
-  tmp <- paste0(path, ".tmp.", Sys.getpid())
+  tmp <- tempfile(
+    pattern = paste0(".", basename(path), ".tmp."),
+    tmpdir = dirname(path)
+  )
   on.exit(if (file.exists(tmp)) unlink(tmp), add = TRUE)
   jsonlite::write_json(object, tmp, ...)
   if (!file.rename(tmp, path)) {

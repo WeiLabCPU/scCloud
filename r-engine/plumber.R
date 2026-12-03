@@ -83,7 +83,10 @@ make_output_name <- function(project_path, step_num, step_name, suffix, ext) {
 # 固定 JSON 可能由其他容器用户创建；直接覆盖会 Permission denied，
 # 但只要项目目录可写，rename 就能原子替换目标文件。
 write_json_atomic <- function(object, path, ...) {
-  tmp <- paste0(path, ".tmp.", Sys.getpid())
+  tmp <- tempfile(
+    pattern = paste0(".", basename(path), ".tmp."),
+    tmpdir = dirname(path)
+  )
   on.exit(if (file.exists(tmp)) unlink(tmp), add = TRUE)
   jsonlite::write_json(object, tmp, ...)
   if (!file.rename(tmp, path)) {
