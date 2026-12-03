@@ -689,26 +689,38 @@ function CorrScatterPanel({ xData, yData, samples, xLabel, yLabel, corr }: CorrS
 
         {/* 图例 */}
         <div
-          className="absolute top-2 right-2 z-10 rounded-md px-2.5 py-1.5"
+          className="absolute top-2 right-2 z-10 rounded-md overflow-hidden flex flex-col"
           style={{
+            width: 220,
+            maxWidth: "calc(100% - 44px)",
+            // 外层高 420px，画布高 400px；预留画布底部及上下边距。
+            maxHeight: "calc(100% - 36px)",
             background: "rgba(255,255,255,0.92)",
             backdropFilter: "blur(8px)",
             border: "1px solid rgba(45,41,38,0.08)",
             boxShadow: "0 2px 8px rgba(0,0,0,0.06)",
           }}
         >
-          <p className="text-[11px] font-semibold mb-1 uppercase tracking-wider" style={{ color: "var(--clr-text-faint)" }}>
+          <p className="text-[11px] font-semibold uppercase tracking-wider shrink-0 px-2.5 py-1.5" style={{ color: "var(--clr-text-faint)" }}>
             Identity
           </p>
-          {sampleList.map((s) => {
-            const c = colorMap.get(s) || [128, 128, 128];
-            return (
-              <div key={s} className="flex items-center gap-1.5 text-xs py-0.5">
-                <span className="inline-block w-2 h-2 rounded-full flex-shrink-0" style={{ background: `rgb(${c[0]},${c[1]},${c[2]})` }} />
-                <span style={{ color: "var(--clr-text)" }}>{s}</span>
-              </div>
-            );
-          })}
+          <div
+            className="overflow-y-auto flex-1 min-h-0 px-2.5 pb-1.5"
+            style={{ overscrollBehavior: "contain" }}
+            role="region"
+            aria-label="样本相关性图例"
+            tabIndex={0}
+          >
+            {sampleList.map((s) => {
+              const c = colorMap.get(s) || [128, 128, 128];
+              return (
+                <div key={s} className="flex items-center gap-1.5 text-xs py-0.5">
+                  <span className="inline-block w-2 h-2 rounded-full flex-shrink-0" style={{ background: `rgb(${c[0]},${c[1]},${c[2]})` }} />
+                  <span className="min-w-0" style={{ color: "var(--clr-text)", overflowWrap: "anywhere" }}>{s}</span>
+                </div>
+              );
+            })}
+          </div>
         </div>
       </div>
 
