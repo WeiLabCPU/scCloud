@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import difflib
 import json
 import os
 import re
@@ -1148,6 +1149,86 @@ def _build_prompts(last_sha: str, new_sha: str, ctx: dict[str, str]) -> tuple[st
     return system_prompt, user_prompt
 
 
+def _build_lessons_diff(
+    before_text: str, after_text: str, *, max_chars: int = 12000
+) -> str:
+    """Build a bounded unified diff between before and after LESSONS.md contents."""
+    if before_text == after_text:
+        return ""
+    diff_lines = list(
+        difflib.unified_diff(
+            before_text.splitlines(),
+            after_text.splitlines(),
+            fromfile="a/LESSONS.md",
+            tofile="b/LESSONS.md",
+            lineterm="",
+        )
+    )
+    if not diff_lines:
+        return ""
+    diff_text = "\n".join(diff_lines)
+    if len(diff_text) > max_chars:
+        return diff_text[:max_chars].rstrip("\n") + "\n... [truncated]"
+    return diff_text
+
+
+def _fenced_code_block(content: str, lang: str = "") -> str:
+    """Wrap content in a backtick code fence longer than any internal backtick run."""
+    longest = max((len(m.group(0)) for m in re.finditer(r"`+", content)), default=0)
+    fence = "`" * max(3, longest + 1)
+    return f"{fence}{lang}\n{content}\n{fence}"
+
+
+def _format_review_step_summary(
+    *,
+    resolved_last: str,
+    target_sha: str,
+    provider: str,
+    model: str,
+    source_env: str,
+    written_files: list[str],
+    dry_run: bool,
+    final_summary: str,
+    before_lessons: str,
+    after_lessons: str,
+    env: Mapping[str, str] | None = None,
+) -> str:
+    """Render the scrubbed Markdown GitHub Actions step summary with LESSONS.md diff."""
+    lessons_diff = _build_lessons_diff(before_lessons, after_lessons)
+    diff_section = (
+        _fenced_code_block(lessons_diff, "diff")
+        if lessons_diff
+        else "(no changes to `LESSONS.md`)"
+    )
+    other_written = [f for f in written_files if f != "LESSONS.md"]
+    if "LESSONS.md" in written_files:
+        modified_display = list(written_files)
+    elif other_written:
+        modified_display = [*other_written, "LESSONS.md (cursor only)"]
+    else:
+        modified_display = ["LESSONS.md (cursor only)"]
+
+    report = "\n".join(
+        [
+            "### Nightly LESSONS Review Result",
+            "",
+            f"- **Range**: `{resolved_last}..{target_sha}`",
+            f"- **Provider / Model**: `{provider}` / `{model}` (`{source_env}`)",
+            f"- **Files Modified by Agent**: `{modified_display}`",
+            f"- **Dry Run**: `{dry_run}`",
+            "",
+            "#### `LESSONS.md` Changes",
+            "",
+            diff_section,
+            "",
+            "#### Review Summary",
+            final_summary or "(no narrative returned)",
+            "",
+        ]
+    )
+    return _scrub_secrets(report, env)
+
+
 def run_agent(
     repo_root: Path,
     *,
@@ -1287,20 +1368,23 @@ def run_agent(
 
     summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
     if summary_path:
-        report = [
-            "### Nightly LESSONS Review Result",
-            "",
-            f"- **Range**: `{resolved_last}..{target_sha}`",
-            f"- **Provider / Model**: `{active_cfg.provider}` / `{active_cfg.model}` (`{active_cfg.source_env}`)",
-            f"- **Files Modified by Agent**: `{executor.written_files or ['LESSONS.md (cursor only)']}`",
-            f"- **Dry Run**: `{dry_run}`",
-            "",
-            "#### Review Summary",
-            final_summary or "(no narrative returned)",
-            "",
-        ]
+        summary_md = _format_review_step_summary(
+            resolved_last=resolved_last,
+            target_sha=target_sha,
+            provider=active_cfg.provider,
+            model=active_cfg.model,
+            source_env=active_cfg.source_env,
+            written_files=executor.written_files,
+            dry_run=dry_run,
+            final_summary=final_summary,
+            before_lessons=lessons_text,
+            after_lessons=updated_lessons,
+            env=os.environ,
+        )
+        if not summary_md.endswith("\n"):
+            summary_md += "\n"
         with Path(summary_path).open("a", encoding="utf-8") as fh:
-            fh.write("\n".join(report))
+            fh.write(summary_md)
 
     return {
         "last_sha": resolved_last,
