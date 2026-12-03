@@ -1,0 +1,188 @@
+name: UI Preview
+
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened, labeled]
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: PR number to preview
+        required: true
+        type: string
+
+concurrency:
+  group: ui-preview-${{ (github.event.action == 'labeled' && github.event.label.name != 'ui-preview') && format('noop-{0}', github.run_id) || github.event.pull_request.number || inputs.pr }}
+  cancel-in-progress: true
+
+permissions: {}
+
+jobs:
+  # Trusted control-plane job: runs ONLY main branch code to inspect changed paths,
+  # post a placeholder block on the PR description, and pass the target commit SHA.
+  detect:
+    if: github.event.action != 'labeled' || github.event.label.name == 'ui-preview'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: write
+    outputs:
+      run: ${{ steps.detect.outputs.run }}
+      pr: ${{ steps.detect.outputs.pr }}
+      sha: ${{ steps.detect.outputs.sha }}
+      title: ${{ steps.detect.outputs.title }}
+    steps:
+      - name: Checkout trusted UI preview harness
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+          sparse-checkout: .github/ui-preview
+
+      - name: Detect previewable changes & initialize PR marker
+        id: detect
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_ACTION: ${{ github.event.action || '' }}
+          EVENT_LABEL: ${{ github.event.label.name || '' }}
+          PR_NUMBER: ${{ github.event.pull_request.number || inputs.pr }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          OUT_DIR: ${{ runner.temp }}/pr-info
+        run: node .github/ui-preview/publish.mjs detect
+
+      - name: Upload PR metadata artifact
+        if: steps.detect.outputs.run == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: pr-info
+          path: ${{ runner.temp }}/pr-info
+          retention-days: 1
+
+  # Sandboxed worker job: runs PR code with ZERO repo/PR write permissions.
+  # Trusted harness scripts still come from default_branch so PRs cannot alter leak checks.
+  record:
+    needs: detect
+    if: needs.detect.outputs.run == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    environment: ui-preview
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout trusted harness scripts
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          path: harness
+          persist-credentials: false
+          sparse-checkout: |
+            .github/ui-preview
+            frontend
+            nginx
+
+      - name: Checkout PR head commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.detect.outputs.sha }}
+          path: pr
+          persist-credentials: false
+          allow-unsafe-pr-checkout: true
+
+      - name: Download PR metadata
+        uses: actions/download-artifact@v4
+        with:
+          name: pr-info
+          path: ${{ runner.temp }}/pr-info
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: harness/.github/ui-preview/package-lock.json
+
+      - name: Install Playwright Chromium & ffmpeg
+        run: |
+          sudo apt-get update
+          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends ffmpeg fonts-noto-cjk
+          npm --prefix harness/.github/ui-preview ci
+          npx --prefix harness/.github/ui-preview playwright install ffmpeg
+          npx --prefix harness/.github/ui-preview playwright install chromium || command -v google-chrome
+
+      - name: Boot 7-container PR stack & warm up real dataset
+        env:
+          PR_DIR: ${{ github.workspace }}/pr
+          HARNESS_DIR: ${{ github.workspace }}/harness/.github/ui-preview
+          BASE_SRC_DIR: ${{ github.workspace }}/harness
+          WORK_DIR: ${{ runner.temp }}/sccloud-preview-work
+          DIFF_FILE: ${{ runner.temp }}/pr-info/pr.diff
+          OUT_DIR: ${{ runner.temp }}/ui-preview-out
+          PREVIEW_BEFORE_PORT: "18081"
+        run: sh harness/.github/ui-preview/run.sh start
+
+      - name: Plan & record Playwright UI walkthrough
+        env:
+          BASE_URL: http://127.0.0.1:18080
+          BASE_BEFORE_URL: http://127.0.0.1:18081
+          SRC_DIR: ${{ runner.temp }}/sccloud-preview-work
+          SEED_STATE_FILE: ${{ runner.temp }}/sccloud-preview-work/seed-state.json
+          DIFF_FILE: ${{ runner.temp }}/pr-info/pr.diff
+          PR_BODY_FILE: ${{ runner.temp }}/pr-info/body.txt
+          PR_TITLE: ${{ needs.detect.outputs.title }}
+          OUT_DIR: ${{ runner.temp }}/ui-preview-out
+          LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
+          LLM_BASE_URL: ${{ vars.LLM_BASE_URL || 'https://opencode.ai/zen/go/v1' }}
+          LLM_MODEL: ${{ vars.LLM_MODEL || '' }}
+        run: node harness/.github/ui-preview/record.mjs
+
+      - name: Tear down preview stack
+        if: always()
+        env:
+          WORK_DIR: ${{ runner.temp }}/sccloud-preview-work
+        run: sh harness/.github/ui-preview/run.sh stop
+
+      - name: Upload preview media artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ui-preview
+          path: ${{ runner.temp }}/ui-preview-out
+          if-no-files-found: ignore
+          retention-days: 7
+
+  # Trusted publisher job: runs ONLY main branch code and never touches PR code.
+  publish:
+    needs: [detect, record]
+    if: always() && needs.detect.outputs.run == 'true' && needs.record.result != 'skipped'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Checkout trusted publisher script
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+          sparse-checkout: .github/ui-preview
+
+      - name: Download recorded media artifact
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: ui-preview
+          path: ${{ runner.temp }}/ui-preview-out
+
+      - name: Publish preview media & update PR description
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ needs.detect.outputs.pr }}
+          HEAD_SHA: ${{ needs.detect.outputs.sha }}
+          RECORD_RESULT: ${{ needs.record.result }}
+          IN_DIR: ${{ runner.temp }}/ui-preview-out
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: node .github/ui-preview/publish.mjs publish

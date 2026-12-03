@@ -1,0 +1,966 @@
+#!/usr/bin/env python3
+"""Unit tests for the generic LLM_BASE_URL + LLM_API_KEY PR review agent."""
+
+from __future__ import annotations
+
+import base64
+import json
+import sys
+import tempfile
+import unittest
+from io import BytesIO
+from pathlib import Path
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+for extra in (str(ROOT), str(ROOT / "scripts")):
+    if extra not in sys.path:
+        sys.path.insert(0, extra)
+
+from nightly_lessons_agent import is_allowed_write_path  # noqa: E402
+from pr_review_agent import (  # noqa: E402
+    BOT_MARKER,
+    DiffLineIndex,
+    ReadOnlyToolExecutor,
+    _flatten_paginated_list,
+    build_pr_review_prompts,
+    ensure_bot_signature,
+    has_blocking_findings,
+    inspect_bot_reviews,
+    main,
+    parse_and_annotate_diff,
+    parse_structured_review,
+    render_review_output,
+    run_pr_review,
+)
+
+
+class PRReviewAgentTests(unittest.TestCase):
+    def test_pr_review_test_file_protected_from_nightly_writes(self) -> None:
+        self.assertFalse(is_allowed_write_path("tests/test_pr_review_agent.py"))
+
+    def test_inspect_bot_reviews_modes_and_filtering(self) -> None:
+        human_comment_with_marker = {
+            "id": 1,
+            "commit_id": "abc1111",
+            "submitted_at": "2026-12-01T01:00:00Z",
+            "user": {"type": "User", "login": "contributor"},
+            "body": f"Quoting {BOT_MARKER}",
+        }
+        res_initial = inspect_bot_reviews([human_comment_with_marker], "head222")
+        self.assertFalse(res_initial["has_review_for_head"])
+        self.assertFalse(res_initial["is_follow_up"])
+        self.assertEqual(res_initial["latest_review_id"], "")
+
+        old_bot_review = {
+            "id": 10,
+            "commit_id": "old0001",
+            "submitted_at": "2026-12-01T02:00:00Z",
+            "user": {"type": "Bot", "login": "github-actions[bot]"},
+            "body": f"**Summary**\nReview mode: initial\n\n{BOT_MARKER}",
+        }
+        newer_bot_review = {
+            "id": 20,
+            "commit_id": "old0002",
+            "submitted_at": "2026-12-01T03:00:00Z",
+            "user": {"type": "User", "login": "custom-reviewer[bot]"},
+            "body": f"**Summary**\nReview mode: follow-up\n\n{BOT_MARKER}",
+        }
+        res_followup = inspect_bot_reviews([old_bot_review, newer_bot_review], "head222")
+        self.assertFalse(res_followup["has_review_for_head"])
+        self.assertTrue(res_followup["is_follow_up"])
+        self.assertEqual(res_followup["latest_review_id"], "20")
+        self.assertIn("Review mode: follow-up", res_followup["latest_review_body"])
+
+        res_same_head = inspect_bot_reviews([old_bot_review, newer_bot_review], "old0002")
+        self.assertTrue(res_same_head["has_review_for_head"])
+
+    def test_read_only_tool_executor_blocks_mutations_and_secrets(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            (repo / "src").mkdir()
+            (repo / "src" / "app.py").write_text("x = 42\n", encoding="utf-8")
+            (repo / ".env").write_text("SECRET=should_never_leak\n", encoding="utf-8")
+            (repo / ".env.local").write_text("SECRET=local\n", encoding="utf-8")
+            (repo / ".env.example").write_text("WEB_PORT=8080\n", encoding="utf-8")
+            (repo / "secrets").mkdir()
+            (repo / "secrets" / "db_password").write_text("pw123\n", encoding="utf-8")
+
+            executor = ReadOnlyToolExecutor(repo, dry_run=True)
+            self.assertIn("1: x = 42", executor.execute("read_file", {"path": "src/app.py"}))
+            self.assertIn(
+                "1: WEB_PORT=8080",
+                executor.execute("read_file", {"path": ".env.example"}),
+            )
+
+            for blocked in (".env", ".env.local", "secrets/db_password", "../escape"):
+                res = executor.execute("read_file", {"path": blocked})
+                self.assertTrue(res.startswith("ERROR:"), f"Expected error for {blocked}, got {res}")
+
+            for forbidden_tool in ("write_allowed_file", "run_checks"):
+                res = executor.execute(forbidden_tool, {"path": "LESSONS.md", "content": "x"})
+                self.assertIn("read-only review mode", res)
+
+    def test_ensure_bot_signature_and_flatten_paginated_list(self) -> None:
+        self.assertEqual(
+            ensure_bot_signature("Review body\n"),
+            f"Review body\n\n{BOT_MARKER}",
+        )
+        already = f"Review body\n\n{BOT_MARKER}"
+        self.assertEqual(ensure_bot_signature(already), already)
+        self.assertEqual(_flatten_paginated_list([[1, 2], [3]]), [1, 2, 3])
+        self.assertEqual(_flatten_paginated_list([1, 2]), [1, 2])
+        self.assertEqual(_flatten_paginated_list(None), [])
+
+    def test_build_pr_review_prompts_includes_governance_and_context(self) -> None:
+        sys_prompt, user_prompt = build_pr_review_prompts(
+            ROOT,
+            {
+                "number": 99,
+                "title": "fix(backend): guard tmp path",
+                "user": {"login": "alice"},
+                "base": {"ref": "main"},
+                "head": {"ref": "fix/tmp"},
+                "additions": 5,
+                "deletions": 2,
+                "changed_files": 1,
+                "html_url": "https://github.com/WeiLabCPU/scCloud/pull/99",
+                "body": "Use settings.tmp_root",
+            },
+            "diff --git a/backend/app/main.py b/backend/app/main.py\n+x = 1\n",
+            review_mode="follow-up after new commits",
+            head_sha="deadbeef1234",
+            gate_message="protected-paths-gate: OK",
+            previous_review_body="Earlier comment about /tmp",
+        )
+        self.assertIn("LESSONS.md", sys_prompt)
+        self.assertIn("docs/code-standards.md", sys_prompt)
+        self.assertIn("Review mode: follow-up after new commits", user_prompt)
+        self.assertIn("Current HEAD SHA: deadbeef1234", user_prompt)
+        self.assertIn("Earlier comment about /tmp", user_prompt)
+        self.assertIn("protected-paths-gate: OK", user_prompt)
+        self.assertTrue((ROOT / ".github" / "workflows" / "pr-review.yml").is_file())
+        self.assertTrue((ROOT / ".github" / "prompts" / "pr-review.md").is_file())
+        self.assertFalse((ROOT / ".github" / "workflows" / "mimo-pr-review.yml").exists())
+        self.assertFalse((ROOT / ".github" / "prompts" / "mimo-pr-review.md").exists())
+        self.assertIn("scCloud — PR Review Assistant", sys_prompt)
+
+    def test_run_pr_review_multi_turn_readonly_and_stale_head_guard(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            (repo / ".github" / "prompts").mkdir(parents=True)
+            (repo / "docs").mkdir()
+            (repo / ".github" / "prompts" / "pr-review.md").write_text(
+                "System review rules", encoding="utf-8"
+            )
+            (repo / "AGENTS.md").write_text("# agents", encoding="utf-8")
+            (repo / "LESSONS.md").write_text("# lessons", encoding="utf-8")
+            (repo / "docs" / "contributors.md").write_text("# contrib", encoding="utf-8")
+            (repo / "docs" / "code-standards.md").write_text("# std", encoding="utf-8")
+            (repo / "src").mkdir()
+            (repo / "src" / "helper.py").write_text("def ok():\n    return 1\n", encoding="utf-8")
+
+            pr_meta = {
+                "number": 126,
+                "title": "feat: add helper",
+                "user": {"login": "cangiolo"},
+                "base": {"ref": "main"},
+                "head": {"ref": "feat/helper", "sha": "head_sha_1"},
+                "labels": [],
+                "additions": 4,
+                "deletions": 1,
+                "changed_files": 1,
+                "html_url": "https://github.com/WeiLabCPU/scCloud/pull/126",
+                "body": "Summary body",
+            }
+
+            class _FakeResp(BytesIO):
+                def __enter__(self) -> "_FakeResp":
+                    return self
+
+                def __exit__(self, *args: object) -> None:
+                    self.close()
+
+            turn_1_payload = json.dumps(
+                {
+                    "choices": [
+                        {
+                            "message": {
+                                "role": "assistant",
+                                "content": "",
+                                "reasoning_content": "inspect helper first",
+                                "tool_calls": [
+                                    {
+                                        "id": "call_read",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "read_file",
+                                            "arguments": '{"path": "src/helper.py"}',
+                                        },
+                                    }
+                                ],
+                            }
+                        }
+                    ]
+                }
+            ).encode("utf-8")
+
+            turn_2_payload = json.dumps(
+                {
+                    "choices": [
+                        {
+                            "message": {
+                                "role": "assistant",
+                                "content": "**Findings**\n- None.\n\n**Summary**\nReview mode: initial\n✅ No blocking issues.\n\n**Testing**\nNot run (automation)",
+                            }
+                        }
+                    ]
+                }
+            ).encode("utf-8")
+
+            captured_http: list[dict[str, object]] = []
+            responses = [turn_1_payload, turn_2_payload]
+
+            def _fake_urlopen(req: object, timeout: int = 240) -> _FakeResp:
+                body = json.loads(req.data.decode("utf-8"))  # type: ignore[attr-defined]
+                headers = {k.lower(): v for k, v in req.header_items()}  # type: ignore[attr-defined]
+                captured_http.append({"headers": headers, "body": body})
+                return _FakeResp(responses.pop(0))
+
+            posted_calls: list[tuple[list[str], str | None]] = []
+
+            def _fake_gh_api(
+                _root: Path, endpoint: str, *, paginate: bool = False, env: object = None
+            ) -> object:
+                if endpoint == "repos/WeiLabCPU/scCloud/pulls/126":
+                    return pr_meta
+                if endpoint == "repos/WeiLabCPU/scCloud/pulls/126/reviews":
+                    return [[]]
+                if endpoint == "repos/WeiLabCPU/scCloud/pulls/126/files":
+                    return [[{"filename": "src/helper.py"}]]
+                raise AssertionError(f"Unexpected endpoint: {endpoint}")
+
+            def _fake_run_gh(
+                _root: Path, args: list[str], *, stdin_text: str | None = None, env: object = None
+            ) -> tuple[int, str, str]:
+                if args[:2] == ["pr", "diff"]:
+                    return 0, "diff --git a/src/helper.py b/src/helper.py\n+return 1\n", ""
+                posted_calls.append((args, stdin_text))
+                return 0, "{}", ""
+
+            env_patch = {
+                "LLM_API_KEY": "sk-test-secret",
+                "LLM_BASE_URL": "https://opencode.ai/zen/go/v1",
+                "LLM_MODEL": "gpt-6-luna",
+                "GH_TOKEN": "ghs-test-token",
+            }
+            with (
+                patch.dict("os.environ", env_patch, clear=False),
+                patch("urllib.request.urlopen", side_effect=_fake_urlopen),
+                patch("pr_review_agent._gh_api_json", side_effect=_fake_gh_api),
+                patch("pr_review_agent._run_gh", side_effect=_fake_run_gh),
+            ):
+                result = run_pr_review(
+                    repo, repo="WeiLabCPU/scCloud", pr_number=126, dry_run=False
+                )
+
+            self.assertTrue(result["posted"])
+            self.assertEqual(len(captured_http), 2)
+            req1_headers = captured_http[0]["headers"]
+            req2_headers = captured_http[1]["headers"]
+            self.assertEqual(req1_headers["x-opencode-session"], req2_headers["x-opencode-session"])  # type: ignore[index]
+
+            req1_tools = [t["function"]["name"] for t in captured_http[0]["body"]["tools"]]  # type: ignore[index]
+            self.assertEqual(sorted(req1_tools), ["read_file", "read_pr_file", "search_code"])
+            self.assertNotIn("write_allowed_file", req1_tools)
+            self.assertNotIn("run_checks", req1_tools)
+
+            req2_messages = captured_http[1]["body"]["messages"]  # type: ignore[index]
+            self.assertEqual(req2_messages[-2]["reasoning_content"], "inspect helper first")
+            self.assertIn("1: def ok():", req2_messages[-1]["content"])
+
+            self.assertEqual(len(posted_calls), 1)
+            posted_json = json.loads(posted_calls[0][1] or "{}")
+            self.assertEqual(posted_json["event"], "COMMENT")
+            self.assertEqual(posted_json["commit_id"], "head_sha_1")
+            self.assertNotIn("Review mode:", posted_json["body"])
+            self.assertNotIn("✅", posted_json["body"])
+            self.assertIn("No blocking issues.", posted_json["body"])
+            self.assertTrue(posted_json["body"].endswith(BOT_MARKER))
+
+            # Verify stale-head check skips posting when live head moved during review
+            responses.extend([turn_1_payload, turn_2_payload])
+            posted_calls.clear()
+            meta_calls = {"count": 0}
+
+            def _stale_gh_api(
+                _root: Path, endpoint: str, *, paginate: bool = False, env: object = None
+            ) -> object:
+                if endpoint == "repos/WeiLabCPU/scCloud/pulls/126":
+                    meta_calls["count"] += 1
+                    sha = "head_sha_1" if meta_calls["count"] == 1 else "head_sha_moved"
+                    return {**pr_meta, "head": {"ref": "feat/helper", "sha": sha}}
+                return _fake_gh_api(_root, endpoint, paginate=paginate, env=env)
+
+            with (
+                patch.dict("os.environ", env_patch, clear=False),
+                patch("urllib.request.urlopen", side_effect=_fake_urlopen),
+                patch("pr_review_agent._gh_api_json", side_effect=_stale_gh_api),
+                patch("pr_review_agent._run_gh", side_effect=_fake_run_gh),
+            ):
+                stale_res = run_pr_review(
+                    repo, repo="WeiLabCPU/scCloud", pr_number=126, dry_run=False
+                )
+            self.assertFalse(stale_res["posted"])
+            self.assertEqual(stale_res["reason"], "head_moved")
+            self.assertEqual(posted_calls, [])
+
+    def test_run_pr_review_synthesizes_final_comment_when_max_turns_exhausted(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            (repo / ".github" / "prompts").mkdir(parents=True)
+            (repo / "docs").mkdir()
+            (repo / ".github" / "prompts" / "pr-review.md").write_text(
+                "System review rules", encoding="utf-8"
+            )
+            (repo / "AGENTS.md").write_text("# agents", encoding="utf-8")
+            (repo / "LESSONS.md").write_text("# lessons", encoding="utf-8")
+            (repo / "docs" / "contributors.md").write_text("# contrib", encoding="utf-8")
+            (repo / "docs" / "code-standards.md").write_text("# std", encoding="utf-8")
+            (repo / "src").mkdir()
+            (repo / "src" / "helper.py").write_text("def ok():\n    return 1\n", encoding="utf-8")
+
+            pr_meta = {
+                "number": 126,
+                "title": "feat: add helper",
+                "user": {"login": "cangiolo"},
+                "base": {"ref": "main"},
+                "head": {"ref": "feat/helper", "sha": "head_sha_synth"},
+                "labels": [],
+                "additions": 4,
+                "deletions": 1,
+                "changed_files": 1,
+                "html_url": "https://github.com/WeiLabCPU/scCloud/pull/126",
+                "body": "Summary body",
+            }
+
+            class _FakeResp(BytesIO):
+                def __enter__(self) -> "_FakeResp":
+                    return self
+
+                def __exit__(self, *args: object) -> None:
+                    self.close()
+
+            def _tool_turn_payload(call_id: str) -> bytes:
+                return json.dumps(
+                    {
+                        "choices": [
+                            {
+                                "message": {
+                                    "role": "assistant",
+                                    "content": "",
+                                    "tool_calls": [
+                                        {
+                                            "id": call_id,
+                                            "type": "function",
+                                            "function": {
+                                                "name": "read_file",
+                                                "arguments": '{"path": "src/helper.py"}',
+                                            },
+                                        }
+                                    ],
+                                }
+                            }
+                        ]
+                    }
+                ).encode("utf-8")
+
+            final_payload = json.dumps(
+                {
+                    "choices": [
+                        {
+                            "message": {
+                                "role": "assistant",
+                                "content": "**Findings**\n- None.\n\n**Summary**\nReview mode: initial\nSynthesized cleanly.\n\n**Testing**\nNot run (automation)",
+                            }
+                        }
+                    ]
+                }
+            ).encode("utf-8")
+
+            captured_bodies: list[dict[str, object]] = []
+            responses = [
+                _tool_turn_payload("call_1"),
+                _tool_turn_payload("call_2"),
+                final_payload,
+            ]
+
+            def _fake_urlopen(req: object, timeout: int = 240) -> _FakeResp:
+                body = json.loads(req.data.decode("utf-8"))  # type: ignore[attr-defined]
+                captured_bodies.append(body)
+                return _FakeResp(responses.pop(0))
+
+            def _fake_gh_api(
+                _root: Path, endpoint: str, *, paginate: bool = False, env: object = None
+            ) -> object:
+                if endpoint == "repos/WeiLabCPU/scCloud/pulls/126":
+                    return pr_meta
+                if endpoint == "repos/WeiLabCPU/scCloud/pulls/126/reviews":
+                    return [[]]
+                if endpoint == "repos/WeiLabCPU/scCloud/pulls/126/files":
+                    return [[{"filename": "src/helper.py"}]]
+                raise AssertionError(f"Unexpected endpoint: {endpoint}")
+
+            def _fake_run_gh(
+                _root: Path, args: list[str], *, stdin_text: str | None = None, env: object = None
+            ) -> tuple[int, str, str]:
+                if args[:2] == ["pr", "diff"]:
+                    return 0, "diff --git a/src/helper.py b/src/helper.py\n+return 1\n", ""
+                raise AssertionError(f"Did not expect dry-run gh call: {args}")
+
+            env_patch = {
+                "LLM_API_KEY": "sk-test-secret",
+                "LLM_BASE_URL": "https://opencode.ai/zen/go/v1",
+                "LLM_MODEL": "gpt-6-luna",
+                "GH_TOKEN": "ghs-test-token",
+            }
+            with (
+                patch.dict("os.environ", env_patch, clear=False),
+                patch("urllib.request.urlopen", side_effect=_fake_urlopen),
+                patch("pr_review_agent._gh_api_json", side_effect=_fake_gh_api),
+                patch("pr_review_agent._run_gh", side_effect=_fake_run_gh),
+            ):
+                result = run_pr_review(
+                    repo,
+                    repo="WeiLabCPU/scCloud",
+                    pr_number=126,
+                    dry_run=True,
+                    max_turns=2,
+                )
+
+            self.assertEqual(len(captured_bodies), 3)
+            req3 = captured_bodies[2]
+            self.assertEqual(req3["tool_choice"], "none")
+            req3_tools = [t["function"]["name"] for t in req3["tools"]]  # type: ignore[index]
+            self.assertEqual(sorted(req3_tools), ["read_file", "read_pr_file", "search_code"])
+            last_msg = req3["messages"][-1]  # type: ignore[index]
+            self.assertEqual(last_msg["role"], "user")
+            self.assertIn("Tool inspection budget reached", last_msg["content"])
+            self.assertTrue(result["dry_run"])
+            self.assertGreater(result["review_length"], 0)
+
+    def test_blocking_findings_detection_and_main_exit_code(self) -> None:
+        for sev in ("Major", "Critical", "Blocker"):
+            self.assertTrue(
+                has_blocking_findings(
+                    f"**Findings**\n- [{sev}] GENIE3 crash — `scenic.R:28`\n\n**Summary**\nReview mode: initial\n{BOT_MARKER}"
+                ),
+                f"Expected {sev} finding to trigger blocking_findings",
+            )
+            self.assertTrue(
+                has_blocking_findings(
+                    f"### Findings\n* **[{sev}]** bug — `a.py:1`\n\n### Summary\nDone\n{BOT_MARKER}"
+                )
+            )
+
+        self.assertFalse(
+            has_blocking_findings(
+                f"**Findings**\n- [Minor] minor hint — `a.py:1`\n- [Nit] style\n\n**Summary**\nReview mode: initial\n{BOT_MARKER}"
+            )
+        )
+        self.assertFalse(
+            has_blocking_findings(f"**Findings**\n- 无。\n\n**Summary**\nReview mode: initial\n{BOT_MARKER}")
+        )
+        # Follow-up summary or fenced snippet mentioning [Major] must NOT trigger false failure.
+        followup = (
+            "**Findings**\n"
+            "- 未发现可确认的问题。\n"
+            "  ```markdown\n"
+            "  - [Major] quoted example only\n"
+            "  ```\n\n"
+            "**Summary**\n"
+            "Review mode: follow-up after new commits\n"
+            "- 此前 [Major] 问题已修复。\n\n"
+            f"{BOT_MARKER}"
+        )
+        self.assertFalse(has_blocking_findings(followup))
+
+        with patch("pr_review_agent.run_pr_review", return_value={"blocking_findings": True}):
+            self.assertEqual(main(["--repo", "WeiLabCPU/scCloud", "--pr-number", "121", "--dry-run"]), 1)
+        with patch("pr_review_agent.run_pr_review", return_value={"blocking_findings": False}):
+            self.assertEqual(main(["--repo", "WeiLabCPU/scCloud", "--pr-number", "121", "--dry-run"]), 0)
+
+        # Re-running against an already-reviewed head SHA must retain its blocking status.
+        existing_reviews = [
+            [
+                {
+                    "id": 88,
+                    "commit_id": "head_sha_existing",
+                    "submitted_at": "2026-12-02T01:00:00Z",
+                    "user": {"type": "Bot", "login": "github-actions[bot]"},
+                    "body": f"**Findings**\n- [Major] split length bug\n\n**Summary**\nReview mode: initial\n{BOT_MARKER}",
+                }
+            ]
+        ]
+
+        def _fake_gh(_root: Path, endpoint: str, *, paginate: bool = False, env: object = None) -> object:
+            if endpoint == "repos/WeiLabCPU/scCloud/pulls/121":
+                return {"head": {"sha": "head_sha_existing"}}
+            if endpoint == "repos/WeiLabCPU/scCloud/pulls/121/reviews":
+                return existing_reviews
+            raise AssertionError(f"Unexpected endpoint: {endpoint}")
+
+        with patch("pr_review_agent._gh_api_json", side_effect=_fake_gh):
+            skipped_res = run_pr_review(ROOT, repo="WeiLabCPU/scCloud", pr_number=121, dry_run=False)
+        self.assertTrue(skipped_res["skipped"])
+        self.assertTrue(skipped_res["blocking_findings"])
+
+    def test_parse_and_annotate_diff_and_inline_anchor_resolution(self) -> None:
+        raw_diff = (
+            "diff --git a/r-engine/R/scenic.R b/r-engine/R/scenic.R\n"
+            "index 111..222 100644\n"
+            "--- a/r-engine/R/scenic.R\n"
+            "+++ b/r-engine/R/scenic.R\n"
+            "@@ -10,2 +10,3 @@\n"
+            " nParts <- 4\n"
+            "-old_call()\n"
+            "+genesSplit <- split(genesLeft, partNames)\n"
+            "+done <- TRUE\n"
+            "@@ -50,2 +51,2 @@\n"
+            " tail_ctx()\n"
+            "+added_at_52()\n"
+            "\\ No newline at end of file\n"
+            "diff --git a/obsolete.py b/obsolete.py\n"
+            "deleted file mode 100644\n"
+            "--- a/obsolete.py\n"
+            "+++ /dev/null\n"
+            "@@ -1,2 +0,0 @@\n"
+            "-line_a = 1\n"
+            "-line_b = 2\n"
+        )
+        annotated, idx = parse_and_annotate_diff(raw_diff)
+        self.assertIn("[R10]  nParts <- 4", annotated)
+        self.assertIn("[L11] -old_call()", annotated)
+        self.assertIn("[R11] +genesSplit <- split(genesLeft, partNames)", annotated)
+        self.assertIn("[R52] +added_at_52()", annotated)
+        self.assertIn("[L2] -line_b = 2", annotated)
+
+        same_hunk = idx.resolve_inline_anchor(
+            "./r-engine/R/scenic.R", 12, start_line=10, side="RIGHT"
+        )
+        self.assertEqual(
+            same_hunk,
+            {
+                "path": "r-engine/R/scenic.R",
+                "line": 12,
+                "side": "RIGHT",
+                "start_line": 10,
+                "start_side": "RIGHT",
+            },
+        )
+        # Cross-hunk start_line (11 in hunk 1, 52 in hunk 2) must drop start_line to prevent GitHub 422.
+        cross_hunk = idx.resolve_inline_anchor(
+            "b/r-engine/R/scenic.R", 52, start_line=11, side="RIGHT"
+        )
+        self.assertEqual(
+            cross_hunk,
+            {"path": "r-engine/R/scenic.R", "line": 52, "side": "RIGHT"},
+        )
+        # Snap +/- 2 lines onto changed line inside the same hunk.
+        snapped = idx.resolve_inline_anchor("r-engine/R/scenic.R", 54, side="RIGHT")
+        self.assertEqual(
+            snapped,
+            {"path": "r-engine/R/scenic.R", "line": 52, "side": "RIGHT"},
+        )
+        # Deleted file supports LEFT anchor; out-of-diff line returns None.
+        left_anchor = idx.resolve_inline_anchor("obsolete.py", 2, side="LEFT")
+        self.assertEqual(left_anchor, {"path": "obsolete.py", "line": 2, "side": "LEFT"})
+        self.assertIsNone(idx.resolve_inline_anchor("r-engine/R/scenic.R", 120, side="RIGHT"))
+        self.assertIsNone(idx.resolve_inline_anchor("untouched.py", 5, side="RIGHT"))
+
+    def test_read_pr_file_fetches_caches_and_blocks_secrets(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            executor = ReadOnlyToolExecutor(
+                repo,
+                dry_run=True,
+                gh_repo="WeiLabCPU/scCloud",
+                head_sha="abcdef1234567",
+            )
+            calls: list[str] = []
+
+            def _fake_gh_api(
+                _root: Path, endpoint: str, *, paginate: bool = False, env: object = None
+            ) -> object:
+                calls.append(endpoint)
+                if "missing.py" in endpoint:
+                    raise RuntimeError("gh api failed (exit 1): 404 Not Found")
+                raw = base64.b64encode(b"alpha = 1\nbeta = 2\ngamma = 3\n").decode("ascii")
+                return {"encoding": "base64", "content": raw}
+
+            with patch("pr_review_agent._gh_api_json", side_effect=_fake_gh_api):
+                out1 = executor.execute(
+                    "read_pr_file", {"path": "src/new_mod.py", "start_line": 2, "end_line": 3}
+                )
+                out2 = executor.execute(
+                    "read_pr_file", {"path": "src/new_mod.py", "start_line": 1, "end_line": 2}
+                )
+                missing = executor.execute("read_pr_file", {"path": "missing.py"})
+
+            self.assertEqual(calls.count("repos/WeiLabCPU/scCloud/contents/src/new_mod.py?ref=abcdef1234567"), 1)
+            self.assertIn("# UNTRUSTED PR HEAD FILE (src/new_mod.py @ abcdef1)", out1)
+            self.assertIn("2: beta = 2\n3: gamma = 3", out1)
+            self.assertIn("1: alpha = 1\n2: beta = 2", out2)
+            self.assertTrue(missing.startswith("ERROR:"))
+
+            for blocked in (".env", ".env.prod", "secrets/token", "../outside.py"):
+                err = executor.execute("read_pr_file", {"path": blocked})
+                self.assertTrue(err.startswith("ERROR:"), f"Expected error for {blocked}, got {err}")
+
+    def test_structured_review_inline_comments_out_of_diff_and_422_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            (repo / ".github" / "prompts").mkdir(parents=True)
+            (repo / "docs").mkdir()
+            (repo / ".github" / "prompts" / "pr-review.md").write_text("# scCloud — PR Review Assistant", encoding="utf-8")
+            (repo / "AGENTS.md").write_text("# agents", encoding="utf-8")
+            (repo / "LESSONS.md").write_text("# lessons", encoding="utf-8")
+            (repo / "docs" / "contributors.md").write_text("# contrib", encoding="utf-8")
+            (repo / "docs" / "code-standards.md").write_text("# std", encoding="utf-8")
+
+            structured_json = {
+                "language": "zh",
+                "overview": "🔧 Review mode: initial\n✅ 本 PR 新增了分片拆分函数，核心循环结构清晰，但分片参数长度存在崩溃风险。",
+                "verified_ok": ["✅ 已确认未修改受保护配置目录。"],
+                "followup_resolutions": [],
+                "findings": [
+                    {
+                        "severity": "Major",
+                        "title": "🟠 split 分组向量与基因数量不等长",
+                        "path": "r-engine/R/scenic.R",
+                        "start_line": 10,
+                        "line": 11,
+                        "side": "RIGHT",
+                        "explanation": "🔴 这里把长度仅为分片数的 partNames 传给了 split(genesLeft, ...)，运行期 R 会报错退出。",
+                        "current_code": "genesSplit <- split(genesLeft, partNames)",
+                        "suggested_code": "genesSplit <- split(\n  genesLeft,\n  ceiling(seq_along(genesLeft) / 2000)\n)",
+                        "code_lang": "r",
+                    },
+                    {
+                        "severity": "Minor",
+                        "title": "未改动调用侧参数文档",
+                        "path": "r-engine/R/other.R",
+                        "line": 44,
+                        "side": "RIGHT",
+                        "explanation": "相邻文件里的旧调用示例仍然按老参数名传入。",
+                        "current_code": "run_old(partNames)",
+                        "suggested_code": "run_new(chunk_size = 2000)",
+                        "code_lang": "r",
+                    },
+                ],
+                "testing_gaps": [
+                    "- 补充多于 2000 个基因时的分片单元测试。",
+                    "✅ 覆盖空输入边界。",
+                ],
+            }
+
+            pr_meta = {
+                "number": 121,
+                "title": "perf(scenic): fast genie3",
+                "user": {"login": "alice"},
+                "base": {"ref": "main"},
+                "head": {"ref": "perf/fast", "sha": "sha_121"},
+                "labels": [],
+                "additions": 3,
+                "deletions": 1,
+                "changed_files": 1,
+                "html_url": "https://github.com/WeiLabCPU/scCloud/pull/121",
+                "body": "加速分片",
+            }
+            diff_text = (
+                "diff --git a/r-engine/R/scenic.R b/r-engine/R/scenic.R\n"
+                "--- a/r-engine/R/scenic.R\n"
+                "+++ b/r-engine/R/scenic.R\n"
+                "@@ -10,1 +10,2 @@\n"
+                " nParts <- 4\n"
+                "+genesSplit <- split(genesLeft, partNames)\n"
+            )
+
+            class _FakeResp(BytesIO):
+                def __enter__(self) -> "_FakeResp":
+                    return self
+
+                def __exit__(self, *args: object) -> None:
+                    self.close()
+
+            def _fake_gh_api(
+                _root: Path, endpoint: str, *, paginate: bool = False, env: object = None
+            ) -> object:
+                if endpoint == "repos/WeiLabCPU/scCloud/pulls/121":
+                    return pr_meta
+                if endpoint == "repos/WeiLabCPU/scCloud/pulls/121/reviews":
+                    return [[]]
+                if endpoint == "repos/WeiLabCPU/scCloud/pulls/121/files":
+                    return [[{"filename": "r-engine/R/scenic.R"}]]
+                raise AssertionError(f"Unexpected endpoint: {endpoint}")
+
+            posted_payloads: list[dict[str, object]] = []
+            fail_first_with_422 = {"flag": False}
+
+            def _fake_run_gh(
+                _root: Path, args: list[str], *, stdin_text: str | None = None, env: object = None
+            ) -> tuple[int, str, str]:
+                if args[:2] == ["pr", "diff"]:
+                    return 0, diff_text, ""
+                posted_payloads.append(json.loads(stdin_text or "{}"))
+                if fail_first_with_422["flag"] and len(posted_payloads) == 1:
+                    return 1, "", "HTTP 422: Unprocessable Entity"
+                return 0, "{}", ""
+
+            llm_body = json.dumps(structured_json, ensure_ascii=False)
+            llm_resp = json.dumps(
+                {"choices": [{"message": {"role": "assistant", "content": llm_body}}]}
+            ).encode("utf-8")
+            env_patch = {
+                "LLM_API_KEY": "sk-test-secret",
+                "LLM_BASE_URL": "https://opencode.ai/zen/go/v1",
+                "LLM_MODEL": "gpt-6-luna",
+                "GH_TOKEN": "ghs-test-token",
+            }
+            with (
+                patch.dict("os.environ", env_patch, clear=False),
+                patch("urllib.request.urlopen", side_effect=lambda *a, **k: _FakeResp(llm_resp)),
+                patch("pr_review_agent._gh_api_json", side_effect=_fake_gh_api),
+                patch("pr_review_agent._run_gh", side_effect=_fake_run_gh),
+            ):
+                res = run_pr_review(repo, repo="WeiLabCPU/scCloud", pr_number=121, dry_run=False)
+
+            self.assertTrue(res["posted"])
+            self.assertTrue(res["blocking_findings"])
+            self.assertEqual(res["inline_comments"], 1)
+            self.assertEqual(len(posted_payloads), 1)
+            payload1 = posted_payloads[0]
+            inline_list = payload1["comments"]
+            self.assertEqual(len(inline_list), 1)  # type: ignore[arg-type]
+            self.assertEqual(inline_list[0]["path"], "r-engine/R/scenic.R")  # type: ignore[index]
+            self.assertEqual(inline_list[0]["line"], 11)  # type: ignore[index]
+            self.assertEqual(inline_list[0]["start_line"], 10)  # type: ignore[index]
+            self.assertEqual(inline_list[0]["side"], "RIGHT")  # type: ignore[index]
+            self.assertIn("ceiling(seq_along(genesLeft) / 2000)", inline_list[0]["body"])  # type: ignore[index]
+
+            body1 = str(payload1["body"])
+            self.assertIn("### 评审概览", body1)
+            self.assertIn("### 已核查项", body1)
+            self.assertIn("### 发现的问题", body1)
+            self.assertIn("（详见下方行内批注）", body1)
+            self.assertIn("run_old(partNames)", body1)
+            self.assertIn("run_new(chunk_size = 2000)", body1)
+            self.assertIn(
+                "- 补充多于 2000 个基因时的分片单元测试。\n- 覆盖空输入边界。",
+                body1,
+            )
+            self.assertNotIn("['", body1)
+            self.assertNotIn("Review mode:", body1)
+            self.assertNotIn("✅", body1)
+            for badge in ("🔴", "🟠", "🟡", "🟢", "🔧"):
+                self.assertNotIn(badge, body1)
+                self.assertNotIn(badge, str(inline_list[0]["body"]))
+            self.assertTrue(has_blocking_findings(body1))
+            self.assertTrue(body1.endswith(BOT_MARKER))
+
+            # Retry cleanly when GitHub rejects inline comments with HTTP 422.
+            posted_payloads.clear()
+            fail_first_with_422["flag"] = True
+            with (
+                patch.dict("os.environ", env_patch, clear=False),
+                patch("urllib.request.urlopen", side_effect=lambda *a, **k: _FakeResp(llm_resp)),
+                patch("pr_review_agent._gh_api_json", side_effect=_fake_gh_api),
+                patch("pr_review_agent._run_gh", side_effect=_fake_run_gh),
+            ):
+                fallback_res = run_pr_review(repo, repo="WeiLabCPU/scCloud", pr_number=121, dry_run=False)
+
+            self.assertTrue(fallback_res["posted"])
+            self.assertTrue(fallback_res["blocking_findings"])
+            self.assertEqual(fallback_res["inline_comments"], 0)
+            self.assertEqual(len(posted_payloads), 2)
+            self.assertNotIn("comments", posted_payloads[1])
+            fallback_body = str(posted_payloads[1]["body"])
+            self.assertIn("genesSplit <- split(genesLeft, partNames)", fallback_body)
+            self.assertIn("ceiling(seq_along(genesLeft) / 2000)", fallback_body)
+            self.assertTrue(has_blocking_findings(fallback_body))
+
+    def test_followup_inline_hydration_and_resolved_blocking_safety(self) -> None:
+        self.assertIsNone(parse_structured_review("**Findings**\n- [Minor] Plain markdown\n"))
+        self.assertIsNone(parse_structured_review("```ts\nconst x = {};\n```"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            (repo / ".github" / "prompts").mkdir(parents=True)
+            (repo / "docs").mkdir()
+            (repo / ".github" / "prompts" / "pr-review.md").write_text("# scCloud — PR Review Assistant", encoding="utf-8")
+            (repo / "AGENTS.md").write_text("# agents", encoding="utf-8")
+            (repo / "LESSONS.md").write_text("# lessons", encoding="utf-8")
+            (repo / "docs" / "contributors.md").write_text("# contrib", encoding="utf-8")
+            (repo / "docs" / "code-standards.md").write_text("# std", encoding="utf-8")
+
+            pr_meta = {
+                "number": 122,
+                "title": "fix: scenic split",
+                "user": {"login": "alice"},
+                "base": {"ref": "main"},
+                "head": {"ref": "fix/split", "sha": "sha_new"},
+                "labels": [],
+                "additions": 2,
+                "deletions": 1,
+                "changed_files": 1,
+                "html_url": "https://github.com/WeiLabCPU/scCloud/pull/122",
+                "body": "修复分片问题",
+            }
+            reviews_payload = [
+                [
+                    {
+                        "id": 501,
+                        "commit_id": "sha_old",
+                        "submitted_at": "2026-12-01T10:00:00Z",
+                        "user": {"type": "Bot", "login": "github-actions[bot]"},
+                        "body": f"### 发现的问题\n- **[Major]** 分片 bug\n\n{BOT_MARKER}",
+                    }
+                ]
+            ]
+            inline_comments_payload = [
+                [
+                    {
+                        "id": 9001,
+                        "pull_request_review_id": 501,
+                        "path": "r-engine/R/scenic.R",
+                        "line": 270,
+                        "body": "🟠 **[Major] split 长度不匹配**",
+                    },
+                    {
+                        "id": 9002,
+                        "pull_request_review_id": 999,
+                        "path": "other.py",
+                        "line": 12,
+                        "body": "should be ignored",
+                    },
+                ]
+            ]
+
+            def _fake_gh_api(
+                _root: Path, endpoint: str, *, paginate: bool = False, env: object = None
+            ) -> object:
+                if endpoint == "repos/WeiLabCPU/scCloud/pulls/122":
+                    return pr_meta
+                if endpoint == "repos/WeiLabCPU/scCloud/pulls/122/reviews":
+                    return reviews_payload
+                if endpoint == "repos/WeiLabCPU/scCloud/pulls/122/comments":
+                    return inline_comments_payload
+                if endpoint == "repos/WeiLabCPU/scCloud/pulls/122/files":
+                    return [[{"filename": "r-engine/R/scenic.R"}]]
+                raise AssertionError(f"Unexpected endpoint: {endpoint}")
+
+            clean_followup_json = {
+                "language": "zh",
+                "overview": "新提交已修复分片分组长度错误，当前改动可合入。",
+                "verified_ok": ["已确认基因分片覆盖全部输入基因且无遗漏。"],
+                "followup_resolutions": ["✅ 上一轮 [Major] 分片 bug 已在当前提交中改为 ceiling(...) 修复。"],
+                "findings": [],
+                "testing_gaps": "",
+            }
+            captured_user_prompts: list[str] = []
+
+            class _FakeResp(BytesIO):
+                def __enter__(self) -> "_FakeResp":
+                    return self
+
+                def __exit__(self, *args: object) -> None:
+                    self.close()
+
+            def _fake_urlopen(req: object, timeout: int = 240) -> _FakeResp:
+                body = json.loads(req.data.decode("utf-8"))  # type: ignore[attr-defined]
+                user_msgs = [m["content"] for m in body["messages"] if m.get("role") == "user"]
+                captured_user_prompts.append(str(user_msgs[0]))
+                return _FakeResp(
+                    json.dumps(
+                        {
+                            "choices": [
+                                {
+                                    "message": {
+                                        "role": "assistant",
+                                        "content": json.dumps(clean_followup_json, ensure_ascii=False),
+                                    }
+                                }
+                            ]
+                        }
+                    ).encode("utf-8")
+                )
+
+            posted_bodies: list[str] = []
+
+            def _fake_run_gh(
+                _root: Path, args: list[str], *, stdin_text: str | None = None, env: object = None
+            ) -> tuple[int, str, str]:
+                if args[:2] == ["pr", "diff"]:
+                    return (
+                        0,
+                        "diff --git a/r-engine/R/scenic.R b/r-engine/R/scenic.R\n"
+                        "--- a/r-engine/R/scenic.R\n+++ b/r-engine/R/scenic.R\n@@ -270,1 +270,1 @@\n+ceiling(seq_along(genesLeft) / 2000)\n",
+                        "",
+                    )
+                posted_bodies.append(str(json.loads(stdin_text or "{}")["body"]))
+                return 0, "{}", ""
+
+            env_patch = {
+                "LLM_API_KEY": "sk-test-secret",
+                "LLM_BASE_URL": "https://opencode.ai/zen/go/v1",
+                "LLM_MODEL": "gpt-6-luna",
+                "GH_TOKEN": "ghs-test-token",
+            }
+            with (
+                patch.dict("os.environ", env_patch, clear=False),
+                patch("urllib.request.urlopen", side_effect=_fake_urlopen),
+                patch("pr_review_agent._gh_api_json", side_effect=_fake_gh_api),
+                patch("pr_review_agent._run_gh", side_effect=_fake_run_gh),
+            ):
+                res = run_pr_review(repo, repo="WeiLabCPU/scCloud", pr_number=122, dry_run=False)
+
+            self.assertEqual(res["review_mode"], "follow-up after new commits")
+            self.assertFalse(res["blocking_findings"])
+            self.assertEqual(res["inline_comments"], 0)
+            self.assertIn("### Previous Inline Comments", captured_user_prompts[0])
+            self.assertIn("split 长度不匹配", captured_user_prompts[0])
+            self.assertNotIn("should be ignored", captured_user_prompts[0])
+
+            rendered = posted_bodies[0]
+            self.assertIn("### 上一轮问题复核", rendered)
+            self.assertIn("(Major)", rendered)
+            self.assertNotIn("Review mode:", rendered)
+            self.assertNotIn("✅", rendered)
+            for badge in ("🔴", "🟠", "🟡", "🟢"):
+                self.assertNotIn(badge, rendered)
+            self.assertFalse(has_blocking_findings(rendered))
+
+        # Direct Chinese active-finding sanity check for has_blocking_findings.
+        body_zh, _, blocking_zh = render_review_output(
+            {
+                "language": "zh",
+                "overview": "发现一处阻塞问题。",
+                "findings": [
+                    {
+                        "severity": "Major",
+                        "title": "并发写冲突",
+                        "path": "r-engine/worker.R",
+                        "line": 16,
+                        "explanation": "未生成唯一临时文件。",
+                    }
+                ],
+            },
+            DiffLineIndex(),
+            review_mode="initial",
+        )
+        self.assertTrue(blocking_zh)
+        self.assertTrue(has_blocking_findings(body_zh))
+
+
+if __name__ == "__main__":
+    unittest.main()

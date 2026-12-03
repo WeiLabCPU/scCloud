@@ -28,7 +28,7 @@
 以下路径纳入 [`tests/lib/protected_paths_gate.py`](../tests/lib/protected_paths_gate.py) 自动门禁：
 - **CI 工作流与 Prompts**：`.github/**`
 - **AI 治理导航与规范**：`CLAUDE.md`、`AGENTS.md`、`LESSONS.md`、`docs/code-standards.md`、`docs/contributors.md`、`docs/subsystems/**`、`*安全规则*`
-- **机器门禁脚本与契约测试**：`tests/lib/protected_paths_gate.py`、`tests/test_protected_paths_gate.py`、`tests/test_static_contracts.py`
+- **机器门禁脚本与契约测试**：`tests/lib/protected_paths_gate.py`、`tests/test_protected_paths_gate.py`、`tests/test_static_contracts.py`、`tests/test_promoted_lints.py`、`tests/test_pr_review_agent.py`
 - **部署、容器构建与运维脚本**：`docker-compose*.yml`、`start.sh`、`.env.example`、`scripts/**`、`nginx/**`、`backend/Dockerfile*`、`frontend/Dockerfile*`、`r-engine/Dockerfile*`、`r-engine/reap.c`
 - **服务端鉴权、配置、管理与数据库迁移**：`backend/app/auth/**`、`backend/app/admin/**`、`backend/app/config.py`、`backend/alembic/**`
 
