@@ -16,8 +16,12 @@ HARNESS_DIR="${HARNESS_DIR:-$SCRIPT_DIR}"
 PR_DIR="${PR_DIR:-$(CDPATH='' cd -- "$SCRIPT_DIR/../.." && pwd)}"
 OUT_DIR="${OUT_DIR:-$PR_DIR/ui-preview-out}"
 PREVIEW_PORT="${PREVIEW_WEB_PORT:-18080}"
+PREVIEW_BEFORE_PORT="${PREVIEW_BEFORE_PORT:-18081}"
 PREVIEW_PROJECT="${PREVIEW_COMPOSE_PROJECT:-sccloud_preview}"
 BASE_URL="${BASE_URL:-http://127.0.0.1:${PREVIEW_PORT}}"
+BASE_BEFORE_URL="${BASE_BEFORE_URL:-http://127.0.0.1:${PREVIEW_BEFORE_PORT}}"
+BASE_SRC_DIR="${BASE_SRC_DIR:-}"
+FORCE_BEFORE_STACK="${FORCE_BEFORE_STACK:-0}"
 DIFF_FILE="${DIFF_FILE:-}"
 WORK_DIR="${WORK_DIR:-}"
 
@@ -34,10 +38,19 @@ cleanup() {
     exit 0
   fi
   if [ -n "${WORK_DIR:-}" ] && [ -f "$WORK_DIR/.env" ]; then
-    COMPOSE_PROJECT_NAME="$PREVIEW_PROJECT" docker compose \
-      --project-directory "$WORK_DIR" \
-      --env-file "$WORK_DIR/.env" \
-      down -v --remove-orphans >/dev/null 2>&1 || true
+    if [ -f "$WORK_DIR/docker-compose.before.yml" ]; then
+      COMPOSE_PROJECT_NAME="$PREVIEW_PROJECT" docker compose \
+        --project-directory "$WORK_DIR" \
+        --env-file "$WORK_DIR/.env" \
+        -f "$WORK_DIR/docker-compose.yml" \
+        -f "$WORK_DIR/docker-compose.before.yml" \
+        down -v --remove-orphans >/dev/null 2>&1 || true
+    else
+      COMPOSE_PROJECT_NAME="$PREVIEW_PROJECT" docker compose \
+        --project-directory "$WORK_DIR" \
+        --env-file "$WORK_DIR/.env" \
+        down -v --remove-orphans >/dev/null 2>&1 || true
+    fi
   fi
   if [ -n "${WORK_DIR:-}" ]; then
     rm -rf "$WORK_DIR" 2>/dev/null || sudo -n rm -rf "$WORK_DIR" 2>/dev/null || true
@@ -103,6 +116,7 @@ upsert_env WORKER_MEM_CAP_GB 6
 
 FRONTEND_CHANGED=0
 BACKEND_CHANGED=0
+NGINX_CHANGED=0
 if [ -n "$DIFF_FILE" ] && [ -s "$DIFF_FILE" ]; then
   if grep -qE '^(\+\+\+|---) [ab]/frontend/' "$DIFF_FILE"; then
     FRONTEND_CHANGED=1
@@ -110,15 +124,31 @@ if [ -n "$DIFF_FILE" ] && [ -s "$DIFF_FILE" ]; then
   if grep -qE '^(\+\+\+|---) [ab]/backend/' "$DIFF_FILE"; then
     BACKEND_CHANGED=1
   fi
+  if grep -qE '^(\+\+\+|---) [ab]/nginx/' "$DIFF_FILE"; then
+    NGINX_CHANGED=1
+  fi
 fi
 
-echo "• Preparing container images (frontend_changed=${FRONTEND_CHANGED}, backend_changed=${BACKEND_CHANGED}) ..."
+START_BEFORE_STACK=0
+if [ -n "$BASE_SRC_DIR" ] && [ -d "$BASE_SRC_DIR/frontend" ] && [ -f "$BASE_SRC_DIR/nginx/nginx.bridge.conf" ]; then
+  if [ "$FRONTEND_CHANGED" = "1" ] || [ "$NGINX_CHANGED" = "1" ] || [ "$FORCE_BEFORE_STACK" = "1" ]; then
+    START_BEFORE_STACK=1
+  fi
+fi
+
+echo "• Preparing container images (frontend_changed=${FRONTEND_CHANGED}, backend_changed=${BACKEND_CHANGED}, nginx_changed=${NGINX_CHANGED}, before_stack=${START_BEFORE_STACK}) ..."
 COMPOSE_PROJECT_NAME="$PREVIEW_PROJECT" docker compose --env-file .env pull web db redis r-engine r-engine-worker
 
+BASE_FRONTEND_IMAGE="ghcr.io/weilabcpu/sccloud-frontend:latest"
 if [ "$FRONTEND_CHANGED" = "1" ]; then
   echo "• Building PR frontend image (sccloud-pr-frontend:local) ..."
   docker build --network=host --build-arg BACKEND_URL=http://backend:8000 -t sccloud-pr-frontend:local ./frontend
   upsert_env FRONTEND_IMAGE sccloud-pr-frontend:local
+  if [ "$START_BEFORE_STACK" = "1" ]; then
+    echo "• Building base (main) frontend image (sccloud-base-frontend:local) ..."
+    docker build --network=host --build-arg BACKEND_URL=http://backend:8000 -t sccloud-base-frontend:local "$BASE_SRC_DIR/frontend"
+    BASE_FRONTEND_IMAGE="sccloud-base-frontend:local"
+  fi
 else
   COMPOSE_PROJECT_NAME="$PREVIEW_PROJECT" docker compose --env-file .env pull frontend
 fi
@@ -138,6 +168,91 @@ echo "• Verifying HTTP endpoints on ${BASE_URL} ..."
 curl --noproxy '*' -fsS --max-time 15 "${BASE_URL}/healthz" >/dev/null
 curl --noproxy '*' -fsS --max-time 20 "${BASE_URL}/r-health" >/dev/null
 curl --noproxy '*' -fsS --max-time 15 "${BASE_URL}/" >/dev/null
+
+START_BEFORE_STACK_URL=""
+if [ "$START_BEFORE_STACK" = "1" ]; then
+  echo "• Starting base (main) frontend gateway on ${BASE_BEFORE_URL} (shared backend) ..."
+  sed 's#http://frontend:3000#http://frontend-base:3000#g' "$BASE_SRC_DIR/nginx/nginx.bridge.conf" > "$WORK_DIR/nginx.base.conf"
+  chmod 644 "$WORK_DIR/nginx.base.conf"
+  cat > "$WORK_DIR/docker-compose.before.yml" <<EOF
+services:
+  frontend-base:
+    image: \${BASE_FRONTEND_IMAGE:-ghcr.io/weilabcpu/sccloud-frontend:latest}
+    restart: unless-stopped
+    init: true
+    security_opt:
+      - no-new-privileges:true
+    user: "1001:1001"
+    read_only: true
+    cap_drop:
+      - ALL
+    environment:
+      HOSTNAME: "0.0.0.0"
+      PORT: "3000"
+      NO_PROXY: "localhost,127.0.0.1,::1,web,web-base,frontend,frontend-base,backend,r-engine,r-engine-worker,db,redis"
+      no_proxy: "localhost,127.0.0.1,::1,web,web-base,frontend,frontend-base,backend,r-engine,r-engine-worker,db,redis"
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m,mode=1777
+    expose:
+      - "3000"
+    mem_limit: \${FRONTEND_MEM_LIMIT:-512m}
+    pids_limit: 256
+
+  web-base:
+    image: \${NGINX_IMAGE:-nginx:alpine@sha256:db35bfc6b2951e7f8a72db5db120288c127ffaeeb4a6d4b95a26fead017d5913}
+    restart: unless-stopped
+    init: true
+    security_opt:
+      - no-new-privileges:true
+    user: nginx
+    read_only: true
+    cap_drop:
+      - ALL
+    ports:
+      - "127.0.0.1:${PREVIEW_BEFORE_PORT}:8080"
+    volumes:
+      - ./nginx.base.conf:/etc/nginx/conf.d/default.conf:ro
+    tmpfs:
+      - /var/cache/nginx:rw,noexec,nosuid,size=32m,mode=1777
+      - /var/run:rw,noexec,nosuid,size=8m,mode=1777
+      - /tmp:rw,noexec,nosuid,size=16m,mode=1777
+    depends_on:
+      frontend-base:
+        condition: service_started
+    mem_limit: \${WEB_MEM_LIMIT:-256m}
+    pids_limit: 128
+EOF
+  upsert_env BASE_FRONTEND_IMAGE "$BASE_FRONTEND_IMAGE"
+  COMPOSE_PROJECT_NAME="$PREVIEW_PROJECT" docker compose \
+    --project-directory "$WORK_DIR" \
+    --env-file "$WORK_DIR/.env" \
+    -f "$WORK_DIR/docker-compose.yml" \
+    -f "$WORK_DIR/docker-compose.before.yml" \
+    up -d --no-deps frontend-base web-base
+  before_ok=0
+  bi=0
+  while [ "$bi" -lt 30 ]; do
+    if curl --noproxy '*' -fsS --max-time 5 "${BASE_BEFORE_URL}/healthz" >/dev/null 2>&1 && \
+       curl --noproxy '*' -fsS --max-time 5 "${BASE_BEFORE_URL}/" >/dev/null 2>&1; then
+      before_ok=1
+      break
+    fi
+    sleep 1
+    bi=$((bi + 1))
+  done
+  if [ "$before_ok" != "1" ]; then
+    echo "Base (before) frontend gateway did not become ready on ${BASE_BEFORE_URL}" >&2
+    COMPOSE_PROJECT_NAME="$PREVIEW_PROJECT" docker compose \
+      --project-directory "$WORK_DIR" \
+      --env-file "$WORK_DIR/.env" \
+      -f "$WORK_DIR/docker-compose.yml" \
+      -f "$WORK_DIR/docker-compose.before.yml" \
+      logs --tail=50 frontend-base web-base >&2 || true
+    exit 1
+  fi
+  START_BEFORE_STACK_URL="$BASE_BEFORE_URL"
+  echo "✓ Base (main) frontend gateway ready on ${START_BEFORE_STACK_URL}."
+fi
 
 echo "• Waiting for r-engine-worker running and BRPOP ready ..."
 worker_ok=0
@@ -174,6 +289,7 @@ fi
 
 echo "• Recording Playwright UI walkthrough & screenshots into ${OUT_DIR} ..."
 BASE_URL="$BASE_URL" \
+  BASE_BEFORE_URL="$START_BEFORE_STACK_URL" \
   SRC_DIR="$WORK_DIR" \
   SEED_STATE_FILE="$SEED_STATE_FILE" \
   DIFF_FILE="$DIFF_FILE" \

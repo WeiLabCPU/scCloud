@@ -72,6 +72,18 @@ export function renderPlayerHtml({ repo, pr, sha, manifest }) {
     (s.shots || []).map((x) => ({ ...x, scene: s.title || "" }))
   );
   const errors = manifest?.errors || [];
+  const isCompare = Boolean(manifest?.comparison || shots.some((s) => s.beforeFile));
+  const mainMaxWidth = isCompare ? "1360px" : "1040px";
+  const compareCss = isCompare
+    ? "\n  .compare-grid{display:grid;grid-template-columns:1fr 1fr;gap:12px}.compare-col{min-width:0}.compare-tag{font-size:12px;font-weight:600;color:var(--muted);margin:0 0 6px;text-align:center}@media(max-width:760px){.compare-grid{grid-template-columns:1fr}}"
+    : "";
+  const renderShotFigure = (x) => {
+    const captionText = `${x.scene} · ${x.caption}`;
+    if (x.beforeFile) {
+      return `<figure><div class="compare-grid"><div class="compare-col"><div class="compare-tag">修改前（主干）</div><img src="${escapeHtml(x.beforeFile)}" alt="修改前：${escapeHtml(x.caption)}"></div><div class="compare-col"><div class="compare-tag">修改后（当前 PR）</div><img src="${escapeHtml(x.file)}" alt="修改后：${escapeHtml(x.caption)}"></div></div><figcaption>${escapeHtml(captionText)}</figcaption></figure>`;
+    }
+    return `<figure><img src="${escapeHtml(x.file)}" alt="${escapeHtml(x.caption)}"><figcaption>${escapeHtml(captionText)}</figcaption></figure>`;
+  };
   return `<!doctype html>
 <html lang="zh-CN">
 <meta charset="utf-8">
@@ -81,21 +93,21 @@ export function renderPlayerHtml({ repo, pr, sha, manifest }) {
   :root{color-scheme:light dark;--bg:#faf7f2;--fg:#1f1c18;--muted:#6b6257;--card:#fff;--line:#e4ddd3;--accent:#c86019}
   @media(prefers-color-scheme:dark){:root{--bg:#15120f;--fg:#f4efe8;--muted:#a99f93;--card:#211c17;--line:#362e26;--accent:#e07828}}
   body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.6 -apple-system,"Segoe UI","PingFang SC","Noto Sans CJK SC",sans-serif}
-  main{max-width:1040px;margin:0 auto;padding:28px 18px 64px}
+  main{max-width:${mainMaxWidth};margin:0 auto;padding:28px 18px 64px}
   h1{font-size:22px;margin:0 0 6px}
   .meta{color:var(--muted);font-size:13px;margin:0 0 22px}
   a{color:var(--accent)}
   figure{margin:0 0 28px;background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px;box-shadow:0 4px 16px rgba(0,0,0,.06)}
   video,img{display:block;width:100%;height:auto;border-radius:8px;background:#000}
   figcaption{color:var(--muted);font-size:13px;margin-top:10px;text-align:center}
-  .warn{border-left:4px solid var(--accent);padding:10px 14px;background:var(--card);border-radius:8px;margin-bottom:20px;font-size:13px}
+  .warn{border-left:4px solid var(--accent);padding:10px 14px;background:var(--card);border-radius:8px;margin-bottom:20px;font-size:13px}${compareCss}
 </style>
 <main>
   <h1>#${escapeHtml(pr)} 界面与端到端流程预览</h1>
   <p class="meta">commit ${escapeHtml(shortSha)} · <a href="https://github.com/${escapeHtml(repo)}/pull/${escapeHtml(pr)}">返回 PR</a></p>
   ${errors.length ? `<div class="warn"><strong>录制/实跑告警：</strong><ul>${errors.map((e) => `<li>${escapeHtml(e)}</li>`).join("")}</ul></div>` : ""}
   ${manifest?.video ? `<figure><video src="${escapeHtml(manifest.video)}" controls autoplay muted playsinline poster="${escapeHtml(manifest.poster || "")}"></video></figure>` : ""}
-  ${shots.map((x) => `<figure><img src="${escapeHtml(x.file)}" alt="${escapeHtml(x.caption)}"><figcaption>${escapeHtml(x.scene)} · ${escapeHtml(x.caption)}</figcaption></figure>`).join("\n  ")}
+  ${shots.map(renderShotFigure).join("\n  ")}
 </main>
 </html>
 `;
@@ -110,6 +122,8 @@ export function renderPrSection({ repo, pr, sha, manifest, runURL, pagesBase }) 
   const shots = (manifest?.scenes || []).flatMap((s) =>
     (s.shots || []).map((x) => ({ ...x, scene: s.title || "" }))
   );
+  const isCompareVideo = Boolean(manifest?.comparison);
+  const hasCompareShots = shots.some((s) => s.beforeFile);
 
   let md = `${heading}\n`;
   if (manifest?.summary) {
@@ -118,26 +132,46 @@ export function renderPrSection({ repo, pr, sha, manifest, runURL, pagesBase }) 
   if (manifest?.video) {
     const durPart = manifest.durationSec ? `（可暂停、拖动，${Number(manifest.durationSec)}秒）` : "";
     if (site && manifest.poster) {
-      md += `[![播放录屏](${rawUrl(manifest.poster)})](${site})\n\n`;
-      md += `<sub>▶️ 点图打开高清 MP4 录屏${durPart} · [直接下载 MP4](${rawUrl(manifest.video)})${runURL ? ` · [运行记录](${runURL})` : ""}</sub>\n`;
+      if (isCompareVideo) {
+        const cmpDurPart = manifest.durationSec ? `，可暂停拖动，${Number(manifest.durationSec)}秒` : "";
+        md += `[![播放前后对比录屏](${rawUrl(manifest.poster)})](${site})\n\n`;
+        md += `<sub>▶️ 点图打开高清左右对比 MP4 录屏（左：修改前主干 ｜ 右：修改后当前 PR${cmpDurPart}） · [直接下载 MP4](${rawUrl(manifest.video)})${runURL ? ` · [运行记录](${runURL})` : ""}</sub>\n`;
+      } else {
+        md += `[![播放录屏](${rawUrl(manifest.poster)})](${site})\n\n`;
+        md += `<sub>▶️ 点图打开高清 MP4 录屏${durPart} · [直接下载 MP4](${rawUrl(manifest.video)})${runURL ? ` · [运行记录](${runURL})` : ""}</sub>\n`;
+      }
     } else {
-      const meta = `<sub><code>${shortSha}</code>${manifest.durationSec ? ` · ${Number(manifest.durationSec)}秒` : ""} · [下载高清 MP4](${rawUrl(manifest.video)})${site ? ` · [网页播放器](${site})` : ""}${runURL ? ` · [运行记录](${runURL})` : ""}</sub>\n`;
+      const imgWidth = isCompareVideo ? "840" : "720";
+      const cmpPrefix = isCompareVideo ? "左：修改前主干 ｜ 右：修改后当前 PR · " : "";
+      const meta = `<sub>${cmpPrefix}<code>${shortSha}</code>${manifest.durationSec ? ` · ${Number(manifest.durationSec)}秒` : ""} · [下载高清 MP4](${rawUrl(manifest.video)})${site ? ` · [网页播放器](${site})` : ""}${runURL ? ` · [运行记录](${runURL})` : ""}</sub>\n`;
       if (manifest.webp) {
-        md += `<img src="${rawUrl(manifest.webp)}" width="720" alt="界面预览动图">\n\n${meta}`;
+        md += `<img src="${rawUrl(manifest.webp)}" width="${imgWidth}" alt="${isCompareVideo ? "界面前后对比预览动图" : "界面预览动图"}">\n\n${meta}`;
       } else if (manifest.poster) {
-        md += `<img src="${rawUrl(manifest.poster)}" width="720" alt="界面预览">\n\n${meta}`;
+        md += `<img src="${rawUrl(manifest.poster)}" width="${imgWidth}" alt="${isCompareVideo ? "界面前后对比预览" : "界面预览"}">\n\n${meta}`;
       }
     }
   } else if (shots.length) {
-    md += `<img src="${rawUrl(shots[0].file)}" width="720" alt="界面预览">\n\n<sub><code>${shortSha}</code>${runURL ? ` · [运行记录](${runURL})` : ""}</sub>\n`;
+    if (shots[0].beforeFile) {
+      const heroAlt = escapeHtml(String(shots[0].caption || shots[0].file).replace(/[\r\n]+/g, " "));
+      md += `<table>\n<thead><tr><th align="center">修改前（主干）</th><th align="center">修改后（当前 PR）</th></tr></thead>\n<tbody><tr>\n<td align="center"><img src="${escapeHtml(rawUrl(shots[0].beforeFile))}" width="410" alt="修改前：${heroAlt}"></td>\n<td align="center"><img src="${escapeHtml(rawUrl(shots[0].file))}" width="410" alt="修改后：${heroAlt}"></td>\n</tr></tbody>\n</table>\n\n<sub><code>${shortSha}</code>${runURL ? ` · [运行记录](${runURL})` : ""}</sub>\n`;
+    } else {
+      md += `<img src="${rawUrl(shots[0].file)}" width="720" alt="界面预览">\n\n<sub><code>${shortSha}</code>${runURL ? ` · [运行记录](${runURL})` : ""}</sub>\n`;
+    }
   }
 
   if (shots.length) {
-    md += "\n<details>\n<summary>关键状态截图（" + shots.length + " 张）</summary>\n\n";
+    const summaryTitle = hasCompareShots
+      ? `前后状态对比截图（${shots.length} 组）`
+      : `关键状态截图（${shots.length} 张）`;
+    md += `\n<details>\n<summary>${summaryTitle}</summary>\n\n`;
     for (const shot of shots) {
       const label = sanitizeMarkdownText(`${shot.scene ? `${shot.scene} · ` : ""}${shot.caption || shot.file}`);
-      const alt = escapeHtml(shot.caption || shot.file);
-      md += `- **${label}**\n  <img src="${rawUrl(shot.file)}" width="640" alt="${alt}">\n`;
+      const alt = escapeHtml(String(shot.caption || shot.file).replace(/[\r\n]+/g, " "));
+      if (shot.beforeFile) {
+        md += `**${label}**\n\n<table>\n<thead><tr><th align="center">修改前（主干）</th><th align="center">修改后（当前 PR）</th></tr></thead>\n<tbody><tr>\n<td align="center"><img src="${escapeHtml(rawUrl(shot.beforeFile))}" width="410" alt="修改前：${alt}"></td>\n<td align="center"><img src="${escapeHtml(rawUrl(shot.file))}" width="410" alt="修改后：${alt}"></td>\n</tr></tbody>\n</table>\n\n`;
+      } else {
+        md += `- **${label}**\n  <img src="${rawUrl(shot.file)}" width="640" alt="${alt}">\n`;
+      }
     }
     md += "\n</details>\n";
   }

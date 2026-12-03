@@ -526,6 +526,99 @@ export function mergeRepairedSteps(executedSteps, remainingAfterFailed, replacem
   return [...executedSteps, ...safeReplacement, ...trailingShots];
 }
 
+export async function probeBeforeBaseUrl(rawBeforeUrl, baseUrl, fetchImpl = fetch) {
+  const candidate = String(rawBeforeUrl || "").trim().replace(/\/+$/, "");
+  const normalizedBase = String(baseUrl || "").trim().replace(/\/+$/, "");
+  if (!candidate || candidate === normalizedBase || !isAllowedBrowserUrl(candidate)) {
+    return "";
+  }
+  try {
+    const res = await fetchImpl(`${candidate}/`, { signal: AbortSignal.timeout(5000) });
+    return res.ok ? candidate : "";
+  } catch {
+    return "";
+  }
+}
+
+export function buildSideBySideFfmpegArgs({
+  beforeVideoPath,
+  beforeLeadSec = 0,
+  afterVideoPath,
+  afterLeadSec = 0,
+  outMp4Path,
+}) {
+  const bLead = Math.max(0, Number(beforeLeadSec) || 0).toFixed(2);
+  const aLead = Math.max(0, Number(afterLeadSec) || 0).toFixed(2);
+  const filterComplex =
+    "[0:v]fps=30,scale=958:600:flags=lanczos,pad=962:600:0:0:color=0x1f1c18[left];" +
+    "[1:v]fps=30,scale=958:600:flags=lanczos[right];" +
+    "[left][right]hstack=inputs=2:shortest=0,format=yuv420p[v]";
+  return [
+    "-y",
+    "-loglevel",
+    "error",
+    "-ss",
+    bLead,
+    "-i",
+    beforeVideoPath,
+    "-ss",
+    aLead,
+    "-i",
+    afterVideoPath,
+    "-filter_complex",
+    filterComplex,
+    "-map",
+    "[v]",
+    "-c:v",
+    "libx264",
+    "-preset",
+    "medium",
+    "-crf",
+    "20",
+    "-pix_fmt",
+    "yuv420p",
+    "-movflags",
+    "+faststart",
+    "-r",
+    "30",
+    outMp4Path,
+  ];
+}
+
+export function stripShotKeys(scenes = []) {
+  return (scenes || []).map((sc) => ({
+    title: sc?.title || "",
+    shots: (sc?.shots || []).map(({ shotKey, ...rest }) => rest),
+  }));
+}
+
+export function pairBeforeAfterShots(afterScenes = [], beforeScenes = []) {
+  const beforeByKey = new Map();
+  for (const sc of beforeScenes || []) {
+    for (const sh of sc?.shots || []) {
+      if (sh?.shotKey && sh?.file) {
+        beforeByKey.set(sh.shotKey, sh.file);
+      }
+    }
+  }
+  return (afterScenes || []).map((sc, sIdx) => {
+    const beforeSceneShots = beforeScenes?.[sIdx]?.shots || [];
+    return {
+      title: sc?.title || "",
+      shots: (sc?.shots || []).map((sh, shIdx) => {
+        const { shotKey, ...rest } = sh || {};
+        const fallback = beforeSceneShots[shIdx];
+        const fallbackFile =
+          fallback?.file && (!shotKey || !fallback.shotKey || fallback.shotKey === shotKey)
+            ? fallback.file
+            : "";
+        const matchedBefore = (shotKey && beforeByKey.get(shotKey)) || fallbackFile;
+        return matchedBefore ? { ...rest, beforeFile: matchedBefore } : rest;
+      }),
+    };
+  });
+}
+
 export const GUIDE = `You plan a concise screen recording of scCloud v2, a single-cell RNA-seq web platform rendered in Chromium at ${VIEW.width}x${VIEW.height}.
 The app is running live inside a 7-container stack against real data seeded by seed.mjs:
 - Logged in as admin ("PBMC 免疫亚群演示分析", built from r-engine/data/datasets/demo-test-subset/demo_subset.rds: 1,000 human PBMC cells across 2 samples).
@@ -584,6 +677,7 @@ export async function recordMain() {
     summary: "",
     mismatch: "",
     unseen: "",
+    comparison: false,
     scenes: [],
     video: null,
     webp: null,
@@ -604,14 +698,20 @@ export async function recordMain() {
     auth: seedState?.auth,
   });
 
+  const beforeBaseUrl = await probeBeforeBaseUrl(process.env.BASE_BEFORE_URL || "", BASE);
+  const compareMode = Boolean(beforeBaseUrl);
+  if (compareMode) {
+    log("before/after comparison enabled against base:", beforeBaseUrl);
+  }
+
   await fs.mkdir(OUT, { recursive: true });
   const browser = await chromium.launch({ headless: true }).catch(() =>
     chromium.launch({ headless: true, channel: "chrome" })
   );
 
-  const urlFor = (where) => {
+  const urlFor = (baseUrl, where) => {
     const rel = VIEWS[where] || VIEWS.analysis;
-    return `${BASE}${rel}`;
+    return `${baseUrl}${rel}`;
   };
 
   async function installAuthInitScript(context, defaultAnalysisMode = "analysis") {
@@ -703,12 +803,11 @@ export async function recordMain() {
     }
   }
 
-  let mouse = { x: VIEW.width / 2, y: VIEW.height / 2 };
-  async function glide(page, x, y) {
-    const d = Math.hypot(x - mouse.x, y - mouse.y);
+  async function glide(page, mouseState, x, y) {
+    const d = Math.hypot(x - mouseState.x, y - mouseState.y);
     const ms = Math.min(800, Math.max(220, d));
     const n = Math.max(8, Math.round(ms / 16));
-    const from = { ...mouse };
+    const from = { x: mouseState.x, y: mouseState.y };
     for (let i = 1; i <= n; i++) {
       const t = i / n;
       const e = t < 0.5 ? 4 * t * t * t : 1 - (-2 * t + 2) ** 3 / 2;
@@ -718,7 +817,8 @@ export async function recordMain() {
       await page.mouse.move(nx, ny);
       await sleep(16);
     }
-    mouse = { x, y };
+    mouseState.x = x;
+    mouseState.y = y;
   }
 
   async function locate(page, step) {
@@ -733,20 +833,22 @@ export async function recordMain() {
     throw new Error(`nothing visible matches ${step.target}${step.text ? ` with "${step.text}"` : ""} (${n} total)`);
   }
 
-  async function pointAt(page, loc) {
+  async function pointAt(page, mouseState, loc) {
     await loc.scrollIntoViewIfNeeded().catch(() => {});
     await sleep(180);
     const b = await loc.boundingBox();
     if (!b) throw new Error("element has no bounding box");
-    await glide(page, b.x + Math.min(b.width / 2, 70), b.y + b.height / 2);
+    await glide(page, mouseState, b.x + Math.min(b.width / 2, 70), b.y + b.height / 2);
     return b;
   }
 
   const caption = (page, text) => page.evaluate((t) => window.__uiPreviewCaption?.(t), text || "").catch(() => {});
   let shotN = 0;
 
-  async function runStep(page, step, scene) {
+  async function runStep(page, mouseState, step, scene, opts = {}) {
+    const { isBefore = false, fileSuffix = "", shotKey = "", shotSeq = 0 } = opts;
     if (step.caption) await caption(page, step.caption);
+    let result = {};
     switch (step.do) {
       case "click": {
         const loc = await locate(page, step);
@@ -755,7 +857,7 @@ export async function recordMain() {
           " " +
           ((await loc.getAttribute("title").catch(() => "")) || "");
         if (FORBIDDEN.test(label)) throw new Error(`refused dangerous click: "${label.trim().slice(0, 40)}"`);
-        await pointAt(page, loc);
+        await pointAt(page, mouseState, loc);
         await sleep(160);
         await page.mouse.down();
         await sleep(90);
@@ -765,13 +867,13 @@ export async function recordMain() {
         break;
       }
       case "hover": {
-        await pointAt(page, await locate(page, step));
+        await pointAt(page, mouseState, await locate(page, step));
         await sleep(850);
         break;
       }
       case "type": {
         const loc = await locate(page, step);
-        await pointAt(page, loc);
+        await pointAt(page, mouseState, loc);
         await page.mouse.down();
         await sleep(80);
         await page.mouse.up();
@@ -782,7 +884,7 @@ export async function recordMain() {
       }
       case "select": {
         const loc = await locate(page, step);
-        await pointAt(page, loc);
+        await pointAt(page, mouseState, loc);
         await loc.selectOption(String(step.value ?? ""));
         await sleep(700);
         break;
@@ -799,7 +901,7 @@ export async function recordMain() {
           await sleep(450);
           break;
         }
-        if (step.target) await pointAt(page, await locate(page, step));
+        if (step.target) await pointAt(page, mouseState, await locate(page, step));
         await page.mouse.wheel(0, step.dy ?? 420);
         await sleep(650);
         break;
@@ -812,8 +914,10 @@ export async function recordMain() {
         const loc = step.target ? await locate(page, step).catch(() => null) : null;
         if (loc) await loc.scrollIntoViewIfNeeded().catch(() => {});
         await sleep(250);
-        await checkLeak(page, `before ${step.name}`);
-        const file = `${String(++shotN).padStart(2, "0")}-${(step.name || "shot").replace(/[^a-z0-9-]/gi, "-").slice(0, 40)}.png`;
+        await checkLeak(page, `${isBefore ? "before-replay " : ""}before ${step.name}`);
+        const seq = isBefore && shotSeq > 0 ? shotSeq : ++shotN;
+        const slug = (step.name || "shot").replace(/[^a-z0-9-]/gi, "-").slice(0, 40);
+        const file = `${String(seq).padStart(2, "0")}-${slug}${fileSuffix}.png`;
         await page.evaluate(() => document.querySelector("[data-ui-preview]")?.style.setProperty("visibility", "hidden"));
         let clip;
         try {
@@ -827,33 +931,43 @@ export async function recordMain() {
               clip = { x, y, width: w, height: h };
             }
           }
+          if (!clip && isBefore && step.fallbackClip) {
+            clip = step.fallbackClip;
+          }
           await page.screenshot({ path: path.join(OUT, file), clip });
         } finally {
           await page.evaluate(() => document.querySelector("[data-ui-preview]")?.style.removeProperty("visibility"));
         }
-        scene.shots.push({ file, caption: step.caption || step.name || "", width: 2 * (clip?.width ?? VIEW.width) });
+        scene.shots.push({
+          shotKey,
+          file,
+          caption: step.caption || step.name || "",
+          width: 2 * (clip?.width ?? VIEW.width),
+        });
+        result = { clip, seq };
         break;
       }
       default:
         throw new Error(`unknown step action: ${step.do}`);
     }
-    if (step.do !== "shot") await checkLeak(page, `after ${step.do}`);
+    if (step.do !== "shot") await checkLeak(page, `${isBefore ? "before-replay " : ""}after ${step.do}`);
+    return result;
   }
 
-  async function go(page, where, current) {
+  async function go(page, baseUrl, mouseState, where, current) {
     if (current && current === where) {
-      await page.evaluate(([x, y]) => window.__uiPreviewAt?.(x, y), [mouse.x, mouse.y]);
+      await page.evaluate(([x, y]) => window.__uiPreviewAt?.(x, y), [mouseState.x, mouseState.y]);
       return;
     }
     if (current && (where === "analysis" || where === "analysis-form")) {
       await setAnalysisMode(page, where);
     }
     if (current && current !== "landing" && where !== "landing" && where !== "analysis-form" && current !== "analysis-form") {
-      const navText = { analysis: "生信分析", datasets: "数据集", convert: "多样本整合", settings: "设置", admin: "用户管理" }[where];
+      const navText = { analysis: "分析流程", datasets: "数据集", convert: "多样本整合", settings: "设置", admin: "用户管理" }[where];
       if (navText) {
         const navLink = page.locator("header nav a").filter({ hasText: navText }).first();
         if (await navLink.isVisible().catch(() => false)) {
-          await pointAt(page, navLink);
+          await pointAt(page, mouseState, navLink);
           await page.mouse.down();
           await sleep(90);
           await page.mouse.up();
@@ -862,9 +976,9 @@ export async function recordMain() {
         }
       }
     }
-    await page.goto(urlFor(where));
+    await page.goto(urlFor(baseUrl, where));
     await settle(page);
-    await page.evaluate(([x, y]) => window.__uiPreviewAt?.(x, y), [mouse.x, mouse.y]);
+    await page.evaluate(([x, y]) => window.__uiPreviewAt?.(x, y), [mouseState.x, mouseState.y]);
   }
 
   async function installNetworkSandbox(context) {
@@ -891,7 +1005,7 @@ export async function recordMain() {
   for (const where of scanViews) {
     try {
       await setAnalysisMode(lp, where === "analysis-form" ? "analysis-form" : "analysis");
-      await lp.goto(urlFor(where));
+      await lp.goto(urlFor(BASE, where));
       await settle(lp);
       outlines[where] = await lp.evaluate(outlineInPage);
     } catch (err) {
@@ -951,28 +1065,41 @@ export async function recordMain() {
   manifest.unseen = plan.unseen || "";
   log("plan summary:", manifest.summary);
 
-  // Phase 3: record 2x video & screenshots.
+  // Phase 3: record 2x video & screenshots (After/PR first, then Before/main replay).
   if (plan.scenes.length) {
+    const afterScenes = [];
+    const replayScenes = [];
     const rec = await browser.newContext({ ...ctxOpts, recordVideo: { dir: path.join(OUT, "raw"), size: VIEW } });
     await installNetworkSandbox(rec);
     await installAuthInitScript(rec, plan.scenes[0]?.start || "analysis");
+    if (compareMode) {
+      await rec.addInitScript((b) => {
+        window.__UI_PREVIEW_BADGE = b;
+      }, { text: "修改后 · 当前 PR", tone: "after" });
+    }
     await rec.addInitScript({ path: path.join(here, "cursor.js") });
     const page = await rec.newPage();
 
+    const afterMouse = { x: VIEW.width / 2, y: VIEW.height / 2 };
     const began = Date.now();
     let at = null;
     let totalRepairs = 0;
     let interactive = false;
     let lead = 0;
 
-    for (const s of plan.scenes.slice(0, 4)) {
+    const plannedScenes = plan.scenes.slice(0, 4);
+    for (let sceneIdx = 0; sceneIdx < plannedScenes.length; sceneIdx++) {
+      const s = plannedScenes[sceneIdx];
       const scene = { title: s.title || "", shots: [] };
-      manifest.scenes.push(scene);
+      const replayScene = { title: s.title || "", start: s.start || "analysis", opened: false, executedSteps: [] };
+      afterScenes.push(scene);
+      replayScenes.push(replayScene);
       try {
         await caption(page, scene.title);
-        await go(page, s.start || "analysis", at);
+        await go(page, BASE, afterMouse, s.start || "analysis", at);
         if (!at) lead = Math.max(0, (Date.now() - began) / 1000 - 0.4);
         at = s.start || "analysis";
+        replayScene.opened = true;
       } catch (err) {
         manifest.errors.push(`${scene.title}: open ${s.start}: ${err.message}`);
         if (manifest.leak) break;
@@ -984,8 +1111,21 @@ export async function recordMain() {
       for (let i = 0; i < steps.length; i++) {
         const step = steps[i];
         if (["click", "hover", "type", "select", "press", "scroll"].includes(step.do)) interactive = true;
+        const t0 = Date.now();
+        const shotKey = step.do === "shot" ? `${sceneIdx}:${scene.shots.length}` : "";
         try {
-          await runStep(page, step, scene);
+          const res = await runStep(page, afterMouse, step, scene, {
+            isBefore: false,
+            fileSuffix: compareMode ? "-after" : "",
+            shotKey,
+          });
+          replayScene.executedSteps.push({
+            ...step,
+            elapsedMs: Date.now() - t0,
+            ...(step.do === "shot"
+              ? { shotKey, shotSeq: res.seq, fallbackClip: res.clip || null }
+              : {}),
+          });
         } catch (err) {
           if (manifest.leak) break;
           const msg = err.message.split("\n")[0];
@@ -1032,33 +1172,123 @@ export async function recordMain() {
       await sleep(500);
     }
 
-    const videoPath = await page.video().path();
+    const afterVideoPath = await page.video().path().catch(() => null);
     await rec.close();
 
-    if (!manifest.leak && (interactive || plan.scenes.length > 1 || manifest.scenes.some((sc) => sc.shots.length))) {
+    const hasRecordedContent = !manifest.leak && (interactive || plan.scenes.length > 1 || afterScenes.some((sc) => sc.shots.length));
+    const hasReplayWork = !manifest.leak && replayScenes.some((sc) => sc.opened && sc.executedSteps.length);
+    const beforeScenes = [];
+    let beforeVideoPath = null;
+    let beforeLead = 0;
+
+    if (compareMode && hasRecordedContent && hasReplayWork) {
+      log("replaying finalized walkthrough on base (before) gateway:", beforeBaseUrl);
+      const recBefore = await browser.newContext({ ...ctxOpts, recordVideo: { dir: path.join(OUT, "raw-before"), size: VIEW } });
+      await installNetworkSandbox(recBefore);
+      await installAuthInitScript(recBefore, replayScenes[0]?.start || "analysis");
+      await recBefore.addInitScript((b) => {
+        window.__UI_PREVIEW_BADGE = b;
+      }, { text: "修改前 · 主干", tone: "before" });
+      await recBefore.addInitScript({ path: path.join(here, "cursor.js") });
+      const pageBefore = await recBefore.newPage();
+
+      const beforeMouse = { x: VIEW.width / 2, y: VIEW.height / 2 };
+      const beforeBegan = Date.now();
+      let beforeAt = null;
+
+      for (const rs of replayScenes) {
+        const bScene = { title: rs.title, shots: [] };
+        beforeScenes.push(bScene);
+        if (!rs.opened || !rs.executedSteps.length) continue;
+        try {
+          await caption(pageBefore, bScene.title);
+          await go(pageBefore, beforeBaseUrl, beforeMouse, rs.start || "analysis", beforeAt);
+          if (!beforeAt) beforeLead = Math.max(0, (Date.now() - beforeBegan) / 1000 - 0.4);
+          beforeAt = rs.start || "analysis";
+        } catch (err) {
+          if (manifest.leak) break;
+          log("before replay open skipped:", err.message.split("\n")[0]);
+          continue;
+        }
+
+        for (const step of rs.executedSteps) {
+          const st0 = Date.now();
+          try {
+            await runStep(pageBefore, beforeMouse, step, bScene, {
+              isBefore: true,
+              fileSuffix: "-before",
+              shotKey: step.shotKey || "",
+              shotSeq: step.shotSeq || 0,
+            });
+          } catch (err) {
+            if (manifest.leak) break;
+            log("before replay step soft-skipped:", step.do, step.target || step.name || "", err.message.split("\n")[0]);
+          }
+          if (manifest.leak) break;
+          const elapsed = Date.now() - st0;
+          if (step.elapsedMs && elapsed < step.elapsedMs) {
+            await sleep(Math.min(2200, step.elapsedMs - elapsed));
+          }
+        }
+        if (manifest.leak) break;
+        await caption(pageBefore, "");
+        await sleep(500);
+      }
+
+      beforeVideoPath = await pageBefore.video().path().catch(() => null);
+      await recBefore.close();
+    }
+
+    manifest.scenes = compareMode ? pairBeforeAfterShots(afterScenes, beforeScenes) : stripShotKeys(afterScenes);
+
+    const hasBeforeVideo =
+      compareMode &&
+      beforeVideoPath &&
+      (await fs.stat(beforeVideoPath).then((st) => st.size > 0, () => false));
+    const hasAfterVideo =
+      afterVideoPath &&
+      (await fs.stat(afterVideoPath).then((st) => st.size > 0, () => false));
+
+    if (!manifest.leak && hasRecordedContent && hasAfterVideo) {
       const mp4Path = path.join(OUT, "preview.mp4");
-      execFileSync("ffmpeg", [
-        "-y",
-        "-loglevel",
-        "error",
-        "-ss",
-        lead.toFixed(2),
-        "-i",
-        videoPath,
-        "-c:v",
-        "libx264",
-        "-preset",
-        "medium",
-        "-crf",
-        "20",
-        "-pix_fmt",
-        "yuv420p",
-        "-movflags",
-        "+faststart",
-        "-r",
-        "30",
-        mp4Path,
-      ]);
+      let usedComparisonVideo = false;
+      if (hasBeforeVideo) {
+        execFileSync(
+          "ffmpeg",
+          buildSideBySideFfmpegArgs({
+            beforeVideoPath,
+            beforeLeadSec: beforeLead,
+            afterVideoPath,
+            afterLeadSec: lead,
+            outMp4Path: mp4Path,
+          })
+        );
+        usedComparisonVideo = true;
+      } else {
+        execFileSync("ffmpeg", [
+          "-y",
+          "-loglevel",
+          "error",
+          "-ss",
+          lead.toFixed(2),
+          "-i",
+          afterVideoPath,
+          "-c:v",
+          "libx264",
+          "-preset",
+          "medium",
+          "-crf",
+          "20",
+          "-pix_fmt",
+          "yuv420p",
+          "-movflags",
+          "+faststart",
+          "-r",
+          "30",
+          mp4Path,
+        ]);
+      }
+      manifest.comparison = usedComparisonVideo;
       manifest.video = "preview.mp4";
       try {
         const durRaw = execFileSync("ffprobe", [
@@ -1080,6 +1310,7 @@ export async function recordMain() {
       // Generate lightweight animated WebP fallback for instant PR preview before Pages builds.
       try {
         const webpPath = path.join(OUT, "preview.webp");
+        const webpVf = usedComparisonVideo ? "fps=10,scale=1280:-2:flags=lanczos" : "fps=10,scale=960:-1:flags=lanczos";
         execFileSync("ffmpeg", [
           "-y",
           "-loglevel",
@@ -1087,7 +1318,7 @@ export async function recordMain() {
           "-i",
           mp4Path,
           "-vf",
-          "fps=10,scale=960:-1:flags=lanczos",
+          webpVf,
           "-loop",
           "0",
           "-q:v",
@@ -1104,9 +1335,10 @@ export async function recordMain() {
         log("animated webp generation skipped:", err.message);
       }
 
-      manifest.poster = await renderPoster(browser, OUT, manifest.durationSec);
+      manifest.poster = await renderPoster(browser, OUT, manifest.durationSec, usedComparisonVideo);
     }
     await fs.rm(path.join(OUT, "raw"), { recursive: true, force: true });
+    await fs.rm(path.join(OUT, "raw-before"), { recursive: true, force: true });
   }
 
   await browser.close();
@@ -1114,28 +1346,31 @@ export async function recordMain() {
     for (const f of await fs.readdir(OUT)) {
       await fs.rm(path.join(OUT, f), { recursive: true, force: true });
     }
+    manifest.comparison = false;
     manifest.scenes = [];
     manifest.video = null;
     manifest.webp = null;
     manifest.poster = null;
   }
   await fs.writeFile(path.join(OUT, "manifest.json"), JSON.stringify(manifest, null, 2), "utf8");
-  log("done:", JSON.stringify({ shots: manifest.scenes.reduce((n, s) => n + s.shots.length, 0), video: manifest.video, leak: manifest.leak, errors: manifest.errors.length }));
+  log("done:", JSON.stringify({ comparison: manifest.comparison, shots: manifest.scenes.reduce((n, s) => n + s.shots.length, 0), video: manifest.video, leak: manifest.leak, errors: manifest.errors.length }));
 }
 
-async function renderPoster(browser, outDir, durationSec) {
+async function renderPoster(browser, outDir, durationSec, isComparison = false) {
   const framePath = path.join(outDir, "frame.png");
   const mp4Path = path.join(outDir, "preview.mp4");
   const seek = durationSec > 0 ? Math.min(durationSec / 3, 6) : 1;
   execFileSync("ffmpeg", ["-y", "-loglevel", "error", "-ss", String(seek), "-i", mp4Path, "-frames:v", "1", framePath]);
   const b64 = (await fs.readFile(framePath)).toString("base64");
-  const p = await browser.newPage({ viewport: VIEW, deviceScaleFactor: 1 });
+  const posterView = isComparison ? { width: 1440, height: 450 } : VIEW;
+  const label = isComparison ? `播放前后对比录屏 · ${durationSec || 1} 秒` : `播放录屏 · ${durationSec || 1} 秒`;
+  const p = await browser.newPage({ viewport: posterView, deviceScaleFactor: 1 });
   await p.setContent(
     `<body style="margin:0;background:url(data:image/png;base64,${b64}) center/cover;height:100vh;display:grid;place-items:center">
       <div style="position:absolute;inset:0;background:rgba(0,0,0,.26)"></div>
       <div style="position:relative;display:flex;align-items:center;gap:16px;padding:20px 32px 20px 24px;border-radius:999px;background:rgba(20,17,15,.82);color:#fff;font:600 28px -apple-system,'Segoe UI','Noto Sans CJK SC',sans-serif;box-shadow:0 12px 32px rgba(0,0,0,.4)">
         <svg width="42" height="42" viewBox="0 0 24 24"><circle cx="12" cy="12" r="12" fill="#fff"/><path d="M9.5 7.5v9l7-4.5z" fill="#111"/></svg>
-        播放录屏 · ${durationSec || 1} 秒
+        ${label}
       </div></body>`
   );
   await p.screenshot({ path: path.join(outDir, "poster.png") });
