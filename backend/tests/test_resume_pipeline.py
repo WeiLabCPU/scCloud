@@ -62,6 +62,39 @@ async def test_resume_cancelled_pipeline(sqlite_session, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_resume_without_body_persists_cleared_error_state(sqlite_session, monkeypatch):
+    _mk_pipeline(sqlite_session, "cancelled")
+    scheduled = []
+
+    async def fake_resume(pipeline_id):
+        scheduled.append(pipeline_id)
+
+    monkeypatch.setattr(executor, "resume_pipeline", fake_resume)
+
+    db = sqlite_session()
+    user = SimpleNamespace(role="admin", total_quota=0, used_quota=0)
+    background_tasks = BackgroundTasks()
+    result = await resume_pipeline_endpoint(
+        pipeline_id="11111111-1111-1111-1111-111111111111",
+        data=None,
+        background_tasks=background_tasks,
+        db=db,
+        user=user,
+    )
+    await background_tasks()
+    db.close()
+
+    persisted = sqlite_session().query(Pipeline).filter(
+        Pipeline.id == result["pipeline_id"]
+    ).first()
+    assert persisted.current_step is None
+    assert persisted.error_step is None
+    assert persisted.error_msg is None
+    assert scheduled == ["11111111-1111-1111-1111-111111111111"]
+    assert background_tasks.tasks[0].args == ("11111111-1111-1111-1111-111111111111",)
+
+
+@pytest.mark.asyncio
 async def test_resume_still_rejects_running_pipeline(sqlite_session):
     _mk_pipeline(sqlite_session, "running")
 

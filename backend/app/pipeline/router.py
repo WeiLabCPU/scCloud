@@ -325,8 +325,11 @@ async def resume_pipeline_endpoint(
             current_params[step] = step_params
         current_params["enabled_steps"] = enabled_steps
         pipeline.params = current_params
-        db.commit()
 
+    # 无论是否携带请求体，都要持久化清理后的失败状态；后台恢复使用独立 session。
+    db.commit()
+
+    if data:
         background_tasks.add_task(resume_pipeline, pipeline_id, enabled_steps)
     else:
         background_tasks.add_task(resume_pipeline, pipeline_id)
