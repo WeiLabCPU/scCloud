@@ -4,11 +4,12 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import json
 import sys
 import tempfile
 import unittest
-from io import BytesIO
+from io import BytesIO, StringIO
 from pathlib import Path
 from unittest.mock import patch
 
@@ -36,6 +37,14 @@ from pr_review_agent import (  # noqa: E402
 
 
 class PRReviewAgentTests(unittest.TestCase):
+    def setUp(self) -> None:
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        self._captured_stdout = StringIO()
+        self._captured_stderr = StringIO()
+        stack.enter_context(contextlib.redirect_stdout(self._captured_stdout))
+        stack.enter_context(contextlib.redirect_stderr(self._captured_stderr))
+
     def test_pr_review_test_file_protected_from_nightly_writes(self) -> None:
         self.assertFalse(is_allowed_write_path("tests/test_pr_review_agent.py"))
 
@@ -448,6 +457,7 @@ class PRReviewAgentTests(unittest.TestCase):
             self.assertIn("Tool inspection budget reached", last_msg["content"])
             self.assertTrue(result["dry_run"])
             self.assertGreater(result["review_length"], 0)
+            self.assertIn("Synthesized cleanly.", self._captured_stdout.getvalue())
 
     def test_blocking_findings_detection_and_main_exit_code(self) -> None:
         for sev in ("Major", "Critical", "Blocker"):
@@ -960,6 +970,27 @@ class PRReviewAgentTests(unittest.TestCase):
         )
         self.assertTrue(blocking_zh)
         self.assertTrue(has_blocking_findings(body_zh))
+
+
+class PRReviewTestSuiteSilenceTests(unittest.TestCase):
+    def test_pr_review_tests_emit_no_mock_review_stdout_or_stderr(self) -> None:
+        suite = unittest.TestSuite(
+            [
+                PRReviewAgentTests(
+                    "test_run_pr_review_synthesizes_final_comment_when_max_turns_exhausted"
+                ),
+                PRReviewAgentTests(
+                    "test_blocking_findings_detection_and_main_exit_code"
+                ),
+            ]
+        )
+        live_out = StringIO()
+        live_err = StringIO()
+        with contextlib.redirect_stdout(live_out), contextlib.redirect_stderr(live_err):
+            res = unittest.TextTestRunner(stream=StringIO(), verbosity=0).run(suite)
+        self.assertTrue(res.wasSuccessful())
+        self.assertEqual(live_out.getvalue(), "")
+        self.assertEqual(live_err.getvalue(), "")
 
 
 if __name__ == "__main__":

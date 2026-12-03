@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import subprocess
@@ -11,7 +12,7 @@ import tempfile
 import unittest
 import uuid
 from datetime import datetime, timedelta, timezone
-from io import BytesIO
+from io import BytesIO, StringIO
 from pathlib import Path
 from unittest.mock import patch
 
@@ -22,15 +23,18 @@ for extra in (ROOT / "scripts", ROOT / "tests"):
 
 from check_lessons_delta import compute_delta, parse_cursor_sha, write_github_outputs  # noqa: E402
 from nightly_lessons_agent import (  # noqa: E402
+    _build_lessons_diff,
     _build_prompts,
     _call_llm_turn,
     _extract_pr_numbers_from_log,
+    _format_review_step_summary,
     _rank_candidate_models,
     _resolve_openai_url,
     _select_preferred_model,
     _summarize_merged_pr,
     is_allowed_write_path,
     resolve_llm_config,
+    run_agent,
     update_lessons_cursor,
 )
 from test_static_contracts import check_lessons_text  # noqa: E402
@@ -64,6 +68,14 @@ def _init_temp_repo(tmp_dir: str) -> tuple[Path, str]:
 
 
 class NightlyLessonsTests(unittest.TestCase):
+    def setUp(self) -> None:
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        self._captured_stdout = StringIO()
+        self._captured_stderr = StringIO()
+        stack.enter_context(contextlib.redirect_stdout(self._captured_stdout))
+        stack.enter_context(contextlib.redirect_stderr(self._captured_stderr))
+
     def test_parse_cursor_sha_valid_and_invalid(self) -> None:
         valid = "<!-- reviewed-through: c4be212 (2026-11-30 15:10 +0800) -->\n# Title\n"
         self.assertEqual(parse_cursor_sha(valid), "c4be212")
@@ -519,6 +531,213 @@ class NightlyLessonsTests(unittest.TestCase):
         self.assertIn("严禁为凑数", sys_prompt)
         self.assertIn("PromotedLintsTest", usr_prompt)
         self.assertIn('[{"number": 120}]', usr_prompt)
+
+    def test_stage2_step_summary_renders_lessons_diff_and_escapes_fences(self) -> None:
+        self.assertEqual(_build_lessons_diff("same\n", "same\n"), "")
+
+        unchanged_md = _format_review_step_summary(
+            resolved_last="abc1111",
+            target_sha="def2222",
+            provider="openai",
+            model="gpt-6-luna",
+            source_env="LLM_API_KEY",
+            written_files=[],
+            dry_run=False,
+            final_summary="Nothing changed.",
+            before_lessons="same\n",
+            after_lessons="same\n",
+            env={},
+        )
+        self.assertIn("(no changes to `LESSONS.md`)", unchanged_md)
+
+        long_before = "line\n" * 100
+        long_after = long_before + "".join(f"+extra {i}\n" for i in range(100))
+        truncated_diff = _build_lessons_diff(long_before, long_after, max_chars=200)
+        self.assertTrue(truncated_diff.endswith("\n... [truncated]"))
+        self.assertLessEqual(len(truncated_diff), 200 + len("\n... [truncated]"))
+
+        before_fenced = (
+            "<!-- reviewed-through: abc1111 (2026-12-02 21:15 +0800) -->\n"
+            "## 活跃观察教训（Active Lessons）\n\n"
+            "- 暂无活跃观察项。\n"
+        )
+        after_fenced = (
+            "<!-- reviewed-through: def2222 (2026-12-03 15:00 +0800) -->\n"
+            "## 活跃观察教训（Active Lessons）\n\n"
+            "1. **Fenced example lesson**\n"
+            "   - 示例：\n"
+            "     ```r\n"
+            "     log2(mat@x + 1)\n"
+            "     ```\n"
+            "   - Seen 1× (2026-12-03)\n"
+        )
+        fenced_md = _format_review_step_summary(
+            resolved_last="abc1111",
+            target_sha="def2222",
+            provider="openai",
+            model="gpt-6-luna",
+            source_env="LLM_API_KEY",
+            written_files=["LESSONS.md"],
+            dry_run=False,
+            final_summary="Added fenced lesson.",
+            before_lessons=before_fenced,
+            after_lessons=after_fenced,
+            env={},
+        )
+        self.assertIn("#### `LESSONS.md` Changes", fenced_md)
+        self.assertIn("--- a/LESSONS.md", fenced_md)
+        self.assertIn("+++ b/LESSONS.md", fenced_md)
+        self.assertIn("+1. **Fenced example lesson**", fenced_md)
+        self.assertIn("````diff\n", fenced_md)
+        self.assertIn("\n````\n", fenced_md)
+
+        class _FakeResp(BytesIO):
+            def __enter__(self) -> "_FakeResp":
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                self.close()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, base_sha = _init_temp_repo(tmp)
+            initial_lessons = (
+                f"<!-- reviewed-through: {base_sha} (2026-11-30 15:00 +0800) -->\n"
+                "# 经验教训与防复发记录（Lessons Learned）\n\n"
+                "## 活跃观察教训（Active Lessons）\n\n"
+                "- 暂无活跃观察项。\n\n"
+                "## 已晋升至代码标准（Moved to the code standards）\n\n"
+                "- **Baseline rule**：guard.\n"
+            )
+            (repo / "LESSONS.md").write_text(initial_lessons, encoding="utf-8")
+            _git(repo, "add", "LESSONS.md")
+            _git(repo, "commit", "-m", f"docs(lessons): set cursor {base_sha}")
+
+            (repo / "app.py").write_text("print('updated')\n", encoding="utf-8")
+            _git(repo, "add", "app.py")
+            _git(repo, "commit", "-m", "feat(app): update output")
+            head_sha = _git(repo, "rev-parse", "--short=7", "HEAD")
+
+            updated_lessons_body = initial_lessons.replace(
+                "- 暂无活跃观察项。\n",
+                "1. **Test lesson**\n   - Seen 1× (2026-12-03)\n",
+            )
+            turn_1_payload = json.dumps(
+                {
+                    "choices": [
+                        {
+                            "message": {
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": [
+                                    {
+                                        "id": "call_write_lessons",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "write_allowed_file",
+                                            "arguments": json.dumps(
+                                                {
+                                                    "path": "LESSONS.md",
+                                                    "content": updated_lessons_body,
+                                                },
+                                                ensure_ascii=False,
+                                            ),
+                                        },
+                                    }
+                                ],
+                            }
+                        }
+                    ]
+                }
+            ).encode("utf-8")
+            turn_2_payload = json.dumps(
+                {
+                    "choices": [
+                        {
+                            "message": {
+                                "role": "assistant",
+                                "content": "Added test lesson.",
+                            }
+                        }
+                    ]
+                }
+            ).encode("utf-8")
+
+            responses = [turn_1_payload, turn_2_payload]
+
+            def _fake_urlopen(req: object, timeout: int = 240) -> _FakeResp:
+                return _FakeResp(responses.pop(0))
+
+            summary_file = Path(tmp) / "step_summary.md"
+            env_patch = {
+                "LLM_API_KEY": "sk-dummy-test-key",
+                "LLM_BASE_URL": "https://opencode.ai/zen/go/v1",
+                "LLM_MODEL": "gpt-6-luna",
+                "LLM_PROVIDER": "",
+                "GH_TOKEN": "",
+                "GITHUB_TOKEN": "",
+                "GITHUB_STEP_SUMMARY": str(summary_file),
+            }
+            with (
+                patch.dict("os.environ", env_patch, clear=False),
+                patch("urllib.request.urlopen", side_effect=_fake_urlopen),
+            ):
+                result = run_agent(
+                    repo,
+                    last_sha=base_sha,
+                    new_sha=head_sha,
+                    skip_checks=True,
+                )
+
+            self.assertEqual(result["written_files"], ["LESSONS.md"])
+            summary_text = summary_file.read_text(encoding="utf-8")
+            self.assertIn("#### `LESSONS.md` Changes", summary_text)
+            self.assertIn("--- a/LESSONS.md", summary_text)
+            self.assertIn("+++ b/LESSONS.md", summary_text)
+            self.assertIn("+1. **Test lesson**", summary_text)
+            self.assertIn(f"+<!-- reviewed-through: {head_sha}", summary_text)
+            self.assertIn("Added test lesson.", summary_text)
+            self.assertEqual(check_lessons_text((repo / "LESSONS.md").read_text(encoding="utf-8")), [])
+
+            # Cursor-only update (no tool calls)
+            (repo / "LESSONS.md").write_text(initial_lessons, encoding="utf-8")
+            cursor_summary_file = Path(tmp) / "cursor_step_summary.md"
+            cursor_only_payload = json.dumps(
+                {
+                    "choices": [
+                        {
+                            "message": {
+                                "role": "assistant",
+                                "content": "No new lessons.",
+                            }
+                        }
+                    ]
+                }
+            ).encode("utf-8")
+            cursor_responses = [cursor_only_payload]
+
+            def _fake_cursor_urlopen(req: object, timeout: int = 240) -> _FakeResp:
+                return _FakeResp(cursor_responses.pop(0))
+
+            cursor_env = {**env_patch, "GITHUB_STEP_SUMMARY": str(cursor_summary_file)}
+            with (
+                patch.dict("os.environ", cursor_env, clear=False),
+                patch("urllib.request.urlopen", side_effect=_fake_cursor_urlopen),
+            ):
+                cursor_result = run_agent(
+                    repo,
+                    last_sha=base_sha,
+                    new_sha=head_sha,
+                    skip_checks=True,
+                )
+
+            self.assertEqual(cursor_result["written_files"], [])
+            cursor_summary_text = cursor_summary_file.read_text(encoding="utf-8")
+            self.assertIn("['LESSONS.md (cursor only)']", cursor_summary_text)
+            self.assertIn("--- a/LESSONS.md", cursor_summary_text)
+            self.assertIn("+++ b/LESSONS.md", cursor_summary_text)
+            self.assertIn(f"-<!-- reviewed-through: {base_sha}", cursor_summary_text)
+            self.assertIn(f"+<!-- reviewed-through: {head_sha}", cursor_summary_text)
+            self.assertIn("No new lessons.", cursor_summary_text)
 
 
 if __name__ == "__main__":
