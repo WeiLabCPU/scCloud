@@ -182,7 +182,7 @@ sh ./start.sh --build        # 本地构建（一般用户不需要；无需 r-e
 - 先跑 `sh ./start.sh --doctor` 检查 Docker 代理、网络连通性和 `.env` 镜像地址。  
 - 终端设置了 `https_proxy` 但拉镜像仍超时，说明代理没配进 Docker daemon（见上方「Rootless Docker 与代理配置」）。  
 - 普通用户**不需要 `r-engine/r-library` 目录**，直接拉取预构建镜像即可；离线或直连较慢时，可从 [Release](https://github.com/WeiLabCPU/scCloud/releases) 下载 `sccloud-r-engine-image.tar.gz` 放入 `./data/` 后再跑 `sh ./start.sh`，脚本会在 `pull` 前自动预先导入 R 镜像并跳过远端拉取 `r-engine`（仅需拉取其余约 450 MB 轻量组件）。  
-- 旧版本已生成过 `.env`（含原 `ghcr.io/zyzhou-saffron/` 地址）的用户，`git pull` 后直接执行 `sh ./start.sh` 会自动迁移到 `ghcr.io/cangiolo/`。
+- 旧版本已生成过 `.env`（含原 `ghcr.io/zyzhou-saffron/` 或 `ghcr.io/cangiolo/` 地址）的用户，`git pull` 后直接执行 `sh ./start.sh` 会自动迁移到 `ghcr.io/weilabcpu/`。
 
 **分析一直失败 / 内存不足**  
 大数据集需要更大内存；可在 `.env` 中调整 `R_ENGINE_MEM_LIMIT`、`R_WORKER_MEM_LIMIT`（默认约 16g / 32g）后重启。

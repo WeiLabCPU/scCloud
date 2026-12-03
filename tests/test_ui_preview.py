@@ -1,0 +1,709 @@
+"""Contract and unit tests for the 3-stage PR UI preview pipeline."""
+
+from __future__ import annotations
+
+import base64
+import json
+import os
+import re
+import shutil
+import stat
+import subprocess
+import tempfile
+import threading
+import unittest
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+from urllib.parse import urlparse
+
+import yaml
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "ui-preview.yml"
+UI_PREVIEW_DIR = REPO_ROOT / ".github" / "ui-preview"
+PUBLISH_MJS = UI_PREVIEW_DIR / "publish.mjs"
+RECORD_MJS = UI_PREVIEW_DIR / "record.mjs"
+SEED_MJS = UI_PREVIEW_DIR / "seed.mjs"
+RUN_SH = UI_PREVIEW_DIR / "run.sh"
+
+
+def _run_node(script: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+    merged_env = os.environ.copy()
+    if env:
+        merged_env.update(env)
+    return subprocess.run(
+        ["node", "--input-type=module", "-e", script],
+        cwd=str(REPO_ROOT),
+        env=merged_env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+
+
+class UiPreviewWorkflowContractTest(unittest.TestCase):
+    def test_workflow_three_job_isolation_and_no_shell_interpolation(self) -> None:
+        raw_text = WORKFLOW_PATH.read_text(encoding="utf-8")
+        workflow = yaml.safe_load(raw_text)
+        triggers = workflow.get("on", workflow.get(True))
+        self.assertIn("pull_request_target", triggers)
+        self.assertIn("workflow_dispatch", triggers)
+        self.assertEqual(workflow.get("permissions"), {})
+        self.assertIn("noop-", str(workflow.get("concurrency", {}).get("group", "")))
+
+        jobs = workflow.get("jobs", {})
+        self.assertEqual(set(jobs.keys()), {"detect", "record", "publish"})
+
+        detect_steps = jobs["detect"]["steps"]
+        publish_steps = jobs["publish"]["steps"]
+        for job_name, steps in (("detect", detect_steps), ("publish", publish_steps)):
+            for step in steps:
+                uses = step.get("uses", "")
+                if uses.startswith("actions/checkout@"):
+                    with_cfg = step.get("with", {})
+                    self.assertIn(
+                        "default_branch",
+                        str(with_cfg.get("ref", "")),
+                        f"{job_name} checkout must pin trusted default_branch",
+                    )
+                    self.assertIs(
+                        with_cfg.get("persist-credentials"),
+                        False,
+                        f"{job_name} checkout must set persist-credentials: false",
+                    )
+
+        record_job = jobs["record"]
+        self.assertEqual(
+            record_job.get("permissions"),
+            {"contents": "read"},
+            "record job must hold ONLY contents: read (zero repo/PR write permissions)",
+        )
+        self.assertEqual(record_job.get("environment"), "ui-preview")
+        self.assertNotIn("toJSON(secrets)", raw_text)
+        record_checkouts = [s for s in record_job["steps"] if s.get("uses", "").startswith("actions/checkout@")]
+        self.assertEqual(len(record_checkouts), 2)
+        self.assertEqual(record_checkouts[0]["with"].get("path"), "harness")
+        self.assertIn("default_branch", str(record_checkouts[0]["with"].get("ref", "")))
+        self.assertIs(record_checkouts[0]["with"].get("persist-credentials"), False)
+        harness_sparse = str(record_checkouts[0]["with"].get("sparse-checkout", ""))
+        for required_sparse in (".github/ui-preview", "frontend", "nginx"):
+            self.assertIn(required_sparse, harness_sparse)
+        self.assertEqual(record_checkouts[1]["with"].get("path"), "pr")
+        self.assertEqual(record_checkouts[1]["with"].get("ref"), "${{ needs.detect.outputs.sha }}")
+        self.assertIs(record_checkouts[1]["with"].get("persist-credentials"), False)
+        self.assertIs(record_checkouts[1]["with"].get("allow-unsafe-pr-checkout"), True)
+
+        boot_step = next(
+            (s for s in record_job["steps"] if s.get("name") == "Boot 7-container PR stack & warm up real dataset"),
+            None,
+        )
+        self.assertIsNotNone(boot_step)
+        self.assertIn("BASE_SRC_DIR", boot_step.get("env", {}))
+
+        record_step = next(
+            (s for s in record_job["steps"] if s.get("name") == "Plan & record Playwright UI walkthrough"),
+            None,
+        )
+        self.assertIsNotNone(record_step)
+        self.assertEqual(record_step.get("env", {}).get("BASE_BEFORE_URL"), "http://127.0.0.1:18081")
+
+        # Untrusted PR metadata must NEVER be interpolated directly into run: scripts,
+        # and secrets.* inside record must ONLY be passed to trusted record.mjs (not run.sh).
+        for job_name, job_cfg in jobs.items():
+            for step in job_cfg.get("steps", []):
+                run_body = step.get("run", "")
+                if run_body:
+                    self.assertIsNone(
+                        re.search(r"\$\{\{\s*github\.event\.pull_request\.", run_body),
+                        f"unsafe pull_request interpolation inside {job_name} run script",
+                    )
+                if job_name == "record":
+                    env_vals = " ".join(str(v) for v in (step.get("env") or {}).values())
+                    if "secrets." in env_vals:
+                        self.assertEqual(
+                            run_body.strip(),
+                            "node harness/.github/ui-preview/record.mjs",
+                            "only trusted record.mjs may receive secrets in record job",
+                        )
+
+        install_step = next(
+            (s for s in record_job["steps"] if s.get("name") == "Install Playwright Chromium & ffmpeg"),
+            None,
+        )
+        self.assertIsNotNone(install_step)
+        install_lines = [line.strip() for line in install_step["run"].splitlines() if line.strip()]
+        self.assertIn("npx --prefix harness/.github/ui-preview playwright install ffmpeg", install_lines)
+        self.assertNotIn("--with-deps", install_step["run"])
+
+
+@unittest.skipUnless(shutil.which("node") is not None, "Node.js required for ui-preview JS helpers")
+class UiPreviewNodeHelpersTest(unittest.TestCase):
+    def test_publish_helpers_detect_and_xss_escape(self) -> None:
+        script = f"""
+import assert from "node:assert/strict";
+import {{
+  BEGIN_MARKER,
+  END_MARKER,
+  buildGitAuthEnv,
+  isPreviewableFile,
+  replacePreviewBlock,
+  renderPlayerHtml,
+  renderPrSection,
+}} from {json.dumps(PUBLISH_MJS.resolve().as_uri())};
+
+assert.equal(isPreviewableFile("frontend/src/app/dashboard/analysis/page.tsx"), true);
+assert.equal(isPreviewableFile("nginx/nginx.bridge.conf"), true);
+assert.equal(isPreviewableFile(".github/ui-preview/record.mjs"), true);
+assert.equal(isPreviewableFile("frontend/src/app/lib/foo.test.ts"), false);
+assert.equal(isPreviewableFile("docs/code-standards.md"), false);
+assert.equal(isPreviewableFile("backend/app/main.py"), false);
+
+const appended = replacePreviewBlock("PR 说明原文\\n", "内容A");
+assert.ok(appended.startsWith("PR 说明原文\\n\\n" + BEGIN_MARKER));
+assert.ok(appended.includes("内容A"));
+assert.ok(appended.endsWith(END_MARKER));
+
+const updated = replacePreviewBlock("前言\\n" + appended + "\\n尾部", "内容B");
+assert.ok(!updated.includes("内容A"));
+assert.ok(updated.includes("内容B"));
+assert.ok(updated.endsWith("尾部"));
+
+const html = renderPlayerHtml({{
+  repo: "WeiLabCPU/scCloud",
+  pr: 112,
+  sha: "abcdef123456",
+  manifest: {{
+    summary: "<script>alert(1)</script>",
+    errors: ["<img src=x onerror=alert(2)>"],
+    video: "preview.mp4",
+    poster: "poster.png",
+    scenes: [{{ title: "差异基因<b>场景</b>", shots: [{{ file: "01.png", caption: "测试<svg>" }}] }}],
+  }},
+}});
+assert.ok(html.includes('<p class="meta">commit abcdef1 · <a href="https://github.com/WeiLabCPU/scCloud/pull/112">返回 PR</a></p>'));
+assert.ok(!html.includes("alert(1)"));
+assert.ok(!html.includes("红线为鼠标轨迹"));
+assert.ok(html.includes('poster="poster.png"></video></figure>'));
+assert.ok(html.includes("&lt;img src=x onerror=alert(2)&gt;"));
+assert.ok(html.includes("差异基因&lt;b&gt;场景&lt;/b&gt; · 测试&lt;svg&gt;"));
+
+const mdFallback = renderPrSection({{
+  repo: "WeiLabCPU/scCloud",
+  pr: 112,
+  sha: "abcdef123456",
+  manifest: {{
+    summary: "只展示手动选定结果 ![exfil](https://evil.example/leak.png) <script>bad</script>",
+    mismatch: "none",
+    errors: ["ERR [click](https://bad.invalid) <img src=x>"],
+    video: "preview.mp4",
+    webp: "preview.webp",
+    poster: "poster.png",
+    durationSec: 12,
+    scenes: [{{ title: "差异基因", shots: [{{ file: "01.png", caption: "![shot](https://evil.example)" }}] }}],
+  }},
+  runURL: "https://github.com/WeiLabCPU/scCloud/actions/runs/1",
+  pagesBase: null,
+  pagesLive: false,
+}});
+assert.ok(mdFallback.includes("preview.webp?raw=true"));
+assert.ok(mdFallback.includes("preview.mp4?raw=true"));
+assert.ok(!mdFallback.includes("![exfil](https://"));
+assert.ok(!mdFallback.includes("<script>bad</script>"));
+assert.ok(!mdFallback.includes("· ![shot](https://"));
+assert.ok(!mdFallback.includes("<img src=x>"));
+assert.ok(mdFallback.includes("实跑/录制告警（1）"));
+
+const mdPages = renderPrSection({{
+  repo: "WeiLabCPU/scCloud",
+  pr: 112,
+  sha: "abcdef123456",
+  manifest: {{
+    summary: "MP4 播放器卡片",
+    video: "preview.mp4",
+    webp: "preview.webp",
+    poster: "poster.png",
+    durationSec: 58,
+    scenes: [],
+  }},
+  runURL: "https://github.com/WeiLabCPU/scCloud/actions/runs/1",
+  pagesBase: "https://weilabcpu.github.io/scCloud/",
+  pagesLive: false,
+}});
+assert.ok(mdPages.includes("[![播放录屏](https://github.com/WeiLabCPU/scCloud/blob/ui-previews/pr-112/abcdef1/poster.png?raw=true)](https://weilabcpu.github.io/scCloud/pr-112/abcdef1/)"));
+assert.ok(!mdPages.includes("preview.webp?raw=true"));
+
+const cmpManifest = {{
+  summary: "前后对比摘要",
+  comparison: true,
+  video: "preview.mp4",
+  webp: "preview.webp",
+  poster: "poster.png",
+  durationSec: 25,
+  scenes: [
+    {{
+      title: "差异基因",
+      shots: [
+        {{
+          file: "01-tab-after.png",
+          beforeFile: '01-tab-before"xss.png',
+          caption: "图例 | 切换 <script>alert(3)</script>",
+        }},
+        {{
+          file: "02-only-after.png",
+          caption: "仅 PR 新增页面",
+        }},
+      ],
+    }},
+  ],
+}};
+
+const cmpHtml = renderPlayerHtml({{
+  repo: "WeiLabCPU/scCloud",
+  pr: 112,
+  sha: "abcdef123456",
+  manifest: cmpManifest,
+}});
+assert.ok(cmpHtml.includes("max-width:1360px"));
+assert.ok(cmpHtml.includes('class="compare-grid"'));
+assert.ok(cmpHtml.includes("修改前（主干）"));
+assert.ok(cmpHtml.includes("修改后（当前 PR）"));
+assert.ok(cmpHtml.includes('src="01-tab-before&quot;xss.png"'));
+assert.ok(cmpHtml.includes('src="01-tab-after.png"'));
+assert.ok(!cmpHtml.includes("<script>alert(3)</script>"));
+assert.ok(cmpHtml.includes('src="02-only-after.png"'));
+
+const cmpMdPages = renderPrSection({{
+  repo: "WeiLabCPU/scCloud",
+  pr: 112,
+  sha: "abcdef123456",
+  manifest: cmpManifest,
+  runURL: "https://github.com/WeiLabCPU/scCloud/actions/runs/9",
+  pagesBase: "https://weilabcpu.github.io/scCloud/",
+  pagesLive: true,
+}});
+assert.ok(cmpMdPages.includes("前后状态对比截图（2 组）"));
+assert.ok(cmpMdPages.includes("[![播放前后对比录屏]"));
+assert.ok(cmpMdPages.includes("左：修改前主干 ｜ 右：修改后当前 PR"));
+assert.ok(cmpMdPages.includes("<table>"));
+assert.ok(cmpMdPages.includes("01-tab-before%22xss.png?raw=true"));
+assert.ok(cmpMdPages.includes("01-tab-after.png?raw=true"));
+assert.ok(!cmpMdPages.includes("<script>alert(3)</script>"));
+assert.ok(cmpMdPages.includes("02-only-after.png?raw=true"));
+
+const cmpMdNoVideo = renderPrSection({{
+  repo: "WeiLabCPU/scCloud",
+  pr: 112,
+  sha: "abcdef123456",
+  manifest: {{ comparison: true, scenes: cmpManifest.scenes }},
+  runURL: "",
+  pagesBase: null,
+  pagesLive: false,
+}});
+assert.ok(cmpMdNoVideo.includes("<table>"));
+assert.ok(cmpMdNoVideo.includes("01-tab-after.png?raw=true"));
+
+const gitEnv = buildGitAuthEnv("ghs_secret_tok", {{ PATH: "/usr/bin" }});
+assert.equal(gitEnv.GIT_TERMINAL_PROMPT, "0");
+assert.equal(gitEnv.GIT_CONFIG_COUNT, "1");
+assert.equal(gitEnv.GIT_CONFIG_KEY_0, "http.https://github.com/.extraheader");
+assert.ok(gitEnv.GIT_CONFIG_VALUE_0.startsWith("AUTHORIZATION: basic "));
+assert.ok(!gitEnv.GIT_CONFIG_VALUE_0.includes("ghs_secret_tok"));
+console.log("OK");
+"""
+        proc = _run_node(script)
+        self.assertEqual(proc.stdout.strip(), "OK")
+        publish_src = PUBLISH_MJS.read_text(encoding="utf-8")
+        self.assertNotIn("https://x-access-token:", publish_src)
+
+    def test_seed_default_params_and_group_selection(self) -> None:
+        script = f"""
+import assert from "node:assert/strict";
+import {{ chooseDefaultGroupColumn, buildDefaultPipelineParams }} from {json.dumps(SEED_MJS.resolve().as_uri())};
+
+assert.equal(chooseDefaultGroupColumn(["nCount_RNA", "percent.mt", "orig.ident", "Sample"]), "Sample");
+assert.equal(chooseDefaultGroupColumn(["nCount_RNA", "CellType"]), "CellType");
+assert.equal(chooseDefaultGroupColumn([]), "Sample");
+
+const p = buildDefaultPipelineParams({{ rdsFilePath: "/data/projects/demo.rds", groupBy: "Sample" }});
+assert.equal(p.qc.rds_file_path, "/data/projects/demo.rds");
+assert.equal(p.reduce.group_by, "Sample");
+assert.deepEqual(p.enabled_steps, ["markers"]);
+console.log("OK");
+"""
+        proc = _run_node(script)
+        self.assertEqual(proc.stdout.strip(), "OK")
+
+    def test_record_llm_client_protocol_headers_sse_and_leak_guard(self) -> None:
+        captured: list[dict] = []
+
+        class MockLlmHandler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                if urlparse(self.path).path.endswith("/models"):
+                    captured.append({"method": "GET", "path": self.path, "headers": dict(self.headers)})
+                    payload = json.dumps({"data": [{"id": "minimax-m2.7"}, {"id": "gpt-6-luna"}]}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(payload)
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length).decode("utf-8"))
+                captured.append({"method": "POST", "path": self.path, "headers": dict(self.headers), "body": body})
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                chunks = [
+                    'data: {"choices":[{"delta":{"reasoning_content":"thinking..."}}]}\n\n',
+                    'data: {"choices":[{"delta":{"content":"```json\\n{\\"ui_change\\":true,"}}]}\n\n',
+                    'data: {"choices":[{"delta":{"content":"\\"summary\\":\\"验证完成\\",\\"scenes\\":[]}\\n```"}}]}\n\n',
+                    "data: [DONE]\n\n",
+                ]
+                for chunk in chunks:
+                    self.wfile.write(chunk.encode("utf-8"))
+
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+        server = HTTPServer(("127.0.0.1", 0), MockLlmHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            base_url = f"http://127.0.0.1:{server.server_port}/zen/go/v1"
+            secret = "sk-test-secret-9876543210-zyx"
+            b64_secret = base64.b64encode(secret.encode("utf-8")).decode("utf-8")
+            script = f"""
+import assert from "node:assert/strict";
+import {{
+  callLlmJson,
+  buildSecretNeedles,
+  isAllowedBrowserUrl,
+  scanTextForSecrets,
+  resolveLlmConfig,
+}} from {json.dumps(RECORD_MJS.resolve().as_uri())};
+
+assert.equal(isAllowedBrowserUrl("http://127.0.0.1:18080/api/health"), true);
+assert.equal(isAllowedBrowserUrl("ws://localhost:18080/ws"), true);
+assert.equal(isAllowedBrowserUrl("data:image/png;base64,AAAA"), true);
+assert.equal(isAllowedBrowserUrl("blob:http://127.0.0.1:18080/123"), true);
+assert.equal(isAllowedBrowserUrl("https://evil.example/exfil"), false);
+assert.equal(isAllowedBrowserUrl("https://fonts.googleapis.com/css2"), false);
+
+const cfg = resolveLlmConfig({{ LLM_API_KEY: {json.dumps(secret)}, LLM_BASE_URL: {json.dumps(base_url)} }});
+assert.equal(cfg.baseUrl, {json.dumps(base_url)});
+
+const result = await callLlmJson([{{ role: "user", content: "plan" }}], {{ config: cfg, sessionId: "sess-uuid-001" }});
+assert.equal(result.ui_change, true);
+assert.equal(result.summary, "验证完成");
+
+const needles = buildSecretNeedles({{
+  secretsEnv: JSON.stringify({{ LLM_API_KEY: {json.dumps(secret)}, SHORT: "abc" }}),
+  apiKey: {json.dumps(secret)},
+  auth: {{ access_token: "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.fake-token-payload" }},
+}});
+assert.ok(scanTextForSecrets("rendered body without secrets", needles).length === 0);
+assert.ok(scanTextForSecrets("leaked slice: " + {json.dumps(secret[:12])}, needles).length > 0);
+assert.ok(scanTextForSecrets("leaked b64: " + {json.dumps(b64_secret)}, needles).length > 0);
+assert.ok(scanTextForSecrets("leaked jwt: eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9", needles).length > 0);
+console.log("OK");
+"""
+            proc = _run_node(script)
+            self.assertEqual(proc.stdout.strip(), "OK")
+        finally:
+            server.shutdown()
+            server.server_close()
+
+        posts = [c for c in captured if c["method"] == "POST"]
+        self.assertEqual(len(posts), 1)
+        post = posts[0]
+        lower_headers = {k.lower(): v for k, v in post["headers"].items()}
+        self.assertEqual(lower_headers.get("x-opencode-session"), "sess-uuid-001")
+        self.assertEqual(lower_headers.get("x-session-id"), "sess-uuid-001")
+        self.assertEqual(lower_headers.get("authorization"), "Bearer sk-test-secret-9876543210-zyx")
+        self.assertEqual(post["body"].get("model"), "gpt-6-luna")
+        self.assertIs(post["body"].get("stream"), True)
+        self.assertNotIn("temperature", post["body"])
+
+    def test_extract_code_context_hunks_and_component_imports(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ui-preview-ctx-") as tmp:
+            root = Path(tmp)
+            comp_dir = root / "frontend" / "src" / "app" / "components"
+            comp_dir.mkdir(parents=True)
+
+            rv_lines = [
+                'import MultiSelectDropdown from "./MultiSelectDropdown";',
+                'import UnusedHelper from "./UnusedHelper";',
+                "",
+                "export function ResultViewer({ activeTab }: { activeTab: number }) {",
+            ]
+            while len(rv_lines) < 200:
+                rv_lines.append(f"// filler {len(rv_lines) + 1}")
+            rv_lines.append('const UNRELATED_EARLY_MARKER = "early-noise-marker";')
+            while len(rv_lines) < 1819:
+                rv_lines.append(f"// padding {len(rv_lines) + 1}")
+            rv_lines.append("  {activeTab === 3 && (")
+            while len(rv_lines) < 1851:
+                rv_lines.append(f"// tab3 filler {len(rv_lines) + 1}")
+            rv_lines.extend([
+                '    <MultiSelectDropdown label="Cluster 1" options={[]} selected={[]} />',
+                '    <button type="button">进行分组差异分析</button>',
+                "  )}",
+                "}",
+            ])
+            while len(rv_lines) < 2200:
+                rv_lines.append(f"// tail {len(rv_lines) + 1}")
+            (comp_dir / "ResultViewer.tsx").write_text("\n".join(rv_lines), encoding="utf-8")
+
+            ms_lines = [
+                "export default function MultiSelectDropdown() {",
+                '  return <button type="button">请选择分组</button>;',
+                "}",
+            ] + [f"// extra line {i}" for i in range(160)]
+            (comp_dir / "MultiSelectDropdown.tsx").write_text("\n".join(ms_lines), encoding="utf-8")
+            (comp_dir / "UnusedHelper.tsx").write_text('export const UNUSED = "should-not-inline";\n', encoding="utf-8")
+
+            diff_text = "\n".join([
+                "diff --git a/frontend/src/app/components/ResultViewer.tsx b/frontend/src/app/components/ResultViewer.tsx",
+                "--- a/frontend/src/app/components/ResultViewer.tsx",
+                "+++ b/frontend/src/app/components/ResultViewer.tsx",
+                "@@ -1850,4 +1850,6 @@",
+                '+    <MultiSelectDropdown label="Cluster 1" options={[]} selected={[]} />',
+            ])
+
+            script = f"""
+import assert from "node:assert/strict";
+import {{ extractCodeContext, outlineInPage }} from {json.dumps(RECORD_MJS.resolve().as_uri())};
+
+const mkEl = (tagName, {{ childNodes = [], children = [] }} = {{}}) => ({{
+  tagName,
+  id: "",
+  classList: [],
+  attributes: [],
+  childNodes,
+  children,
+  scrollHeight: 36,
+  clientHeight: 36,
+  hasAttribute: () => false,
+  getAttribute: () => null,
+  getBoundingClientRect: () => ({{ width: 180, height: 36, top: 20, bottom: 56 }}),
+}});
+const stepLabel = mkEl("DIV", {{
+  childNodes: [
+    {{ nodeType: 3, textContent: "4" }},
+    {{ nodeType: 3, textContent: ". " }},
+    {{ nodeType: 3, textContent: "差异基因" }},
+  ],
+}});
+const stepButton = mkEl("BUTTON", {{ children: [stepLabel] }});
+const body = mkEl("BODY", {{ children: [stepButton] }});
+const prevWindow = globalThis.window;
+const prevDocument = globalThis.document;
+globalThis.window = {{
+  innerHeight: 800,
+  getComputedStyle: () => ({{ visibility: "visible", display: "block", opacity: "1", overflowY: "visible" }}),
+}};
+globalThis.document = {{ body }};
+let outline = "";
+try {{
+  outline = outlineInPage();
+}} finally {{
+  if (prevWindow === undefined) delete globalThis.window;
+  else globalThis.window = prevWindow;
+  if (prevDocument === undefined) delete globalThis.document;
+  else globalThis.document = prevDocument;
+}}
+assert.ok(outline.includes('div "4. 差异基因"'), `unexpected outline: ${{outline}}`);
+assert.ok(!outline.includes("4 . 差异基因"), "outline inserted space between adjacent text nodes");
+
+const ctx = await extractCodeContext({json.dumps(diff_text)}, {json.dumps(str(root))});
+assert.ok(ctx.includes("进行分组差异分析"), "missing hunk body");
+assert.ok(ctx.includes("activeTab === 3"), "missing tab anchor within 220 lines above hunk");
+assert.ok(ctx.includes("MultiSelectDropdown.tsx (imported by frontend/src/app/components/ResultViewer.tsx)"), "missing imported component");
+assert.ok(ctx.includes("请选择分组"), "missing imported component DOM control");
+assert.ok(ctx.includes("more lines"), "imported component should be capped at 140 lines");
+assert.ok(!ctx.includes("extra line 150"), "imported component exceeded 140-line cap");
+assert.ok(!ctx.includes("early-noise-marker"), "unrelated early file lines leaked into hunk context");
+assert.ok(!ctx.includes("should-not-inline"), "unreferenced import should not be inlined");
+console.log("OK");
+"""
+            proc = _run_node(script)
+            self.assertEqual(proc.stdout.strip(), "OK")
+
+    def test_repair_prompt_and_merge_preserves_trailing_shots(self) -> None:
+        script = f"""
+import assert from "node:assert/strict";
+import {{ GUIDE, buildRepairPrompt, mergeRepairedSteps }} from {json.dumps(RECORD_MJS.resolve().as_uri())};
+
+assert.ok(GUIDE.includes("never what the result is or should be"), "GUIDE missing neutral caption rule");
+assert.ok(!GUIDE.includes("changes verified"), "GUIDE should not encourage claiming changes are verified");
+
+const remaining = [
+  {{ do: "click", target: "input[type=checkbox]" }},
+  {{ do: "click", target: "button", text: "生成表达特征图" }},
+  {{ do: "shot", name: "single-cluster-generated", caption: "单簇生成结果" }},
+];
+const prompt = buildRepairPrompt({{
+  sceneTitle: "单簇特征图",
+  errorMessage: "nothing visible matches input[type=checkbox]",
+  remainingSteps: remaining,
+  currentOutline: 'button "Cluster 0"',
+}});
+assert.ok(prompt.includes("single-cluster-generated"), "repair prompt omitted remaining shot");
+assert.ok(prompt.includes("nothing visible matches input[type=checkbox]"), "repair prompt omitted errorMessage");
+assert.ok(prompt.includes("never claiming the outcome"), "repair prompt omitted neutral caption reminder");
+
+const executed = [{{ do: "click", target: "button", text: "差异基因" }}];
+const remainingAfterFailed = remaining.slice(1);
+const actionOnlyFix = [
+  {{ do: "click", target: "button", text: "Cluster 0" }},
+  {{ do: "click", target: "button", text: "生成表达特征图" }},
+];
+const mergedPreserved = mergeRepairedSteps(executed, remainingAfterFailed, actionOnlyFix);
+assert.deepEqual(
+  mergedPreserved.map((s) => s.name || s.text),
+  ["差异基因", "Cluster 0", "生成表达特征图", "single-cluster-generated"]
+);
+
+const fullFixWithShot = [
+  {{ do: "click", target: "button", text: "Cluster 0" }},
+  {{ do: "shot", name: "custom-shot", caption: "自定义截图" }},
+];
+const mergedNoDup = mergeRepairedSteps(executed, remainingAfterFailed, fullFixWithShot);
+assert.equal(mergedNoDup.filter((s) => s.do === "shot").length, 1);
+assert.equal(mergedNoDup[2].name, "custom-shot");
+console.log("OK");
+"""
+        proc = _run_node(script)
+        self.assertEqual(proc.stdout.strip(), "OK")
+
+    def test_before_after_probe_pairing_and_ffmpeg_args(self) -> None:
+        class MockGatewayHandler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                if self.path == "/":
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(b"ok")
+                else:
+                    self.send_response(500)
+                    self.end_headers()
+
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+        class FailGatewayHandler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                self.send_response(503)
+                self.end_headers()
+
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+        ok_srv = HTTPServer(("127.0.0.1", 0), MockGatewayHandler)
+        bad_srv = HTTPServer(("127.0.0.1", 0), FailGatewayHandler)
+        t1 = threading.Thread(target=ok_srv.serve_forever, daemon=True)
+        t2 = threading.Thread(target=bad_srv.serve_forever, daemon=True)
+        t1.start()
+        t2.start()
+        try:
+            ok_url = f"http://127.0.0.1:{ok_srv.server_port}/"
+            bad_url = f"http://127.0.0.1:{bad_srv.server_port}"
+            script = f"""
+import assert from "node:assert/strict";
+import {{
+  probeBeforeBaseUrl,
+  buildSideBySideFfmpegArgs,
+  pairBeforeAfterShots,
+  stripShotKeys,
+}} from {json.dumps(RECORD_MJS.resolve().as_uri())};
+
+assert.equal(await probeBeforeBaseUrl({json.dumps(ok_url)}, "http://127.0.0.1:18080"), {json.dumps(ok_url.rstrip('/'))});
+assert.equal(await probeBeforeBaseUrl({json.dumps(ok_url)}, {json.dumps(ok_url.rstrip('/'))}), "");
+assert.equal(await probeBeforeBaseUrl("https://evil.example/app", "http://127.0.0.1:18080"), "");
+assert.equal(await probeBeforeBaseUrl({json.dumps(bad_url)}, "http://127.0.0.1:18080"), "");
+assert.equal(await probeBeforeBaseUrl("http://127.0.0.1:1", "http://127.0.0.1:18080"), "");
+
+const args = buildSideBySideFfmpegArgs({{
+  beforeVideoPath: "/tmp/before.webm",
+  beforeLeadSec: 1.25,
+  afterVideoPath: "/tmp/after.webm",
+  afterLeadSec: 2.5,
+  outMp4Path: "/tmp/preview.mp4",
+}});
+const idxBefore = args.indexOf("/tmp/before.webm");
+const idxAfter = args.indexOf("/tmp/after.webm");
+assert.ok(idxBefore > 0 && idxAfter > idxBefore, "beforeVideoPath must be input #0 (left) before afterVideoPath");
+assert.equal(args[args.indexOf("-ss") + 1], "1.25");
+assert.equal(args[idxAfter - 2], "2.50");
+const fc = args[args.indexOf("-filter_complex") + 1];
+assert.ok(fc.includes("scale=958:600"));
+assert.ok(fc.includes("pad=962:600"));
+assert.ok(fc.includes("hstack=inputs=2:shortest=0"));
+assert.ok(fc.includes("format=yuv420p"));
+
+const paired = pairBeforeAfterShots(
+  [
+    {{
+      title: "场景一",
+      shots: [
+        {{ shotKey: "0:0", file: "01-after.png", caption: "步骤A" }},
+        {{ shotKey: "0:1", file: "02-after.png", caption: "仅PR" }},
+      ],
+    }},
+  ],
+  [
+    {{
+      title: "场景一",
+      shots: [
+        {{ shotKey: "0:0", file: "01-before.png", caption: "步骤A" }},
+      ],
+    }},
+  ]
+);
+assert.equal(paired[0].shots[0].beforeFile, "01-before.png");
+assert.equal("shotKey" in paired[0].shots[0], false);
+assert.equal("beforeFile" in paired[0].shots[1], false);
+
+const stripped = stripShotKeys([{{ title: "T", shots: [{{ shotKey: "0:0", file: "a.png" }}] }}]);
+assert.equal("shotKey" in stripped[0].shots[0], false);
+console.log("OK");
+"""
+            proc = _run_node(script)
+            self.assertEqual(proc.stdout.strip(), "OK")
+        finally:
+            ok_srv.shutdown()
+            ok_srv.server_close()
+            bad_srv.shutdown()
+            bad_srv.server_close()
+
+
+class UiPreviewRunScriptTest(unittest.TestCase):
+    def test_run_sh_syntax_and_shared_host_refusal(self) -> None:
+        syntax = subprocess.run(["sh", "-n", str(RUN_SH)], capture_output=True, text=True)
+        self.assertEqual(syntax.returncode, 0, syntax.stderr)
+        run_src = RUN_SH.read_text(encoding="utf-8")
+        self.assertIn("http://frontend-base:3000", run_src)
+        self.assertIn("nginx.base.conf", run_src)
+        self.assertIn("docker-compose.before.yml", run_src)
+        self.assertIn("up -d --no-deps frontend-base web-base", run_src)
+
+        with tempfile.TemporaryDirectory(prefix="ui-preview-mock-") as tmp:
+            bin_dir = Path(tmp) / "bin"
+            bin_dir.mkdir()
+            mock_docker = bin_dir / "docker"
+            mock_docker.write_text("#!/bin/sh\necho 'sccloud-web'\n", encoding="utf-8")
+            mock_docker.chmod(mock_docker.stat().st_mode | stat.S_IEXEC)
+
+            env = os.environ.copy()
+            env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+            env["GITHUB_ACTIONS"] = "false"
+            env["ALLOW_SHARED_HOST"] = "0"
+            proc = subprocess.run(["sh", str(RUN_SH)], env=env, capture_output=True, text=True)
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("sccloud-*", proc.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -191,13 +191,13 @@ fi
 if [ "${1:-}" = "load" ]; then
   cat >/dev/null
   if [ -n "${MOCK_DYNAMIC_IMAGES_FILE:-}" ]; then
-    printf '%s\n' "${MOCK_LOAD_TAG:-ghcr.io/cangiolo/sccloud-r-engine:latest}" >> "$MOCK_DYNAMIC_IMAGES_FILE"
+    printf '%s\n' "${MOCK_LOAD_TAG:-ghcr.io/weilabcpu/sccloud-r-engine:latest}" >> "$MOCK_DYNAMIC_IMAGES_FILE"
   fi
   exit 0
 fi
 
 if [ "${1:-}" = "images" ]; then
-  printf '%s\n' "${MOCK_LOAD_TAG:-ghcr.io/cangiolo/sccloud-r-engine:latest}"
+  printf '%s\n' "${MOCK_LOAD_TAG:-ghcr.io/weilabcpu/sccloud-r-engine:latest}"
   exit 0
 fi
 
@@ -408,7 +408,7 @@ EOF
   printf '%s' "$sb"
 }
 
-ALL_SIX_IMAGES="ghcr.io/cangiolo/sccloud-frontend:latest ghcr.io/cangiolo/sccloud-backend:latest ghcr.io/cangiolo/sccloud-r-engine:latest nginx:alpine@sha256:db35bfc6b2951e7f8a72db5db120288c127ffaeeb4a6d4b95a26fead017d5913 mariadb:11@sha256:2439dcd7d14010ecd1ff7a4e1c5abe8e208c34fe35290744deeeaac3569043c3 redis:7-alpine@sha256:ff02b58f971e7d7d156a1267e283fcbbeee91773b6aa36c49dac28ecfe28eadf"
+ALL_SIX_IMAGES="ghcr.io/weilabcpu/sccloud-frontend:latest ghcr.io/weilabcpu/sccloud-backend:latest ghcr.io/weilabcpu/sccloud-r-engine:latest nginx:alpine@sha256:db35bfc6b2951e7f8a72db5db120288c127ffaeeb4a6d4b95a26fead017d5913 mariadb:11@sha256:2439dcd7d14010ecd1ff7a4e1c5abe8e208c34fe35290744deeeaac3569043c3 redis:7-alpine@sha256:ff02b58f971e7d7d156a1267e283fcbbeee91773b6aa36c49dac28ecfe28eadf"
 
 echo "Running scCloud start.sh / sccloud-ops.sh unit tests..."
 
@@ -567,7 +567,7 @@ out=$(
   cd "$sb" && \
   env PATH="$sb/fake-bin:$PATH" HOME="$sb/home" \
     MOCK_DOCKER_LOG="$dlog" \
-    MOCK_LOCAL_IMAGES="ghcr.io/cangiolo/sccloud-r-engine:latest" \
+    MOCK_LOCAL_IMAGES="ghcr.io/weilabcpu/sccloud-r-engine:latest" \
     sh ./start.sh --build 2>&1
 )
 rc=$?
@@ -586,8 +586,8 @@ cat > "$sb/.env" <<'EOF'
 WEB_PORT=8091
 WEB_BIND_ADDRESS=127.0.0.1
 FRONTEND_IMAGE=ghcr.io/zyzhou-saffron/sccloud-frontend:latest
-BACKEND_IMAGE=ghcr.io/zyzhou-saffron/sccloud-backend:latest
-R_ENGINE_IMAGE=ghcr.io/zyzhou-saffron/sccloud-r-engine:latest
+BACKEND_IMAGE=ghcr.io/cangiolo/sccloud-backend:latest
+R_ENGINE_IMAGE=ghcr.io/cangiolo/sccloud-r-engine:latest
 EOF
 chmod 600 "$sb/.env"
 out=$(
@@ -599,9 +599,9 @@ out=$(
 rc=$?
 ok_u9=1
 [ "$rc" -eq 0 ] || { fail "U9" "expected exit 0, got $rc"; ok_u9=0; }
-grep -q '^FRONTEND_IMAGE=ghcr.io/cangiolo/sccloud-frontend:latest$' "$sb/.env" || { fail "U9" "FRONTEND_IMAGE not migrated"; ok_u9=0; }
-grep -q '^BACKEND_IMAGE=ghcr.io/cangiolo/sccloud-backend:latest$' "$sb/.env" || { fail "U9" "BACKEND_IMAGE not migrated"; ok_u9=0; }
-grep -q '^R_ENGINE_IMAGE=ghcr.io/cangiolo/sccloud-r-engine:latest$' "$sb/.env" || { fail "U9" "R_ENGINE_IMAGE not migrated"; ok_u9=0; }
+grep -q '^FRONTEND_IMAGE=ghcr.io/weilabcpu/sccloud-frontend:latest$' "$sb/.env" || { fail "U9" "FRONTEND_IMAGE not migrated"; ok_u9=0; }
+grep -q '^BACKEND_IMAGE=ghcr.io/weilabcpu/sccloud-backend:latest$' "$sb/.env" || { fail "U9" "BACKEND_IMAGE not migrated"; ok_u9=0; }
+grep -q '^R_ENGINE_IMAGE=ghcr.io/weilabcpu/sccloud-r-engine:latest$' "$sb/.env" || { fail "U9" "R_ENGINE_IMAGE not migrated"; ok_u9=0; }
 # shellcheck disable=SC2012
 env_perm=$(ls -l "$sb/.env" | awk '{print $1}')
 case "$env_perm" in
@@ -609,7 +609,7 @@ case "$env_perm" in
   *) fail "U9" ".env perm degraded to $env_perm"; ok_u9=0 ;;
 esac
 assert_not_contains "U9" "$out" "当前绑定 0.0.0.0" || ok_u9=0
-[ "$ok_u9" = "1" ] && pass "U9: 旧 .env 自动迁移为 ghcr.io/cangiolo/* 且保持 600 权限"
+[ "$ok_u9" = "1" ] && pass "U9: 旧 .env（zyzhou-saffron / cangiolo）自动迁移为 ghcr.io/weilabcpu/* 且保持 600 权限"
 
 # ---------------- U10: 二次运行不漂移自家占用端口 ----------------
 sb=$(setup_sandbox u10)
@@ -1077,7 +1077,7 @@ dlog="$sb/docker.log"
 dyn_imgs="$sb/dyn_images"
 mkdir -p "$sb/data"
 printf 'dummy-tar' | gzip > "$sb/data/sccloud-r-engine-image.tar.gz"
-light_five="ghcr.io/cangiolo/sccloud-frontend:latest ghcr.io/cangiolo/sccloud-backend:latest nginx:alpine@sha256:db35bfc6b2951e7f8a72db5db120288c127ffaeeb4a6d4b95a26fead017d5913 mariadb:11@sha256:2439dcd7d14010ecd1ff7a4e1c5abe8e208c34fe35290744deeeaac3569043c3 redis:7-alpine@sha256:ff02b58f971e7d7d156a1267e283fcbbeee91773b6aa36c49dac28ecfe28eadf"
+light_five="ghcr.io/weilabcpu/sccloud-frontend:latest ghcr.io/weilabcpu/sccloud-backend:latest nginx:alpine@sha256:db35bfc6b2951e7f8a72db5db120288c127ffaeeb4a6d4b95a26fead017d5913 mariadb:11@sha256:2439dcd7d14010ecd1ff7a4e1c5abe8e208c34fe35290744deeeaac3569043c3 redis:7-alpine@sha256:ff02b58f971e7d7d156a1267e283fcbbeee91773b6aa36c49dac28ecfe28eadf"
 out=$(
   cd "$sb" && \
   env PATH="$sb/fake-bin:$PATH" HOME="$sb/home" \

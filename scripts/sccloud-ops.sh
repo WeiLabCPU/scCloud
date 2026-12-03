@@ -159,7 +159,8 @@ projects_data_dir_has_data() {
 
 pick_volume_helper_image() {
   for cand in \
-    "${BACKEND_IMAGE:-ghcr.io/cangiolo/sccloud-backend:latest}" \
+    "${BACKEND_IMAGE:-ghcr.io/weilabcpu/sccloud-backend:latest}" \
+    "ghcr.io/weilabcpu/sccloud-backend:latest" \
     "ghcr.io/cangiolo/sccloud-backend:latest" \
     "${REDIS_IMAGE:-redis:7-alpine@sha256:ff02b58f971e7d7d156a1267e283fcbbeee91773b6aa36c49dac28ecfe28eadf}" \
     "${NGINX_IMAGE:-nginx:alpine@sha256:db35bfc6b2951e7f8a72db5db120288c127ffaeeb4a6d4b95a26fead017d5913}" \

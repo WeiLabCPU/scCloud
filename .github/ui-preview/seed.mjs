@@ -1,0 +1,306 @@
+// Seeds the isolated scCloud preview stack with realistic accounts, a real
+// built-in Seurat dataset (demo_subset.rds), and a completed end-to-end
+// Phase 1 + markers analysis pipeline so UI views render authentic data.
+import fs from "node:fs/promises";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const log = (...a) => console.log("[ui-preview:seed]", ...a);
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+const METADATA_EXCLUDE = new Set([
+  "nCount_RNA",
+  "nFeature_RNA",
+  "percent.mt",
+  "n_genes",
+  "n_counts",
+  "barcode",
+]);
+
+export function chooseDefaultGroupColumn(metadataColumns = []) {
+  const candidates = metadataColumns.filter(
+    (c) => !METADATA_EXCLUDE.has(c) && !c.startsWith("n_") && !c.startsWith("percent.")
+  );
+  if (candidates.includes("Sample")) return "Sample";
+  return candidates[0] || "Sample";
+}
+
+export function buildDefaultPipelineParams({ rdsFilePath, groupBy = "Sample" }) {
+  return {
+    qc: {
+      rds_file_path: rdsFilePath,
+      max_mt_ratio: 20,
+      min_features: 200,
+      max_features: 5000,
+      umi_min_pct: 0,
+      umi_max_pct: 1,
+      plot_format: "png",
+    },
+    normalize: { plot_format: "png" },
+    reduce: { method: "umap", n_pcs: 30, group_by: groupBy, plot_format: "png" },
+    cluster: { method: "harmony", resolution: 0.5, n_dims: 30, group_by: groupBy, plot_format: "png" },
+    annotate: {
+      anno_type: "自动注释",
+      group_by: groupBy,
+      species: "Human",
+      tissue: "Blood",
+      plot_format: "png",
+    },
+    markers: {
+      cluster: "All",
+      min_pct: 0.1,
+      logfc_threshold: 0.25,
+      p_val_adj: 0.05,
+      test_use: "wilcox",
+      only_pos: true,
+      ntop: 5,
+      plot_format: "png",
+    },
+    enabled_steps: ["markers"],
+  };
+}
+
+async function apiJson(baseUrl, apiPath, init = {}) {
+  const res = await fetch(`${baseUrl}${apiPath}`, init);
+  const text = await res.text();
+  let json = null;
+  try {
+    json = text ? JSON.parse(text) : null;
+  } catch {
+    json = null;
+  }
+  if (!res.ok) {
+    const err = new Error(`${init.method || "GET"} ${apiPath} -> ${res.status}: ${text.slice(0, 300)}`);
+    err.status = res.status;
+    throw err;
+  }
+  return json;
+}
+
+async function readBootstrapAdminPassword(workDir) {
+  if (process.env.PREVIEW_ADMIN_PASSWORD) {
+    return process.env.PREVIEW_ADMIN_PASSWORD;
+  }
+  const secretPath = path.join(workDir, "secrets", "bootstrap-admin-password");
+  try {
+    const val = (await fs.readFile(secretPath, "utf8")).trim();
+    if (val) return val;
+  } catch {
+    // Fall back to default bootstrap password.
+  }
+  return "admin123";
+}
+
+async function pollPipeline(baseUrl, headers, pipelineId, targetStatuses, timeoutMs = 300000) {
+  const deadline = Date.now() + timeoutMs;
+  let lastStatus = "";
+  let lastStep = "";
+  while (Date.now() < deadline) {
+    const p = await apiJson(baseUrl, `/api/pipeline/${pipelineId}`, { headers });
+    if (p.status !== lastStatus || p.current_step !== lastStep) {
+      log(`pipeline ${pipelineId}: status=${p.status} step=${p.current_step || "-"}`);
+      lastStatus = p.status;
+      lastStep = p.current_step;
+    }
+    if (targetStatuses.includes(p.status)) {
+      return p;
+    }
+    if (p.status === "failed" || p.status === "cancelled") {
+      return p;
+    }
+    await sleep(2000);
+  }
+  throw new Error(`pipeline ${pipelineId} timed out waiting for ${targetStatuses.join("/")}`);
+}
+
+export async function seedMain() {
+  const baseUrl = (process.env.BASE_URL || "http://127.0.0.1:18080").replace(/\/$/, "");
+  const workDir = process.env.WORK_DIR || process.cwd();
+  const stateFile = path.resolve(process.env.SEED_STATE_FILE || path.join(workDir, "seed-state.json"));
+  const adminUser = process.env.PREVIEW_ADMIN_USER || "admin";
+  const adminPass = await readBootstrapAdminPassword(workDir);
+
+  log(`logging in as ${adminUser} at ${baseUrl} ...`);
+  const auth = await apiJson(baseUrl, "/api/auth/login", {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({ username: adminUser, password: adminPass }),
+  });
+
+  const authHeaders = {
+    Authorization: `Bearer ${auth.access_token}`,
+  };
+  const jsonHeaders = {
+    ...authHeaders,
+    "Content-Type": "application/json",
+  };
+
+  // Seed sample researcher accounts so admin tables look realistic.
+  for (const username of ["researcher_li", "lab_zhang"]) {
+    try {
+      await apiJson(baseUrl, "/api/auth/register", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ username, password: "PreviewUser123!" }),
+      });
+    } catch (err) {
+      if (err.status !== 409) {
+        log(`optional user seed (${username}) skipped: ${err.message}`);
+      }
+    }
+  }
+
+  log("creating demo project ...");
+  let project;
+  const projectList = await apiJson(baseUrl, "/api/projects", { headers: authHeaders });
+  project = (projectList.projects || []).find((p) => p.name === "PBMC 免疫亚群演示分析");
+  if (!project) {
+    project = await apiJson(baseUrl, "/api/projects", {
+      method: "POST",
+      headers: jsonHeaders,
+      body: JSON.stringify({
+        name: "PBMC 免疫亚群演示分析",
+        description: "内置人类 PBMC 子集 (1,000 cells) 全流程实跑验证",
+        species: "human",
+      }),
+    });
+  }
+
+  const demoRdsPath = path.join(workDir, "r-engine", "data", "datasets", "demo-test-subset", "demo_subset.rds");
+  const rdsBuf = await fs.readFile(demoRdsPath);
+  log(`uploading demo_subset.rds (${(rdsBuf.length / (1024 * 1024)).toFixed(2)} MB) ...`);
+
+  const initForm = new FormData();
+  initForm.append("filename", "demo_subset.rds");
+  initForm.append("file_size", String(rdsBuf.length));
+  const initRes = await apiJson(baseUrl, "/api/upload/init", {
+    method: "POST",
+    headers: authHeaders,
+    body: initForm,
+  });
+
+  const chunkSize = initRes.chunk_size || 5 * 1024 * 1024;
+  let chunkIndex = 0;
+  for (let offset = 0; offset < rdsBuf.length; offset += chunkSize) {
+    const slice = rdsBuf.subarray(offset, Math.min(offset + chunkSize, rdsBuf.length));
+    const chunkForm = new FormData();
+    chunkForm.append("upload_id", initRes.upload_id);
+    chunkForm.append("chunk_index", String(chunkIndex++));
+    chunkForm.append("chunk", new Blob([slice]), "demo_subset.rds");
+    await apiJson(baseUrl, "/api/upload/chunk", {
+      method: "POST",
+      headers: authHeaders,
+      body: chunkForm,
+    });
+  }
+
+  const inspectForm = new FormData();
+  inspectForm.append("upload_id", initRes.upload_id);
+  const inspected = await apiJson(baseUrl, "/api/upload/inspect", {
+    method: "POST",
+    headers: authHeaders,
+    body: inspectForm,
+  });
+  log(`inspected demo_subset.rds: n_cells=${inspected.n_cells}, n_genes=${inspected.n_genes}`);
+
+  const completeForm = new FormData();
+  completeForm.append("upload_id", initRes.upload_id);
+  completeForm.append("project_id", String(project.id));
+  const completedUpload = await apiJson(baseUrl, "/api/upload/complete", {
+    method: "POST",
+    headers: authHeaders,
+    body: completeForm,
+  });
+
+  const uploadedFile = {
+    name: completedUpload.filename,
+    path: completedUpload.path,
+    metadata_columns: inspected.metadata_columns || [],
+    n_cells: inspected.n_cells,
+    n_genes: inspected.n_genes,
+    n_rows: inspected.n_rows,
+    n_cols: inspected.n_cols,
+    file_size_mb: inspected.file_size_mb ?? completedUpload.size_mb,
+    samples: inspected.samples || [],
+    ensembl_version: inspected.ensembl_version || "unknown",
+  };
+
+  let pipelineId = null;
+  let pipelineStatus = null;
+  let pipelineError = null;
+
+  try {
+    const groupBy = chooseDefaultGroupColumn(inspected.metadata_columns);
+    const params = buildDefaultPipelineParams({ rdsFilePath: completedUpload.path, groupBy });
+    log(`starting real end-to-end Phase 1 + markers pipeline (group_by=${groupBy}) ...`);
+    const created = await apiJson(baseUrl, "/api/pipeline", {
+      method: "POST",
+      headers: jsonHeaders,
+      body: JSON.stringify({
+        project_id: project.id,
+        params,
+        sample_groups: {},
+        total_cells: inspected.n_cells || 1000,
+      }),
+    });
+    pipelineId = created.pipeline_id;
+
+    let state = await pollPipeline(baseUrl, authHeaders, pipelineId, ["paused", "completed"], 360000);
+    if (state.status === "failed") {
+      pipelineStatus = state.status;
+      pipelineError = `Phase 1 实跑失败 (${state.error_step || "unknown"}): ${state.error_msg || "未知错误"}`;
+      log(pipelineError);
+    } else if (state.status === "paused") {
+      log(`Phase 1 complete; resuming Phase 2 (markers) on pipeline ${pipelineId} ...`);
+      await apiJson(baseUrl, `/api/pipeline/${pipelineId}/resume`, {
+        method: "POST",
+        headers: jsonHeaders,
+        body: JSON.stringify({
+          params: { markers: params.markers },
+          enabled_steps: ["markers"],
+        }),
+      });
+      state = await pollPipeline(baseUrl, authHeaders, pipelineId, ["completed"], 300000);
+      pipelineStatus = state.status;
+      if (state.status === "failed") {
+        pipelineError = `Phase 2 实跑失败 (${state.error_step || "unknown"}): ${state.error_msg || "未知错误"}`;
+        log(pipelineError);
+      } else {
+        log(`end-to-end pipeline ${pipelineId} completed (${state.tasks?.length || 0} tasks)!`);
+      }
+    } else {
+      pipelineStatus = state.status;
+    }
+  } catch (err) {
+    pipelineStatus = "failed";
+    pipelineError = `端到端分析预热异常: ${err.message}`;
+    log(pipelineError);
+  }
+
+  const seedState = {
+    auth: {
+      access_token: auth.access_token,
+      refresh_token: auth.refresh_token,
+      username: auth.username || adminUser,
+      role: auth.role || "admin",
+      is_guest: "false",
+    },
+    project,
+    uploadedFile,
+    pipelineId,
+    pipelineStatus,
+    pipelineError,
+  };
+
+  await fs.mkdir(path.dirname(stateFile), { recursive: true });
+  await fs.writeFile(stateFile, JSON.stringify(seedState, null, 2), "utf8");
+  log(`wrote seed state to ${stateFile}`);
+}
+
+const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+if (isMain) {
+  seedMain().catch((err) => {
+    console.error("[ui-preview:seed] fatal:", err);
+    process.exit(1);
+  });
+}

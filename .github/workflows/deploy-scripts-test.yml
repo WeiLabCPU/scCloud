@@ -7,8 +7,10 @@ on:
       - "start.sh"
       - "scripts/setup-wizard.sh"
       - "scripts/sccloud-ops.sh"
+      - "scripts/smoke-test-stack.sh"
       - "docker-compose*.yml"
       - ".env.example"
+      - "nginx/**"
       - "tests/test_start_sh.sh"
       - ".github/workflows/deploy-scripts-test.yml"
   pull_request:
@@ -16,8 +18,10 @@ on:
       - "start.sh"
       - "scripts/setup-wizard.sh"
       - "scripts/sccloud-ops.sh"
+      - "scripts/smoke-test-stack.sh"
       - "docker-compose*.yml"
       - ".env.example"
+      - "nginx/**"
       - "tests/test_start_sh.sh"
       - ".github/workflows/deploy-scripts-test.yml"
   workflow_dispatch:
@@ -34,12 +38,12 @@ jobs:
 
       - name: Shell syntax check (dash & bash)
         run: |
-          dash -n start.sh scripts/setup-wizard.sh scripts/sccloud-ops.sh tests/test_start_sh.sh
-          bash -n start.sh scripts/setup-wizard.sh scripts/sccloud-ops.sh tests/test_start_sh.sh
+          dash -n start.sh scripts/setup-wizard.sh scripts/sccloud-ops.sh scripts/smoke-test-stack.sh tests/test_start_sh.sh
+          bash -n start.sh scripts/setup-wizard.sh scripts/sccloud-ops.sh scripts/smoke-test-stack.sh tests/test_start_sh.sh
 
       - name: ShellCheck
         run: |
-          shellcheck -s sh start.sh scripts/setup-wizard.sh scripts/sccloud-ops.sh tests/test_start_sh.sh
+          shellcheck -s sh start.sh scripts/setup-wizard.sh scripts/sccloud-ops.sh scripts/smoke-test-stack.sh tests/test_start_sh.sh
 
       - name: Unit tests under dash
         run: dash ./tests/test_start_sh.sh
@@ -79,3 +83,17 @@ jobs:
           ! docker compose --env-file .env.example config | grep -q 'source: projects_data'
           PROJECTS_DATA_DIR=/mnt/sccloud-projects docker compose --env-file .env.example config \
             | grep -q 'source: /mnt/sccloud-projects'
+
+  smoke-stack:
+    name: Isolated 7-Container Stack Smoke Test
+    needs: validate
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Free unused runner SDK disk space
+        run: sudo rm -rf /usr/share/dotnet
+
+      - name: Smoke-test isolated 7-container stack (WEB_PORT=18080)
+        run: sh ./scripts/smoke-test-stack.sh
