@@ -52,6 +52,7 @@ class PipelineResponse:
                 "status": t.status,
                 "progress": t.progress,
                 "progress_message": t.progress_message,
+                "params": t.params or {},
                 "result_path": t.result_path,
                 "error_msg": t.error_msg,
                 "created_at": t.created_at.isoformat() if t.created_at else None,
