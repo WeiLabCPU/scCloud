@@ -1,9 +1,9 @@
-<!-- reviewed-through: 4a6c200 (2026-12-02 21:15 +0800) -->
+<!-- reviewed-through: 43d3063 (2026-12-04 01:28 +0800) -->
 # 经验教训与防复发记录（Lessons Learned）
 
 每次改动代码或审核 PR 前请先阅读本文件；同时每晚由定时复盘 Agent 基于首行 `reviewed-through` 游标增量审查当日新增提交与 PR 评审记录，排查**二次返工**、**带病合入**与**验证过薄**问题。
 
-- **`Seen N×` 计数规则**：按**不同自然日**累计复盘或审核命中该模式的次数（如 `- Seen 1× (YYYY-MM-DD)`）。
+- **`Seen N×` 计数规则**：按**不同自然日**累计复盘或审核命中该模式的次数（如 `- Seen 1× (YYYY-MM-DD)`).
 - **满 3 次晋升规范**：当某条活跃教训在 3 个不同自然日累计达到 **`Seen 3×`** 时，按四级硬化阶梯补充静态/单测守卫，将其核心约束写入 [docs/code-standards.md](docs/code-standards.md)（同步更新末尾「规则与机器守卫映射表」），原条目移入本文件底部的「已晋升至代码标准」归档区。
 
 ---
@@ -40,6 +40,11 @@
    - 约束：仅当模型给出的目标行确实存在于对应文件、对应 side 的 diff hunk 行映射中，才允许创建行内锚点；不得将无效坐标吸附到邻近行，应回退为展开评论。行为测试须覆盖“紧邻 hunk 但不在 hunk 中”的坐标，断言不生成错误锚点。
    - Seen 1× (2026-12-02)
 
+7. **行为修复的验证必须覆盖关键语义边界，不能以构建或狭窄测试代替**
+   - 现象：PR #112 的首次不展示历史结果、按当前页面会话恢复结果等交互变更缺少对应行为测试；PR #141 解决大样本图例滚动与长名称溢出，但评审指出预览只有两个样本，未验证滚动、标题固定和长名称场景。PR #121 的 GENIE3 分片参数虽有目标集合切分测试和真实端到端冒烟，但评审仍明确指出缺少对实际分片执行的行为测试；PR #123 的原子 JSON 写入经容器/NFS 手工验证，评审仍建议补充自动化覆盖目标替换与并发写入。合并记录显示，构建成功、狭窄单元测试或一次性手工实测都不能自动证明未覆盖的关键行为边界已受到可重复回归保护。
+   - 约束：测试必须对应修复声明的触发条件和关键边界（如 UI 会话恢复、多项列表/长内容、真实分片执行、目标文件替换/并发写入）；按风险采用真实交互核验、自动化行为测试或隔离集成测试。构建成功或不具代表性的截图仅证明构建/渲染；若评审指出目标边界未覆盖，合入前须补充可复核证据或记录负责人的明确风险接受，并避免将已完成的手工验证误述为自动化回归覆盖。
+   - Seen 1× (2026-12-04)
+
 ---
 
 ## 已晋升至代码标准（Moved to the code standards）
@@ -48,3 +53,4 @@
 - **前端双层鉴权存储与 API 封装唯一收口**：游客 `sessionStorage` 与正式用户 `localStorage` 键读写、401 刷新锁统一收口于 [frontend/src/app/lib/api.ts](frontend/src/app/lib/api.ts)，由 [tests/test_static_contracts.py](tests/test_static_contracts.py) 扫描拦截组件层越界直读与新增裸 `/api/` 请求。
 - **后端大临时文件严禁写入 `128MB /tmp` tmpfs**：所有上传分片、导出 ZIP 与格式转换临时目录必须落在 `get_settings().tmp_root`（`/data/projects/_tmp`），由 [tests/test_static_contracts.py](tests/test_static_contracts.py) AST 静态检查与 [backend/tests/test_tmp_storage.py](backend/tests/test_tmp_storage.py) 双重拦截。
 - **Podman 兼容健康检查 `CMD` 禁含空白字符**：`docker-compose*.yml` 健康检查参数禁止出现空格以免被 `podman.socket` 二次切分破坏，由 [tests/test_start_sh.sh](tests/test_start_sh.sh) `U26` 持续守卫。
+
