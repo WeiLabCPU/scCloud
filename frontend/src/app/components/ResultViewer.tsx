@@ -1216,7 +1216,8 @@ function ClusterResult({ data, task }: { data: Record<string, unknown> | null; t
 
 // 仅记录本页面会话内用户主动生成过的按需图表任务。
 // 首次进入标签页不自动恢复历史结果；切到其它步骤再回来时仍可恢复本次生成的结果。
-const markersSessionRuns = new Set<string>();
+// step key → 实际完成的任务 ID，避免同项目多条分析任务时恢复到另一条任务的结果。
+const markersSessionRuns = new Map<string, string>();
 
 /** 差异基因结果 */
 function MarkersResult({ task, data, taskCache, clusterLevels: parentClusterLevels, projectName }: { task: Task; data: Record<string, unknown> | null; taskCache?: Record<string, Task>; clusterLevels?: string[]; projectName?: string }) {
@@ -1408,15 +1409,17 @@ function MarkersResult({ task, data, taskCache, clusterLevels: parentClusterLeve
   // 每次 await 后都重新检查 alive/ref, 避免卸载或抢跑后仍 setState。
   useEffect(() => {
     if (!task?.project_id) return;
-    const restoreTab3 = markersSessionRuns.has(markerRunKey("plot_markers"));
-    const restoreTab4 = markersSessionRuns.has(markerRunKey("markers_pairwise"));
-    if (!restoreTab3 && !restoreTab4) return;
+    const restoreTab3TaskId = markersSessionRuns.get(markerRunKey("plot_markers"));
+    const restoreTab4TaskId = markersSessionRuns.get(markerRunKey("markers_pairwise"));
+    if (!restoreTab3TaskId && !restoreTab4TaskId) return;
     let alive = true;
     listCompletedTasks(task.project_id)
       .then(async (tasks) => {
         if (!alive) return;
-        const pm = latestOfStep(tasks, "plot_markers");
-        if (restoreTab3 && pm && !tab3TouchedRef.current) {
+        const pm = restoreTab3TaskId
+          ? tasks.find((candidate) => candidate.id === restoreTab3TaskId)
+          : undefined;
+        if (restoreTab3TaskId && pm && !tab3TouchedRef.current) {
           // 各 tab 独立 try: 一个 tab 恢复失败不应阻断另一个(fetchTaskResult 现已内部吞错,
           // 此处再包一层防御, 万一日后改了其签名也不会连带挂掉另一 tab)
           try {
@@ -1434,8 +1437,10 @@ function MarkersResult({ task, data, taskCache, clusterLevels: parentClusterLeve
           } catch { /* best-effort: 跳过单簇图恢复 */ }
         }
         if (!alive) return;
-        const mp = latestOfStep(tasks, "markers_pairwise");
-        if (restoreTab4 && mp && !tab4TouchedRef.current) {
+        const mp = restoreTab4TaskId
+          ? tasks.find((candidate) => candidate.id === restoreTab4TaskId)
+          : undefined;
+        if (restoreTab4TaskId && mp && !tab4TouchedRef.current) {
           try {
             const res = await fetchTaskResult(mp.id);
             if (alive && !tab4TouchedRef.current && res) {
@@ -1455,7 +1460,7 @@ function MarkersResult({ task, data, taskCache, clusterLevels: parentClusterLeve
       })
       .catch(() => {});
     return () => { alive = false; };
-  }, [task?.project_id]);
+  }, [task?.project_id, task?.id]);
 
   // 格式化单元格值
   const fmtCell = (val: unknown): string => {
@@ -1738,7 +1743,7 @@ function MarkersResult({ task, data, taskCache, clusterLevels: parentClusterLeve
                    const clusterStr = submittedClusters.join(',');
                    const customStr = customGenes.join(',');
                    runSubTask("plot_markers", { ...task.params, cluster: clusterStr, custom_genes: customStr, group_by: !groupPrefix ? "CellType" : (task.params?.group_by ?? "Cluster") }, setTab3Loading, setTab3Error, (tid: string, res: any, completedTask: Task) => {
-                     markersSessionRuns.add(markerRunKey("plot_markers"));
+                     markersSessionRuns.set(markerRunKey("plot_markers"), tid);
                      setTab3TaskId(tid);
                      setTab3Task(completedTask);
                      setTab3Data(res);
@@ -1871,7 +1876,7 @@ function MarkersResult({ task, data, taskCache, clusterLevels: parentClusterLeve
                    const g1Str = submittedPair.g1.join(',');
                    const g2Str = submittedPair.g2.join(',');
                    runSubTask("markers_pairwise", { ...task.params, cluster_1: g1Str, cluster_2: g2Str, group_by: !groupPrefix ? "CellType" : (task.params?.group_by ?? "Cluster") }, setTab4Loading, setTab4Error, (tid: string, res: any, completedTask: Task) => {
-                       markersSessionRuns.add(markerRunKey("markers_pairwise"));
+                       markersSessionRuns.set(markerRunKey("markers_pairwise"), tid);
                        setTab4TaskId(tid);
                        setTab4Task(completedTask);
                        setTab4AppliedPair(submittedPair);
