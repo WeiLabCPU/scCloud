@@ -294,13 +294,13 @@ async def resume_pipeline_endpoint(
             status_code=403,
             detail="您的账户类型不支持 Phase 2 高级分析。请升级账户后重试。",
         )
-    if pipeline.status not in ("paused", "failed", "completed"):
+    if pipeline.status not in ("paused", "failed", "completed", "cancelled"):
         raise HTTPException(
             status_code=400,
-            detail=f"Pipeline 状态为 '{pipeline.status}'，无法继续（需要 'paused'、'failed' 或 'completed' 状态）",
+            detail=f"Pipeline 状态为 '{pipeline.status}'，无法继续（需要 'paused'、'failed'、'completed' 或 'cancelled' 状态）",
         )
-    # 从 failed/completed 恢复时，清除步骤参数以允许重新配置
-    if pipeline.status in ("failed", "completed"):
+    # 从 failed/completed/cancelled 恢复时，清除上次执行的步骤和错误信息
+    if pipeline.status in ("failed", "completed", "cancelled"):
         pipeline.current_step = None
         pipeline.error_step = None
         pipeline.error_msg = None
@@ -325,8 +325,11 @@ async def resume_pipeline_endpoint(
             current_params[step] = step_params
         current_params["enabled_steps"] = enabled_steps
         pipeline.params = current_params
-        db.commit()
 
+    # 无论是否携带请求体，都要持久化清理后的失败状态；后台恢复使用独立 session。
+    db.commit()
+
+    if data:
         background_tasks.add_task(resume_pipeline, pipeline_id, enabled_steps)
     else:
         background_tasks.add_task(resume_pipeline, pipeline_id)
