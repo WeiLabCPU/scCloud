@@ -558,6 +558,48 @@ assert.ok(![...treeAfterEmptyMerged].some((f) => f.startsWith("pr-147/")));
 assert.ok(treeAfterEmptyMerged.has("pr-146/f999999/poster.png"));
 assert.ok(treeAfterEmptyMerged.has("pr-141/c043aed/poster.png"));
 assert.ok(treeAfterEmptyMerged.has("pr-149/1490000/poster.png"));
+
+// Phase 6: out-of-order merge timestamps rank by merged_at, not PR number (#96 < #141 but merged newer)
+prState.set(96, {{ number: 96, state: "open", merged_at: null, body: "" }});
+await pushMediaOrphan({{
+  repo: "WeiLabCPU/scCloud",
+  token: "",
+  pr: 96,
+  sha: "0960000000",
+  inDir,
+  remoteUrl: bareRepo,
+  ghApiImpl: mockGhApi,
+  maxMergedPrs: 2,
+}});
+prState.set(96, {{
+  number: 96,
+  state: "closed",
+  merged_at: "2026-12-05T00:00:00Z",
+  body: "![](https://github.com/WeiLabCPU/scCloud/blob/ui-previews/pr-96/0960000/poster.png?raw=true)",
+}});
+prState.set(149, {{ number: 149, state: "closed", merged_at: null, body: "" }});
+prState.set(150, {{ number: 150, state: "open", merged_at: null, body: "" }});
+await pushMediaOrphan({{
+  repo: "WeiLabCPU/scCloud",
+  token: "",
+  pr: 150,
+  sha: "1500000000",
+  inDir,
+  remoteUrl: bareRepo,
+  ghApiImpl: mockGhApi,
+  maxMergedPrs: 2,
+}});
+const treeOutOfOrder = new Set(lsTree());
+assert.ok(treeOutOfOrder.has("pr-96/0960000/poster.png"));
+assert.ok(treeOutOfOrder.has("pr-96/.merged"));
+assert.equal(
+  JSON.parse(execFileSync("git", ["--git-dir", bareRepo, "show", "ui-previews:pr-96/.merged"], {{ encoding: "utf8" }})).merged_at,
+  "2026-12-05T00:00:00Z"
+);
+assert.ok(treeOutOfOrder.has("pr-146/f999999/poster.png"));
+assert.ok(![...treeOutOfOrder].some((f) => f.startsWith("pr-141/")));
+assert.ok(![...treeOutOfOrder].some((f) => f.startsWith("pr-149/")));
+assert.ok(treeOutOfOrder.has("pr-150/1500000/poster.png"));
 console.log("OK");
 """
             proc = _run_node(script)

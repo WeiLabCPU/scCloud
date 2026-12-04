@@ -305,34 +305,45 @@ export async function prunePreviewWorktree({
     if (num === currentPr || openPrs.has(num)) continue;
     closedPrs.push({ num, entry });
   }
-  closedPrs.sort((a, b) => b.num - a.num);
 
-  let keptMerged = 0;
+  const mergedEntries = [];
   for (const { num, entry } of closedPrs) {
     const prDir = path.join(work, entry);
-    if (keptMerged >= maxMergedPrs) {
-      await fs.rm(prDir, { recursive: true, force: true });
-      continue;
-    }
     const mergedMarkerPath = path.join(prDir, ".merged");
-    const hasMergedMarker = await fs.stat(mergedMarkerPath).then(() => true, () => false);
-    if (hasMergedMarker) {
-      keptMerged += 1;
+    const marker = await fs
+      .readFile(mergedMarkerPath, "utf8")
+      .then((text) => JSON.parse(text))
+      .catch(() => null);
+    if (marker?.merged_at) {
+      mergedEntries.push({
+        num,
+        prDir,
+        mergedAtMs: Date.parse(marker.merged_at) || 0,
+      });
       continue;
     }
     const info = await fetchPrInfo(num);
-    if (info?.merged_at) {
-      const refs = extractReferencedPreviewShas(info.body, num);
-      if (refs.size === 0) {
-        await fs.rm(prDir, { recursive: true, force: true });
-        continue;
-      }
-      await pruneUnreferencedShaDirs(prDir, refs);
-      await fs.writeFile(mergedMarkerPath, JSON.stringify({ merged_at: info.merged_at }) + "\n", "utf8");
-      keptMerged += 1;
-    } else {
+    if (!info?.merged_at) {
       await fs.rm(prDir, { recursive: true, force: true });
+      continue;
     }
+    const refs = extractReferencedPreviewShas(info.body, num);
+    if (refs.size === 0) {
+      await fs.rm(prDir, { recursive: true, force: true });
+      continue;
+    }
+    await pruneUnreferencedShaDirs(prDir, refs);
+    await fs.writeFile(mergedMarkerPath, JSON.stringify({ merged_at: info.merged_at }) + "\n", "utf8");
+    mergedEntries.push({
+      num,
+      prDir,
+      mergedAtMs: Date.parse(info.merged_at) || 0,
+    });
+  }
+
+  mergedEntries.sort((a, b) => b.mergedAtMs - a.mergedAtMs || b.num - a.num);
+  for (let i = maxMergedPrs; i < mergedEntries.length; i++) {
+    await fs.rm(mergedEntries[i].prDir, { recursive: true, force: true });
   }
 }
 
@@ -344,6 +355,7 @@ export async function pushMediaOrphan({
   inDir,
   currentPrBody = "",
   isMerged = false,
+  mergedAt = "",
   remoteUrl = "",
   ghApiImpl = ghApi,
   maxMergedPrs = MAX_RETAINED_MERGED_PRS,
@@ -385,9 +397,10 @@ export async function pushMediaOrphan({
         maxMergedPrs,
       });
       const prDir = path.join(work, `pr-${pr}`);
-      const keepShas = isMerged
-        ? new Set([shortSha.toLowerCase()])
-        : extractReferencedPreviewShas(currentPrBody, pr);
+      const keepShas =
+        isMerged || mergedAt
+          ? new Set([shortSha.toLowerCase()])
+          : extractReferencedPreviewShas(currentPrBody, pr);
       keepShas.add(shortSha.toLowerCase());
       await pruneUnreferencedShaDirs(prDir, keepShas);
 
@@ -402,8 +415,12 @@ export async function pushMediaOrphan({
         }
       }
       await fs.writeFile(path.join(dest, "index.html"), renderPlayerHtml({ repo, pr, sha, manifest }), "utf8");
-      if (isMerged) {
-        await fs.writeFile(path.join(prDir, ".merged"), JSON.stringify({ merged: true }) + "\n", "utf8");
+      if (isMerged || mergedAt) {
+        await fs.writeFile(
+          path.join(prDir, ".merged"),
+          JSON.stringify({ merged_at: mergedAt || new Date().toISOString() }) + "\n",
+          "utf8"
+        );
       }
       await fs.writeFile(path.join(work, ".nojekyll"), "", "utf8");
       await fs.writeFile(
@@ -595,6 +612,7 @@ async function publishCmd() {
     inDir,
     currentPrBody: p.body || "",
     isMerged: Boolean(p.merged_at),
+    mergedAt: p.merged_at || "",
   });
   const { pagesBase, pagesLive } = await resolvePagesStatus({ repo, token, pr, sha });
   const md = renderPrSection({ repo, pr, sha, manifest, runURL, pagesBase, pagesLive });
