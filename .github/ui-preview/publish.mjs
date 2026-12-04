@@ -279,7 +279,7 @@ async function listOpenPrNumbers(repo, token, ghApiImpl = ghApi) {
 }
 
 async function pruneUnreferencedShaDirs(prDir, keepShas) {
-  if (!keepShas || keepShas.size === 0) return;
+  if (!keepShas) return;
   for (const ent of await fs.readdir(prDir, { withFileTypes: true }).catch(() => [])) {
     if (!ent.isDirectory()) continue;
     const nameLower = ent.name.toLowerCase();
@@ -323,6 +323,10 @@ export async function prunePreviewWorktree({
     const info = await fetchPrInfo(num);
     if (info?.merged_at) {
       const refs = extractReferencedPreviewShas(info.body, num);
+      if (refs.size === 0) {
+        await fs.rm(prDir, { recursive: true, force: true });
+        continue;
+      }
       await pruneUnreferencedShaDirs(prDir, refs);
       await fs.writeFile(mergedMarkerPath, JSON.stringify({ merged_at: info.merged_at }) + "\n", "utf8");
       keptMerged += 1;

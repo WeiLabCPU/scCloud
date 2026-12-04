@@ -527,6 +527,37 @@ assert.ok(![...treeEnd].some((f) => f.startsWith("pr-146/e8e66f4/")));
 assert.ok(treeEnd.has("pr-141/c043aed/poster.png"));
 assert.ok(![...treeEnd].some((f) => f.startsWith("pr-130/")));
 assert.ok(treeEnd.has("pr-148/1480000/poster.png"));
+
+// Phase 5: merged PR with zero referenced preview URLs removes stale dir & spares quota
+prState.set(147, {{ number: 147, state: "open", merged_at: null, body: "" }});
+await pushMediaOrphan({{
+  repo: "WeiLabCPU/scCloud",
+  token: "",
+  pr: 147,
+  sha: "1470000000",
+  inDir,
+  remoteUrl: bareRepo,
+  ghApiImpl: mockGhApi,
+  maxMergedPrs: 2,
+}});
+prState.set(147, {{ number: 147, state: "closed", merged_at: "2026-12-04T01:00:00Z", body: "preview removed" }});
+prState.set(149, {{ number: 149, state: "open", merged_at: null, body: "" }});
+forbidQueries.add(146);
+await pushMediaOrphan({{
+  repo: "WeiLabCPU/scCloud",
+  token: "",
+  pr: 149,
+  sha: "1490000000",
+  inDir,
+  remoteUrl: bareRepo,
+  ghApiImpl: mockGhApi,
+  maxMergedPrs: 2,
+}});
+const treeAfterEmptyMerged = new Set(lsTree());
+assert.ok(![...treeAfterEmptyMerged].some((f) => f.startsWith("pr-147/")));
+assert.ok(treeAfterEmptyMerged.has("pr-146/f999999/poster.png"));
+assert.ok(treeAfterEmptyMerged.has("pr-141/c043aed/poster.png"));
+assert.ok(treeAfterEmptyMerged.has("pr-149/1490000/poster.png"));
 console.log("OK");
 """
             proc = _run_node(script)
