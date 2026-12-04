@@ -1,5 +1,104 @@
 # Changelog
 
+## [1.2.0](https://github.com/WeiLabCPU/scCloud/compare/v1.1.0...v1.2.0) (2026-12-04)
+
+
+### Features
+
+* add datasets module and SCENIC support; ([8621c56](https://github.com/WeiLabCPU/scCloud/commit/8621c56d4ee45e9d2ba09fb695c3843935c45d31))
+* add datasets module and SCENIC support; fix rootless podman compat ([12b9eaf](https://github.com/WeiLabCPU/scCloud/commit/12b9eaf8ee6e36a9a6860847f8070f9c357ed801))
+* **ci:** add frontier model ranking, SSE streaming, and failover for nightly agent ([383cb47](https://github.com/WeiLabCPU/scCloud/commit/383cb4726ef997f339aa001a1f39143f001f8184))
+* **ci:** add frontier model ranking, SSE streaming, and failover for nightly agent ([7c52cad](https://github.com/WeiLabCPU/scCloud/commit/7c52cad76daec1fccb2a26817c44156769a7366c))
+* **ci:** migrate nightly LESSONS review to two-stage GitHub Actions ([6b9ef4f](https://github.com/WeiLabCPU/scCloud/commit/6b9ef4f531a07a5a48c4b4ea75a2b9e3aa39cf43))
+* **ci:** migrate nightly LESSONS review to two-stage GitHub Actions ([e598c03](https://github.com/WeiLabCPU/scCloud/commit/e598c03897b61deaa6def9409c3e750e1c49456f))
+* **ci:** rank flagship models first and run 7-container smoke test in cloud ([0f040a0](https://github.com/WeiLabCPU/scCloud/commit/0f040a06cd7f254aa6f8f8b47d475f09ff562a10))
+* **ci:** rank flagship models first and run 7-container smoke test in cloud ([f8c5f2f](https://github.com/WeiLabCPU/scCloud/commit/f8c5f2f55d924ba0e4224da434e2c53af6c87f7b))
+* **ci:** record and display LLM token usage in GitHub Actions summaries ([#147](https://github.com/WeiLabCPU/scCloud/issues/147)) ([b69f87c](https://github.com/WeiLabCPU/scCloud/commit/b69f87cf628527afd71ed06027deae575c040f31))
+* **ci:** refine LESSONS Seen-3x routing, PR review context, and move stack smoke test to deploy CI ([b4fb39a](https://github.com/WeiLabCPU/scCloud/commit/b4fb39a9484451eaee9c68e8ba9453b31934e614))
+* **ci:** refine LESSONS Seen-3x routing, PR review context, and move stack smoke test to deploy CI ([a04fb5b](https://github.com/WeiLabCPU/scCloud/commit/a04fb5b612545c257ec88f379c037a38511a60fc))
+* **ci:** restore automated AI PR review using generic LLM_BASE_URL and LLM_API_KEY ([28bc7ec](https://github.com/WeiLabCPU/scCloud/commit/28bc7ec4531587252052f61c5400f4bc89b0a1ef))
+* **ci:** restore automated AI PR review using generic LLM_BASE_URL and LLM_API_KEY ([e2ce9f6](https://github.com/WeiLabCPU/scCloud/commit/e2ce9f630e93ce0d7801fb83c5824a41acc275a9))
+* **deploy:** harden one-click start script for rootless, proxy diagnosis, and pull safety ([eb60042](https://github.com/WeiLabCPU/scCloud/commit/eb60042bebce9c738c255be9262238430432cc58))
+* **deploy:** preload offline r-engine tar before pull and add download volume hints ([dce5c75](https://github.com/WeiLabCPU/scCloud/commit/dce5c75026f24256d7d72bb2a10924441250409b))
+* **deploy:** preload offline r-engine tar before pull and add download volume hints ([668c650](https://github.com/WeiLabCPU/scCloud/commit/668c650ca35d8d61df0055db869a1b7fc2a71ddc))
+* **deploy:** support interactive and CLI proxy sync/clear for dockerd ([eb97acf](https://github.com/WeiLabCPU/scCloud/commit/eb97acf15c123a4e8385768fa3a69753a4253ac4))
+* **deploy:** 完善一键部署脚本（Rootless/代理诊断/防误 build/幂等与单测） ([b65c7eb](https://github.com/WeiLabCPU/scCloud/commit/b65c7eb382c94de1d2fbc8ed53829cf50524b517))
+* **governance:** add agent guardrails, static contracts, and protected-paths CI gate ([7203008](https://github.com/WeiLabCPU/scCloud/commit/72030089a6f0dc6f0d085639104b3b23d294f2ca))
+* **governance:** add agent guardrails, static contracts, and protected-paths CI gate ([31ad3b0](https://github.com/WeiLabCPU/scCloud/commit/31ad3b0dca997f0703addfd5828fcc910be82867))
+* **pr-review:** add inline diff comments, read_pr_file tool, and clearer structured reviews ([#139](https://github.com/WeiLabCPU/scCloud/issues/139)) ([468f9e3](https://github.com/WeiLabCPU/scCloud/commit/468f9e3dcd29ff2a4092facbd4d3027f031744dd))
+* **pr-review:** fail check run when Blocker/Critical/Major findings are reported ([#137](https://github.com/WeiLabCPU/scCloud/issues/137)) ([f7df23b](https://github.com/WeiLabCPU/scCloud/commit/f7df23b164f46abc60db9ad621bf872098689ba2))
+* **scenic:** add on-demand regulon plots and heatmap selection ([425a07c](https://github.com/WeiLabCPU/scCloud/commit/425a07ce35db7b037e7a29340a0d6eccc0163a47))
+* **scenic:** add regulon redraw and workflow fixes ([3eeee8a](https://github.com/WeiLabCPU/scCloud/commit/3eeee8aa4af71e39363bfe694e2acabe85ac105d))
+* **storage:** default projects data to ./data/projects with readable user paths ([723598b](https://github.com/WeiLabCPU/scCloud/commit/723598bc2e84eab0a226c7ad501c2e0c270545fc))
+* **storage:** default projects data to ./data/projects with readable user paths ([5e9c600](https://github.com/WeiLabCPU/scCloud/commit/5e9c600419cd175bae94f5e6459dd9d8017de20a))
+* **ui-preview:** composite side-by-side before/after video and screenshots ([#143](https://github.com/WeiLabCPU/scCloud/issues/143)) ([a16e0a0](https://github.com/WeiLabCPU/scCloud/commit/a16e0a0fa6513c6f36ea8c0cf4604506ddb7cb67))
+* **viz,upload:** lightbox zoom, 60fps scatter hover, cancelable upload & merge-to-project import ([576bac6](https://github.com/WeiLabCPU/scCloud/commit/576bac639a33b85e9702a80960bdc51279a502fb))
+* **viz,upload:** lightbox zoom, 60fps scatter hover, cancelable upload & merge-to-project import ([a9fc7b6](https://github.com/WeiLabCPU/scCloud/commit/a9fc7b631cb17a491c9bf61b54bff45bd2fa551f))
+
+
+### Bug Fixes
+
+* address datasets and SCENIC review findings ([3f2a285](https://github.com/WeiLabCPU/scCloud/commit/3f2a285c60dfd638c68fb0736ecd85fefc44c3e8))
+* **backend:** move export zips, upload chunks, and TMPDIR off 128MB /tmp tmpfs ([42480ed](https://github.com/WeiLabCPU/scCloud/commit/42480edd7013ca74f3d24e8c9cf47d591d66b8cc))
+* **ci:** allow docker-publish dispatch with semver tags ([#95](https://github.com/WeiLabCPU/scCloud/issues/95)) ([0833e4f](https://github.com/WeiLabCPU/scCloud/commit/0833e4ff4bf8d5ae3bc4f9fd16f19414eb03999e))
+* **ci:** check r-engine-worker running state and BRPOP readiness in smoke test ([a421b48](https://github.com/WeiLabCPU/scCloud/commit/a421b488289a87ac5d100de1bddf17ba60af74b3))
+* **ci:** check r-engine-worker running state and BRPOP readiness in smoke test ([02eecd5](https://github.com/WeiLabCPU/scCloud/commit/02eecd570b0e24245b8d473da441aaf63364ff91))
+* **ci:** include session routing header and reasoning_content in nightly agent ([79a24ca](https://github.com/WeiLabCPU/scCloud/commit/79a24ca0d5072af52a9b10642ee5fc3ec2fd1969))
+* **ci:** include session routing header and reasoning_content in nightly agent ([5a8e325](https://github.com/WeiLabCPU/scCloud/commit/5a8e32518a721bd4c43629e00cdc77ee3df5c38a))
+* **ci:** install Playwright ffmpeg explicitly without flaky --with-deps apt fonts ([#134](https://github.com/WeiLabCPU/scCloud/issues/134)) ([682fa44](https://github.com/WeiLabCPU/scCloud/commit/682fa4453862ea927b043658317bf9292f91efd8))
+* **ci:** synthesize final PR review comment when read-only tool turns exhaust ([2ae357b](https://github.com/WeiLabCPU/scCloud/commit/2ae357b3aeb7731ba3bb7c7478ac38af536d22be))
+* **ci:** synthesize final PR review comment when read-only tool turns exhaust ([23675e8](https://github.com/WeiLabCPU/scCloud/commit/23675e85f6ed44fec2886c47a6665cda522b456e))
+* **ci:** use RELEASE_PLEASE_TOKEN so release triggers docker-publish ([#97](https://github.com/WeiLabCPU/scCloud/issues/97)) ([3fc4aeb](https://github.com/WeiLabCPU/scCloud/commit/3fc4aeba9402088ba5a63dbfada43d9bbaf6cb79))
+* **deploy:** resolve podman-docker backend healthcheck splitting and improve podman diagnostics ([45a66ec](https://github.com/WeiLabCPU/scCloud/commit/45a66ec4ca04c03f76d6891b3237aa671e948537))
+* **deploy:** resolve podman-docker backend healthcheck splitting and improve podman diagnostics ([248087c](https://github.com/WeiLabCPU/scCloud/commit/248087c5b41369363f81f6fc4ec084e812b34728))
+* **deploy:** satisfy ShellCheck warnings across deploy and test scripts ([1f681dd](https://github.com/WeiLabCPU/scCloud/commit/1f681dd0fdf276242f1d9b56279bf103f2b8137d))
+* **deploy:** silence intentional SC2016 on container sh -c probe ([9afbe5c](https://github.com/WeiLabCPU/scCloud/commit/9afbe5c994316aace9965361b507c641ed25ac6c))
+* **deploy:** use ghcr.io/cangiolo images and WeiLabCPU/scCloud URLs ([#99](https://github.com/WeiLabCPU/scCloud/issues/99)) ([b154e67](https://github.com/WeiLabCPU/scCloud/commit/b154e67760cb30b092aa698df29538cdb13e2376))
+* **frontend:** make QC correlation legends scrollable ([#141](https://github.com/WeiLabCPU/scCloud/issues/141)) ([2518fe3](https://github.com/WeiLabCPU/scCloud/commit/2518fe3d8b251217e50b7d4ca0bea77842762cbf))
+* **frontend:** preserve cluster subset result restoration ([379ba6b](https://github.com/WeiLabCPU/scCloud/commit/379ba6badebb8eea74ab5abd6766d651c6e5ac47))
+* **frontend:** resolve P0/P1 auth, species propagation, fake controls, and offline fonts ([27f42ed](https://github.com/WeiLabCPU/scCloud/commit/27f42edeb274579c2d70e1d8b1a32bfb6e5d11d4))
+* **frontend:** resolve P0/P1 auth, species propagation, fake controls, and offline fonts ([dfa56ae](https://github.com/WeiLabCPU/scCloud/commit/dfa56ae3137a1233dd832d01fb30ca05864550d8))
+* **markers:** require explicit selection before showing tab results ([#112](https://github.com/WeiLabCPU/scCloud/issues/112)) ([e418dec](https://github.com/WeiLabCPU/scCloud/commit/e418dec4603a743fd38ab5f388899a9082e11ab5))
+* **ops:** preserve host target root ownership during migrate-projects-dir ([903379b](https://github.com/WeiLabCPU/scCloud/commit/903379b87497da302d28177cc3f9e2d724b42783))
+* **ops:** preserve host target root ownership during migrate-projects-dir ([3baf61f](https://github.com/WeiLabCPU/scCloud/commit/3baf61f5232e90e7753ad276deb31e76a7ddbf96))
+* **pipeline:** resume cancelled phase 2 analyses ([#122](https://github.com/WeiLabCPU/scCloud/issues/122)) ([f5d19f2](https://github.com/WeiLabCPU/scCloud/commit/f5d19f2e80ddf3c6b722afe71d9b9f88e519bec5))
+* **pipeline:** return task params for reruns ([#124](https://github.com/WeiLabCPU/scCloud/issues/124)) ([c636c58](https://github.com/WeiLabCPU/scCloud/commit/c636c589c9ad2876a2963afd0d5dc13703375ea9))
+* **pipeline:** stop on failure and export only current results ([6027e15](https://github.com/WeiLabCPU/scCloud/commit/6027e151051986b482f3a54daa19a236ba97fe7e))
+* **pr-review:** remove robotic review-mode label and emoji decorations ([#140](https://github.com/WeiLabCPU/scCloud/issues/140)) ([4a6c200](https://github.com/WeiLabCPU/scCloud/commit/4a6c2006e083abf175775d07b9b8fb67446e3ef2))
+* **pr-review:** render list-valued testing_gaps as clean markdown bullets ([#142](https://github.com/WeiLabCPU/scCloud/issues/142)) ([e53d535](https://github.com/WeiLabCPU/scCloud/commit/e53d53528f73c44fc5ae0c1a3a469db2e8e56264))
+* preserve sparse SCENIC input and remove extra Plotly declaration ([26f3517](https://github.com/WeiLabCPU/scCloud/commit/26f3517365fb84606394c6296d211d5b0c4a5486))
+* **r-engine:** atomically replace fixed-name JSON results ([#123](https://github.com/WeiLabCPU/scCloud/issues/123)) ([a2d5a80](https://github.com/WeiLabCPU/scCloud/commit/a2d5a80e0a33166429f2361ff4d24f415383590d))
+* restore chart components to pre-review versions ([d082fe6](https://github.com/WeiLabCPU/scCloud/commit/d082fe6254b8a1d727d81280ea39c5e1f509b610))
+* **ui-preview:** align magpie MP4 player card and fix DOM outline spacing ([#132](https://github.com/WeiLabCPU/scCloud/issues/132)) ([9c5f809](https://github.com/WeiLabCPU/scCloud/commit/9c5f809c26b02d2b0c33ec0644da8d8834a92643))
+* **ui-preview:** bump playwright to 1.65.1 for ubuntu 26.04 runners ([#131](https://github.com/WeiLabCPU/scCloud/issues/131)) ([14571ed](https://github.com/WeiLabCPU/scCloud/commit/14571ed09a4ee6cc178dc4849c0702b7b1474c62))
+* **ui-preview:** enforce magpie neutral observational captions without outcome claims ([#136](https://github.com/WeiLabCPU/scCloud/issues/136)) ([886ffd0](https://github.com/WeiLabCPU/scCloud/commit/886ffd00d7f17cd8b49c22e0461505ec53e0220f))
+* **ui-preview:** preserve SPA session across scenes and retain trailing shots on repair ([#133](https://github.com/WeiLabCPU/scCloud/issues/133)) ([4d54d69](https://github.com/WeiLabCPU/scCloud/commit/4d54d69b86d0e258232c8183f025b88fa8620e79))
+* **ui-preview:** remove toJSON(secrets) and align pr checkout with GitHub scanner ([#130](https://github.com/WeiLabCPU/scCloud/issues/130)) ([c41814a](https://github.com/WeiLabCPU/scCloud/commit/c41814ad0a0893d472dd7574e94ee5202d75d3ec))
+* **ui-preview:** retain merged PR preview media on ui-previews branch ([#148](https://github.com/WeiLabCPU/scCloud/issues/148)) ([47d9512](https://github.com/WeiLabCPU/scCloud/commit/47d95126a7c85427cea6ea96329b71d7b54a1b75))
+* **ui-preview:** retry failed runs, skip disabled controls, and block broken videos ([#145](https://github.com/WeiLabCPU/scCloud/issues/145)) ([51b548f](https://github.com/WeiLabCPU/scCloud/commit/51b548f4c3c1d02f0a58a70280a594ab595cef2d))
+
+
+### Performance
+
+* **scenic:** speed up GENIE3 network inference ([#121](https://github.com/WeiLabCPU/scCloud/issues/121)) ([43d3063](https://github.com/WeiLabCPU/scCloud/commit/43d3063c04b3a332a31146053e09aa635dd0e757))
+
+
+### Refactoring
+
+* **ci:** use generic LLM_BASE_URL and LLM_API_KEY for nightly review ([4caa414](https://github.com/WeiLabCPU/scCloud/commit/4caa41408106476d16ddb0a9c09dde4b316672e5))
+* **ci:** use generic LLM_BASE_URL and LLM_API_KEY for nightly review ([e8c2450](https://github.com/WeiLabCPU/scCloud/commit/e8c24503280dcc87209a210ad19cf7557ef42797))
+
+
+### Documentation
+
+* add MIT LICENSE and expand README license section ([b4f7eb4](https://github.com/WeiLabCPU/scCloud/commit/b4f7eb40ec8730ea923dbba4bbe6fcd2a6e5721f))
+* **lessons:** nightly review through 383cb47 ([50cfc14](https://github.com/WeiLabCPU/scCloud/commit/50cfc1420eec88f4cce4510134a3c32bdda2bb4d))
+* **lessons:** nightly review through 43d3063 ([65f870f](https://github.com/WeiLabCPU/scCloud/commit/65f870f404b5fec493fe0a6ac91b18e24b3477d3))
+* **lessons:** nightly review through 4a6c200 ([8e09e05](https://github.com/WeiLabCPU/scCloud/commit/8e09e059844adc0b7b4d08fd853dadcb91169e07))
+* **lessons:** nightly review through 79a24ca ([e5d21f5](https://github.com/WeiLabCPU/scCloud/commit/e5d21f5dff11c5a6a0ba943939b9391eb0790fe7))
+* **lessons:** nightly review through 89c1c73 ([58c1f3d](https://github.com/WeiLabCPU/scCloud/commit/58c1f3db835bf8b905063294fe0434c4a18dedf1))
+* user-facing README; move maintainer topics aside ([58915bf](https://github.com/WeiLabCPU/scCloud/commit/58915bf87650cdbc8451b5ee0f66565da01c48f0))
+
 ## [1.1.0](https://github.com/zyzhou-saffron/sccloud/compare/v1.0.0...v1.1.0) (2026-09-04)
 
 
