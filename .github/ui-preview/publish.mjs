@@ -14,6 +14,18 @@ import { formatTokenUsageMarkdown } from "./record.mjs";
 export const BEGIN_MARKER = "<!-- sccloud-ui-preview:begin -->";
 export const END_MARKER = "<!-- sccloud-ui-preview:end -->";
 export const PREVIEW_BRANCH = "ui-previews";
+export const MAX_RETAINED_MERGED_PRS = 80;
+
+export function extractReferencedPreviewShas(body, pr) {
+  const refs = new Set();
+  const prNum = Number(pr);
+  if (!Number.isInteger(prNum) || prNum <= 0) return refs;
+  const re = new RegExp(`pr-${prNum}/([0-9a-f]{7,40})(?=[/?#"')\\s]|$)`, "gi");
+  for (const m of String(body || "").matchAll(re)) {
+    refs.add(m[1].toLowerCase());
+  }
+  return refs;
+}
 
 export function isPreviewableFile(filename) {
   const f = String(filename || "").replace(/\\/g, "/");
@@ -251,15 +263,102 @@ function git(args, cwd, env = process.env) {
   return execFileSync("git", args, { cwd, env, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
 }
 
-async function pushMediaOrphan({ repo, token, pr, sha, inDir }) {
+async function listOpenPrNumbers(repo, token, ghApiImpl = ghApi) {
+  const openPrs = new Set();
+  for (let page = 1; page <= 10; page++) {
+    const batch = await ghApiImpl(repo, token, `/repos/${repo}/pulls?state=open&per_page=100&page=${page}`);
+    const list = Array.isArray(batch) ? batch : [];
+    for (const item of list) {
+      if (item && Number.isInteger(Number(item.number))) {
+        openPrs.add(Number(item.number));
+      }
+    }
+    if (list.length < 100) break;
+  }
+  return openPrs;
+}
+
+async function pruneUnreferencedShaDirs(prDir, keepShas) {
+  if (!keepShas || keepShas.size === 0) return;
+  for (const ent of await fs.readdir(prDir, { withFileTypes: true }).catch(() => [])) {
+    if (!ent.isDirectory()) continue;
+    const nameLower = ent.name.toLowerCase();
+    const matched = keepShas.has(nameLower) || [...keepShas].some((ref) => ref.startsWith(nameLower));
+    if (!matched) {
+      await fs.rm(path.join(prDir, ent.name), { recursive: true, force: true });
+    }
+  }
+}
+
+export async function prunePreviewWorktree({
+  work,
+  currentPr,
+  openPrs,
+  fetchPrInfo,
+  maxMergedPrs = MAX_RETAINED_MERGED_PRS,
+}) {
+  const closedPrs = [];
+  for (const entry of await fs.readdir(work).catch(() => [])) {
+    const m = /^pr-(\d+)$/.exec(entry);
+    if (!m) continue;
+    const num = Number(m[1]);
+    if (num === currentPr || openPrs.has(num)) continue;
+    closedPrs.push({ num, entry });
+  }
+  closedPrs.sort((a, b) => b.num - a.num);
+
+  let keptMerged = 0;
+  for (const { num, entry } of closedPrs) {
+    const prDir = path.join(work, entry);
+    if (keptMerged >= maxMergedPrs) {
+      await fs.rm(prDir, { recursive: true, force: true });
+      continue;
+    }
+    const mergedMarkerPath = path.join(prDir, ".merged");
+    const hasMergedMarker = await fs.stat(mergedMarkerPath).then(() => true, () => false);
+    if (hasMergedMarker) {
+      keptMerged += 1;
+      continue;
+    }
+    const info = await fetchPrInfo(num);
+    if (info?.merged_at) {
+      const refs = extractReferencedPreviewShas(info.body, num);
+      await pruneUnreferencedShaDirs(prDir, refs);
+      await fs.writeFile(mergedMarkerPath, JSON.stringify({ merged_at: info.merged_at }) + "\n", "utf8");
+      keptMerged += 1;
+    } else {
+      await fs.rm(prDir, { recursive: true, force: true });
+    }
+  }
+}
+
+export async function pushMediaOrphan({
+  repo,
+  token,
+  pr,
+  sha,
+  inDir,
+  currentPrBody = "",
+  isMerged = false,
+  remoteUrl = "",
+  ghApiImpl = ghApi,
+  maxMergedPrs = MAX_RETAINED_MERGED_PRS,
+}) {
   const work = await fs.mkdtemp(path.join(os.tmpdir(), "sccloud-ui-previews-"));
-  const remote = `https://github.com/${repo}.git`;
-  const authEnv = buildGitAuthEnv(token);
+  const remote = remoteUrl || `https://github.com/${repo}.git`;
+  const authEnv = token ? buildGitAuthEnv(token) : process.env;
   git(["init", "-q"], work);
   git(["config", "user.name", "github-actions[bot]"], work);
   git(["config", "user.email", "41898282+github-actions[bot]@users.noreply.github.com"], work);
 
-  const openPrs = new Set((await ghApi(repo, token, `/repos/${repo}/pulls?state=open&per_page=100`)).map((p) => p.number));
+  const openPrs = await listOpenPrNumbers(repo, token, ghApiImpl);
+  const prInfoCache = new Map();
+  const fetchPrInfo = async (num) => {
+    if (!prInfoCache.has(num)) {
+      prInfoCache.set(num, await ghApiImpl(repo, token, `/repos/${repo}/pulls/${num}`, {}, true));
+    }
+    return prInfoCache.get(num);
+  };
   const shortSha = sha.slice(0, 7);
   const manifest = JSON.parse(await fs.readFile(path.join(inDir, "manifest.json"), "utf8"));
 
@@ -270,16 +369,25 @@ async function pushMediaOrphan({ repo, token, pr, sha, inDir }) {
         git(["fetch", "-q", "--depth=1", remote, PREVIEW_BRANCH], work, authEnv);
         base = git(["rev-parse", "FETCH_HEAD"], work);
         git(["checkout", "-q", "-f", "--detach", "FETCH_HEAD"], work);
+        git(["clean", "-fdq"], work);
       } catch {
         // First orphan commit on ui-previews branch.
       }
-      for (const entry of await fs.readdir(work).catch(() => [])) {
-        const m = /^pr-(\d+)$/.exec(entry);
-        if (m && !openPrs.has(Number(m[1]))) {
-          await fs.rm(path.join(work, entry), { recursive: true, force: true });
-        }
-      }
-      const dest = path.join(work, `pr-${pr}`, shortSha);
+      await prunePreviewWorktree({
+        work,
+        currentPr: pr,
+        openPrs,
+        fetchPrInfo,
+        maxMergedPrs,
+      });
+      const prDir = path.join(work, `pr-${pr}`);
+      const keepShas = isMerged
+        ? new Set([shortSha.toLowerCase()])
+        : extractReferencedPreviewShas(currentPrBody, pr);
+      keepShas.add(shortSha.toLowerCase());
+      await pruneUnreferencedShaDirs(prDir, keepShas);
+
+      const dest = path.join(prDir, shortSha);
       await fs.rm(dest, { recursive: true, force: true });
       await fs.mkdir(dest, { recursive: true });
       for (const f of await fs.readdir(inDir)) {
@@ -290,6 +398,9 @@ async function pushMediaOrphan({ repo, token, pr, sha, inDir }) {
         }
       }
       await fs.writeFile(path.join(dest, "index.html"), renderPlayerHtml({ repo, pr, sha, manifest }), "utf8");
+      if (isMerged) {
+        await fs.writeFile(path.join(prDir, ".merged"), JSON.stringify({ merged: true }) + "\n", "utf8");
+      }
       await fs.writeFile(path.join(work, ".nojekyll"), "", "utf8");
       await fs.writeFile(
         path.join(work, "index.html"),
@@ -472,7 +583,15 @@ async function publishCmd() {
     return;
   }
 
-  await pushMediaOrphan({ repo, token, pr, sha, inDir });
+  await pushMediaOrphan({
+    repo,
+    token,
+    pr,
+    sha,
+    inDir,
+    currentPrBody: p.body || "",
+    isMerged: Boolean(p.merged_at),
+  });
   const { pagesBase, pagesLive } = await resolvePagesStatus({ repo, token, pr, sha });
   const md = renderPrSection({ repo, pr, sha, manifest, runURL, pagesBase, pagesLive });
   await patchPrBlock(repo, token, pr, md, sha);
