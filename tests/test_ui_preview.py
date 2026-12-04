@@ -145,6 +145,7 @@ import {{
   BEGIN_MARKER,
   END_MARKER,
   buildGitAuthEnv,
+  extractReferencedPreviewShas,
   formatTokenUsageSummaryMd,
   isPreviewableFile,
   replacePreviewBlock,
@@ -328,12 +329,281 @@ assert.ok(usageMd.includes("1,200"));
 assert.ok(usageMd.includes("1,350"));
 assert.ok(usageMd.includes("plan-attempt-1"));
 assert.equal(formatTokenUsageSummaryMd(null), "");
+const refs112 = extractReferencedPreviewShas(mdPages, 112);
+assert.deepEqual([...refs112], ["abcdef1"]);
+const refsOther = extractReferencedPreviewShas("other pr-99/1234567/poster.png", 112);
+assert.equal(refsOther.size, 0);
 console.log("OK");
 """
         proc = _run_node(script)
         self.assertEqual(proc.stdout.strip(), "OK")
         publish_src = PUBLISH_MJS.read_text(encoding="utf-8")
         self.assertNotIn("https://x-access-token:", publish_src)
+
+    def test_push_media_orphan_retains_merged_prs_and_prunes_unmerged(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ui-preview-orphan-") as tmp:
+            root = Path(tmp)
+            bare_repo = root / "bare.git"
+            subprocess.run(["git", "init", "--bare", str(bare_repo)], check=True, capture_output=True)
+            media_dir = root / "media"
+            media_dir.mkdir(parents=True)
+            (media_dir / "manifest.json").write_text(
+                json.dumps(
+                    {
+                        "summary": "ok",
+                        "video": "preview.mp4",
+                        "poster": "poster.png",
+                        "scenes": [{"title": "S", "shots": [{"file": "01.png", "caption": "cap"}]}],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            for name in ("poster.png", "01.png", "preview.mp4"):
+                (media_dir / name).write_bytes(b"fake-media-bytes")
+
+            script = f"""
+import assert from "node:assert/strict";
+import {{ execFileSync }} from "node:child_process";
+import {{ pushMediaOrphan }} from {json.dumps(PUBLISH_MJS.resolve().as_uri())};
+
+const bareRepo = {json.dumps(str(bare_repo))};
+const inDir = {json.dumps(str(media_dir))};
+const prState = new Map([
+  [130, {{ number: 130, state: "open", merged_at: null, body: "" }}],
+  [141, {{ number: 141, state: "open", merged_at: null, body: "" }}],
+  [142, {{ number: 142, state: "open", merged_at: null, body: "" }}],
+]);
+const forbidQueries = new Set();
+let throwTransient146 = false;
+
+const mockGhApi = async (_repo, _token, apiPath) => {{
+  if (apiPath.startsWith("/repos/") && apiPath.includes("/pulls?state=open")) {{
+    if (apiPath.includes("page=2")) return [];
+    return [...prState.values()].filter((p) => p.state === "open");
+  }}
+  const m = /\\/pulls\\/(\\d+)$/.exec(apiPath);
+  if (m) {{
+    const num = Number(m[1]);
+    if (forbidQueries.has(num)) {{
+      throw new Error(`unexpected duplicate query for cached PR #${{num}}`);
+    }}
+    if (num === 146 && throwTransient146) {{
+      throw new Error("GET /pulls/146: 500 internal error");
+    }}
+    return prState.get(num) || null;
+  }}
+  throw new Error(`unexpected api call: ${{apiPath}}`);
+}};
+
+const lsTree = () =>
+  execFileSync("git", ["--git-dir", bareRepo, "ls-tree", "-r", "--name-only", "ui-previews"], {{
+    encoding: "utf8",
+  }})
+    .trim()
+    .split(/\\r?\\n/)
+    .filter(Boolean);
+
+// Phase 1: publish initial open PRs #130, #141, #142
+for (const [num, sha] of [
+  [130, "aaa1111000"],
+  [141, "c043aed000"],
+  [142, "deadbee000"],
+]) {{
+  await pushMediaOrphan({{
+    repo: "WeiLabCPU/scCloud",
+    token: "",
+    pr: num,
+    sha,
+    inDir,
+    remoteUrl: bareRepo,
+    ghApiImpl: mockGhApi,
+    maxMergedPrs: 2,
+  }});
+}}
+
+// Phase 2: merge #130 & #141, close #142 unmerged, push 3 commits on open #146
+prState.set(130, {{
+  number: 130,
+  state: "closed",
+  merged_at: "2026-12-01T00:00:00Z",
+  body: "![](https://github.com/WeiLabCPU/scCloud/blob/ui-previews/pr-130/aaa1111/poster.png?raw=true)",
+}});
+prState.set(141, {{
+  number: 141,
+  state: "closed",
+  merged_at: "2026-12-03T10:37:45Z",
+  body: "![](https://github.com/WeiLabCPU/scCloud/blob/ui-previews/pr-141/c043aed/poster.png?raw=true)",
+}});
+prState.set(142, {{ number: 142, state: "closed", merged_at: null, body: "" }});
+
+prState.set(146, {{ number: 146, state: "open", merged_at: null, body: "" }});
+await pushMediaOrphan({{
+  repo: "WeiLabCPU/scCloud",
+  token: "",
+  pr: 146,
+  sha: "b1d3641000",
+  inDir,
+  currentPrBody: "",
+  remoteUrl: bareRepo,
+  ghApiImpl: mockGhApi,
+  maxMergedPrs: 2,
+}});
+await pushMediaOrphan({{
+  repo: "WeiLabCPU/scCloud",
+  token: "",
+  pr: 146,
+  sha: "e8e66f4000",
+  inDir,
+  currentPrBody: "pr-146/b1d3641/poster.png",
+  remoteUrl: bareRepo,
+  ghApiImpl: mockGhApi,
+  maxMergedPrs: 2,
+}});
+await pushMediaOrphan({{
+  repo: "WeiLabCPU/scCloud",
+  token: "",
+  pr: 146,
+  sha: "f999999000",
+  inDir,
+  currentPrBody: "pr-146/e8e66f4/poster.png",
+  remoteUrl: bareRepo,
+  ghApiImpl: mockGhApi,
+  maxMergedPrs: 2,
+}});
+
+const treeMid = new Set(lsTree());
+assert.ok(treeMid.has("pr-141/c043aed/poster.png"));
+assert.ok(treeMid.has("pr-141/.merged"));
+assert.ok(treeMid.has("pr-130/aaa1111/poster.png"));
+assert.ok(treeMid.has("pr-130/.merged"));
+assert.ok(![...treeMid].some((f) => f.startsWith("pr-142/")));
+assert.ok(![...treeMid].some((f) => f.startsWith("pr-146/b1d3641/")));
+assert.ok(treeMid.has("pr-146/e8e66f4/poster.png"));
+assert.ok(treeMid.has("pr-146/f999999/poster.png"));
+
+// Phase 3: simulate transient 500 on /pulls/146; fail fast instead of deleting closed PRs
+prState.set(146, {{
+  number: 146,
+  state: "closed",
+  merged_at: "2026-12-04T00:00:00Z",
+  body: "![](https://github.com/WeiLabCPU/scCloud/blob/ui-previews/pr-146/f999999/poster.png?raw=true)",
+}});
+prState.set(148, {{ number: 148, state: "open", merged_at: null, body: "" }});
+throwTransient146 = true;
+await assert.rejects(
+  pushMediaOrphan({{
+    repo: "WeiLabCPU/scCloud",
+    token: "",
+    pr: 148,
+    sha: "1480000000",
+    inDir,
+    remoteUrl: bareRepo,
+    ghApiImpl: mockGhApi,
+    maxMergedPrs: 2,
+  }}),
+  /500 internal error/
+);
+throwTransient146 = false;
+assert.ok(lsTree().includes("pr-146/f999999/poster.png"));
+
+// Phase 4: merge #146, forbid re-querying #130/#141 (.merged cache + cap), publish open #148
+forbidQueries.add(130);
+forbidQueries.add(141);
+await pushMediaOrphan({{
+  repo: "WeiLabCPU/scCloud",
+  token: "",
+  pr: 148,
+  sha: "1480000000",
+  inDir,
+  remoteUrl: bareRepo,
+  ghApiImpl: mockGhApi,
+  maxMergedPrs: 2,
+}});
+
+const treeEnd = new Set(lsTree());
+assert.ok(treeEnd.has("pr-146/f999999/poster.png"));
+assert.ok(treeEnd.has("pr-146/.merged"));
+assert.ok(![...treeEnd].some((f) => f.startsWith("pr-146/e8e66f4/")));
+assert.ok(treeEnd.has("pr-141/c043aed/poster.png"));
+assert.ok(![...treeEnd].some((f) => f.startsWith("pr-130/")));
+assert.ok(treeEnd.has("pr-148/1480000/poster.png"));
+
+// Phase 5: merged PR with zero referenced preview URLs removes stale dir & spares quota
+prState.set(147, {{ number: 147, state: "open", merged_at: null, body: "" }});
+await pushMediaOrphan({{
+  repo: "WeiLabCPU/scCloud",
+  token: "",
+  pr: 147,
+  sha: "1470000000",
+  inDir,
+  remoteUrl: bareRepo,
+  ghApiImpl: mockGhApi,
+  maxMergedPrs: 2,
+}});
+prState.set(147, {{ number: 147, state: "closed", merged_at: "2026-12-04T01:00:00Z", body: "preview removed" }});
+prState.set(149, {{ number: 149, state: "open", merged_at: null, body: "" }});
+forbidQueries.add(146);
+await pushMediaOrphan({{
+  repo: "WeiLabCPU/scCloud",
+  token: "",
+  pr: 149,
+  sha: "1490000000",
+  inDir,
+  remoteUrl: bareRepo,
+  ghApiImpl: mockGhApi,
+  maxMergedPrs: 2,
+}});
+const treeAfterEmptyMerged = new Set(lsTree());
+assert.ok(![...treeAfterEmptyMerged].some((f) => f.startsWith("pr-147/")));
+assert.ok(treeAfterEmptyMerged.has("pr-146/f999999/poster.png"));
+assert.ok(treeAfterEmptyMerged.has("pr-141/c043aed/poster.png"));
+assert.ok(treeAfterEmptyMerged.has("pr-149/1490000/poster.png"));
+
+// Phase 6: out-of-order merge timestamps rank by merged_at, not PR number (#96 < #141 but merged newer)
+prState.set(96, {{ number: 96, state: "open", merged_at: null, body: "" }});
+await pushMediaOrphan({{
+  repo: "WeiLabCPU/scCloud",
+  token: "",
+  pr: 96,
+  sha: "0960000000",
+  inDir,
+  remoteUrl: bareRepo,
+  ghApiImpl: mockGhApi,
+  maxMergedPrs: 2,
+}});
+prState.set(96, {{
+  number: 96,
+  state: "closed",
+  merged_at: "2026-12-05T00:00:00Z",
+  body: "![](https://github.com/WeiLabCPU/scCloud/blob/ui-previews/pr-96/0960000/poster.png?raw=true)",
+}});
+prState.set(149, {{ number: 149, state: "closed", merged_at: null, body: "" }});
+prState.set(150, {{ number: 150, state: "open", merged_at: null, body: "" }});
+await pushMediaOrphan({{
+  repo: "WeiLabCPU/scCloud",
+  token: "",
+  pr: 150,
+  sha: "1500000000",
+  inDir,
+  remoteUrl: bareRepo,
+  ghApiImpl: mockGhApi,
+  maxMergedPrs: 2,
+}});
+const treeOutOfOrder = new Set(lsTree());
+assert.ok(treeOutOfOrder.has("pr-96/0960000/poster.png"));
+assert.ok(treeOutOfOrder.has("pr-96/.merged"));
+assert.equal(
+  JSON.parse(execFileSync("git", ["--git-dir", bareRepo, "show", "ui-previews:pr-96/.merged"], {{ encoding: "utf8" }})).merged_at,
+  "2026-12-05T00:00:00Z"
+);
+assert.ok(treeOutOfOrder.has("pr-146/f999999/poster.png"));
+assert.ok(![...treeOutOfOrder].some((f) => f.startsWith("pr-141/")));
+assert.ok(![...treeOutOfOrder].some((f) => f.startsWith("pr-149/")));
+assert.ok(treeOutOfOrder.has("pr-150/1500000/poster.png"));
+console.log("OK");
+"""
+            proc = _run_node(script)
+            self.assertEqual(proc.stdout.strip(), "OK")
 
     def test_seed_default_params_and_group_selection(self) -> None:
         script = f"""
