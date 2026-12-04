@@ -9,6 +9,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { formatTokenUsageMarkdown } from "./record.mjs";
 
 export const BEGIN_MARKER = "<!-- sccloud-ui-preview:begin -->";
 export const END_MARKER = "<!-- sccloud-ui-preview:end -->";
@@ -422,6 +423,24 @@ export function formatIncompletePreviewSection({ sha, recordResult = "failure", 
   return md;
 }
 
+export function formatTokenUsageSummaryMd(tokenUsage) {
+  return formatTokenUsageMarkdown(tokenUsage);
+}
+
+async function appendTokenUsageStepSummary(pr, sha, manifest) {
+  const summaryPath = process.env.GITHUB_STEP_SUMMARY;
+  if (!summaryPath || !manifest?.tokenUsage) return;
+  const body = formatTokenUsageSummaryMd(manifest.tokenUsage);
+  if (!body) return;
+  await fs
+    .appendFile(
+      summaryPath,
+      `### UI Preview LLM Token Usage (\`#${pr}\` @ \`${String(sha || "").slice(0, 7)}\`)\n\n${body}\n`,
+      "utf8"
+    )
+    .catch(() => {});
+}
+
 async function publishCmd() {
   const repo = process.env.REPO || process.env.GITHUB_REPOSITORY;
   const token = process.env.GH_TOKEN || process.env.GITHUB_TOKEN;
@@ -449,6 +468,7 @@ async function publishCmd() {
   if (!shouldPublishPreviewMedia(manifest, recordResult)) {
     const md = formatIncompletePreviewSection({ sha, recordResult, manifest, runURL });
     await patchPrBlock(repo, token, pr, md, sha);
+    await appendTokenUsageStepSummary(pr, sha, manifest);
     return;
   }
 
@@ -456,6 +476,7 @@ async function publishCmd() {
   const { pagesBase, pagesLive } = await resolvePagesStatus({ repo, token, pr, sha });
   const md = renderPrSection({ repo, pr, sha, manifest, runURL, pagesBase, pagesLive });
   await patchPrBlock(repo, token, pr, md, sha);
+  await appendTokenUsageStepSummary(pr, sha, manifest);
 }
 
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);

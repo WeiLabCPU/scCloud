@@ -145,6 +145,7 @@ import {{
   BEGIN_MARKER,
   END_MARKER,
   buildGitAuthEnv,
+  formatTokenUsageSummaryMd,
   isPreviewableFile,
   replacePreviewBlock,
   renderPlayerHtml,
@@ -308,6 +309,25 @@ assert.equal(gitEnv.GIT_CONFIG_COUNT, "1");
 assert.equal(gitEnv.GIT_CONFIG_KEY_0, "http.https://github.com/.extraheader");
 assert.ok(gitEnv.GIT_CONFIG_VALUE_0.startsWith("AUTHORIZATION: basic "));
 assert.ok(!gitEnv.GIT_CONFIG_VALUE_0.includes("ghs_secret_tok"));
+
+const usageMd = formatTokenUsageSummaryMd({{
+  calls: 2,
+  reported_calls: 2,
+  prompt_tokens: 1200,
+  cached_tokens: 300,
+  completion_tokens: 150,
+  reasoning_tokens: 40,
+  total_tokens: 1350,
+  turns: [
+    {{ label: "plan-attempt-1", model: "gpt-6-luna", prompt_tokens: 1000, cached_tokens: 200, completion_tokens: 120, reasoning_tokens: 30, total_tokens: 1120, has_usage: true }},
+    {{ label: "repair-attempt-1", model: "gpt-6-luna", prompt_tokens: 200, cached_tokens: 100, completion_tokens: 30, reasoning_tokens: 10, total_tokens: 230, has_usage: true }},
+  ],
+}});
+assert.ok(usageMd.includes("| Calls | Input (Prompt) |"));
+assert.ok(usageMd.includes("1,200"));
+assert.ok(usageMd.includes("1,350"));
+assert.ok(usageMd.includes("plan-attempt-1"));
+assert.equal(formatTokenUsageSummaryMd(null), "");
 console.log("OK");
 """
         proc = _run_node(script)
@@ -353,6 +373,12 @@ console.log("OK");
                 length = int(self.headers.get("Content-Length", "0"))
                 body = json.loads(self.rfile.read(length).decode("utf-8"))
                 captured.append({"method": "POST", "path": self.path, "headers": dict(self.headers), "body": body})
+                if self.path.startswith("/strict/") and "stream_options" in body:
+                    self.send_response(400)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(b'{"error":{"message":"Unknown parameter: stream_options"}}')
+                    return
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
                 self.end_headers()
@@ -360,6 +386,7 @@ console.log("OK");
                     'data: {"choices":[{"delta":{"reasoning_content":"thinking..."}}]}\n\n',
                     'data: {"choices":[{"delta":{"content":"```json\\n{\\"ui_change\\":true,"}}]}\n\n',
                     'data: {"choices":[{"delta":{"content":"\\"summary\\":\\"验证完成\\",\\"scenes\\":[]}\\n```"}}]}\n\n',
+                    'data: {"choices":[],"usage":{"prompt_tokens":320,"completion_tokens":45,"total_tokens":365,"prompt_tokens_details":{"cached_tokens":80},"completion_tokens_details":{"reasoning_tokens":15}}}\n\n',
                     "data: [DONE]\n\n",
                 ]
                 for chunk in chunks:
@@ -373,6 +400,7 @@ console.log("OK");
         thread.start()
         try:
             base_url = f"http://127.0.0.1:{server.server_port}/zen/go/v1"
+            strict_base_url = f"http://127.0.0.1:{server.server_port}/strict"
             secret = "sk-test-secret-9876543210-zyx"
             b64_secret = base64.b64encode(secret.encode("utf-8")).decode("utf-8")
             script = f"""
@@ -380,6 +408,8 @@ import assert from "node:assert/strict";
 import {{
   callLlmJson,
   buildSecretNeedles,
+  createTokenUsageTracker,
+  formatTokenUsageMarkdown,
   isAllowedBrowserUrl,
   scanTextForSecrets,
   resolveLlmConfig,
@@ -395,9 +425,48 @@ assert.equal(isAllowedBrowserUrl("https://fonts.googleapis.com/css2"), false);
 const cfg = resolveLlmConfig({{ LLM_API_KEY: {json.dumps(secret)}, LLM_BASE_URL: {json.dumps(base_url)} }});
 assert.equal(cfg.baseUrl, {json.dumps(base_url)});
 
-const result = await callLlmJson([{{ role: "user", content: "plan" }}], {{ config: cfg, sessionId: "sess-uuid-001" }});
+const usageTracker = createTokenUsageTracker();
+const result = await callLlmJson([{{ role: "user", content: "plan" }}], {{
+  config: cfg,
+  sessionId: "sess-uuid-001",
+  usageTracker,
+  label: "plan-attempt-1",
+}});
 assert.equal(result.ui_change, true);
 assert.equal(result.summary, "验证完成");
+
+const snap1 = usageTracker.summary();
+assert.equal(snap1.calls, 1);
+assert.equal(snap1.reported_calls, 1);
+assert.equal(snap1.prompt_tokens, 320);
+assert.equal(snap1.cached_tokens, 80);
+assert.equal(snap1.completion_tokens, 45);
+assert.equal(snap1.reasoning_tokens, 15);
+assert.equal(snap1.total_tokens, 365);
+
+const strictCfg = resolveLlmConfig({{ LLM_API_KEY: {json.dumps(secret)}, LLM_BASE_URL: {json.dumps(strict_base_url)} }});
+const strictRes = await callLlmJson([{{ role: "user", content: "repair" }}], {{
+  config: strictCfg,
+  sessionId: "sess-uuid-001",
+  usageTracker,
+  label: "repair-attempt-1",
+}});
+assert.equal(strictRes.ui_change, true);
+
+const snap2 = usageTracker.summary();
+assert.equal(snap2.calls, 2);
+assert.equal(snap2.reported_calls, 2);
+assert.equal(snap2.prompt_tokens, 640);
+assert.equal(snap2.cached_tokens, 160);
+assert.equal(snap2.completion_tokens, 90);
+assert.equal(snap2.reasoning_tokens, 30);
+assert.equal(snap2.total_tokens, 730);
+const renderedUsageMd = formatTokenUsageMarkdown(snap2);
+assert.ok(renderedUsageMd.includes("Per-call breakdown (2)"));
+assert.ok(renderedUsageMd.includes("plan-attempt-1"));
+assert.ok(renderedUsageMd.includes("repair-attempt-1"));
+assert.ok(renderedUsageMd.includes("640"));
+assert.ok(renderedUsageMd.includes("730"));
 
 const needles = buildSecretNeedles({{
   secretsEnv: JSON.stringify({{ LLM_API_KEY: {json.dumps(secret)}, SHORT: "abc" }}),
@@ -411,13 +480,22 @@ assert.ok(scanTextForSecrets("leaked jwt: eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9",
 console.log("OK");
 """
             proc = _run_node(script)
-            self.assertEqual(proc.stdout.strip(), "OK")
+            stdout_lines = proc.stdout.strip().splitlines()
+            self.assertEqual(stdout_lines[-1], "OK")
+            self.assertIn(
+                "[ui-preview:record] llm-usage label=plan-attempt-1 model=gpt-6-luna prompt=320 cached=80 completion=45 reasoning=15 total=365",
+                proc.stdout,
+            )
+            self.assertIn(
+                "[ui-preview:record] llm-usage label=repair-attempt-1 model=gpt-6-luna prompt=320 cached=80 completion=45 reasoning=15 total=365",
+                proc.stdout,
+            )
         finally:
             server.shutdown()
             server.server_close()
 
         posts = [c for c in captured if c["method"] == "POST"]
-        self.assertEqual(len(posts), 1)
+        self.assertEqual(len(posts), 3)
         post = posts[0]
         lower_headers = {k.lower(): v for k, v in post["headers"].items()}
         self.assertEqual(lower_headers.get("x-opencode-session"), "sess-uuid-001")
@@ -425,7 +503,12 @@ console.log("OK");
         self.assertEqual(lower_headers.get("authorization"), "Bearer sk-test-secret-9876543210-zyx")
         self.assertEqual(post["body"].get("model"), "gpt-6-luna")
         self.assertIs(post["body"].get("stream"), True)
+        self.assertEqual(post["body"].get("stream_options"), {"include_usage": True})
         self.assertNotIn("temperature", post["body"])
+        self.assertEqual(posts[1]["path"], "/strict/chat/completions")
+        self.assertEqual(posts[1]["body"].get("stream_options"), {"include_usage": True})
+        self.assertEqual(posts[2]["path"], "/strict/chat/completions")
+        self.assertNotIn("stream_options", posts[2]["body"])
 
     def test_extract_code_context_hunks_and_component_imports(self) -> None:
         with tempfile.TemporaryDirectory(prefix="ui-preview-ctx-") as tmp:

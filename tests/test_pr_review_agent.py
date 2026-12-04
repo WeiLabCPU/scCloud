@@ -210,7 +210,13 @@ class PRReviewAgentTests(unittest.TestCase):
                                 ],
                             }
                         }
-                    ]
+                    ],
+                    "usage": {
+                        "prompt_tokens": 120,
+                        "completion_tokens": 30,
+                        "total_tokens": 150,
+                        "prompt_tokens_details": {"cached_tokens": 20},
+                    },
                 }
             ).encode("utf-8")
 
@@ -223,7 +229,12 @@ class PRReviewAgentTests(unittest.TestCase):
                                 "content": "**Findings**\n- None.\n\n**Summary**\nReview mode: initial\n✅ No blocking issues.\n\n**Testing**\nNot run (automation)",
                             }
                         }
-                    ]
+                    ],
+                    "usage": {
+                        "prompt_tokens": 250,
+                        "completion_tokens": 50,
+                        "total_tokens": 300,
+                    },
                 }
             ).encode("utf-8")
 
@@ -257,11 +268,13 @@ class PRReviewAgentTests(unittest.TestCase):
                 posted_calls.append((args, stdin_text))
                 return 0, "{}", ""
 
+            summary_path = repo / "step-summary.md"
             env_patch = {
                 "LLM_API_KEY": "sk-test-secret",
                 "LLM_BASE_URL": "https://opencode.ai/zen/go/v1",
                 "LLM_MODEL": "gpt-6-luna",
                 "GH_TOKEN": "ghs-test-token",
+                "GITHUB_STEP_SUMMARY": str(summary_path),
             }
             with (
                 patch.dict("os.environ", env_patch, clear=False),
@@ -296,6 +309,17 @@ class PRReviewAgentTests(unittest.TestCase):
             self.assertNotIn("✅", posted_json["body"])
             self.assertIn("No blocking issues.", posted_json["body"])
             self.assertTrue(posted_json["body"].endswith(BOT_MARKER))
+            self.assertEqual(result["token_usage"]["calls"], 2)
+            self.assertEqual(result["token_usage"]["reported_calls"], 2)
+            self.assertEqual(result["token_usage"]["prompt_tokens"], 370)
+            self.assertEqual(result["token_usage"]["cached_tokens"], 20)
+            self.assertEqual(result["token_usage"]["completion_tokens"], 80)
+            self.assertEqual(result["token_usage"]["total_tokens"], 450)
+            summary_md = summary_path.read_text(encoding="utf-8")
+            self.assertIn("#### LLM Token Usage", summary_md)
+            self.assertIn("370", summary_md)
+            self.assertIn("80", summary_md)
+            self.assertIn("450", summary_md)
 
             # Verify stale-head check skips posting when live head moved during review
             responses.extend([turn_1_payload, turn_2_payload])
