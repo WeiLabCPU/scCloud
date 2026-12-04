@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>#112 scCloud 界面预览 · 7f8e33c</title>
+<style>
+  :root{color-scheme:light dark;--bg:#faf7f2;--fg:#1f1c18;--muted:#6b6257;--card:#fff;--line:#e4ddd3;--accent:#c86019}
+  @media(prefers-color-scheme:dark){:root{--bg:#15120f;--fg:#f4efe8;--muted:#a99f93;--card:#211c17;--line:#362e26;--accent:#e07828}}
+  body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.6 -apple-system,"Segoe UI","PingFang SC","Noto Sans CJK SC",sans-serif}
+  main{max-width:1360px;margin:0 auto;padding:28px 18px 64px}
+  h1{font-size:22px;margin:0 0 6px}
+  .meta{color:var(--muted);font-size:13px;margin:0 0 22px}
+  a{color:var(--accent)}
+  figure{margin:0 0 28px;background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px;box-shadow:0 4px 16px rgba(0,0,0,.06)}
+  video,img{display:block;width:100%;height:auto;border-radius:8px;background:#000}
+  figcaption{color:var(--muted);font-size:13px;margin-top:10px;text-align:center}
+  .warn{border-left:4px solid var(--accent);padding:10px 14px;background:var(--card);border-radius:8px;margin-bottom:20px;font-size:13px}
+  .compare-grid{display:grid;grid-template-columns:1fr 1fr;gap:12px}.compare-col{min-width:0}.compare-tag{font-size:12px;font-weight:600;color:var(--muted);margin:0 0 6px;text-align:center}@media(max-width:760px){.compare-grid{grid-template-columns:1fr}}
+</style>
+<main>
+  <h1>#112 界面与端到端流程预览</h1>
+  <p class="meta">commit 7f8e33c · <a href="https://github.com/WeiLabCPU/scCloud/pull/112">返回 PR</a></p>
+  
+  <figure><video src="preview.mp4" controls autoplay muted playsinline poster="poster.png"></video></figure>
+  <figure><div class="compare-grid"><div class="compare-col"><div class="compare-tag">修改前（主干）</div><img src="01-single-cluster-first-open-before.png" alt="修改前：查看首次打开「单簇特征分布图」标签页的选择区"></div><div class="compare-col"><div class="compare-tag">修改后（当前 PR）</div><img src="01-single-cluster-first-open-after.png" alt="修改后：查看首次打开「单簇特征分布图」标签页的选择区"></div></div><figcaption>单簇特征分布图的选择与生成 · 查看首次打开「单簇特征分布图」标签页的选择区</figcaption></figure>
+  <figure><div class="compare-grid"><div class="compare-col"><div class="compare-tag">修改前（主干）</div><img src="02-single-cluster-generated-before.png" alt="修改前：查看点击「生成表达特征图」后的结果区"></div><div class="compare-col"><div class="compare-tag">修改后（当前 PR）</div><img src="02-single-cluster-generated-after.png" alt="修改后：查看点击「生成表达特征图」后的结果区"></div></div><figcaption>单簇特征分布图的选择与生成 · 查看点击「生成表达特征图」后的结果区</figcaption></figure>
+  <figure><div class="compare-grid"><div class="compare-col"><div class="compare-tag">修改前（主干）</div><img src="03-pairwise-first-open-before.png" alt="修改前：查看首次打开「双簇对比表」标签页的选择区"></div><div class="compare-col"><div class="compare-tag">修改后（当前 PR）</div><img src="03-pairwise-first-open-after.png" alt="修改后：查看首次打开「双簇对比表」标签页的选择区"></div></div><figcaption>双簇对比表的选择与生成 · 查看首次打开「双簇对比表」标签页的选择区</figcaption></figure>
+  <figure><div class="compare-grid"><div class="compare-col"><div class="compare-tag">修改前（主干）</div><img src="04-pairwise-generated-before.png" alt="修改前：查看点击「进行分组差异分析」后的结果区"></div><div class="compare-col"><div class="compare-tag">修改后（当前 PR）</div><img src="04-pairwise-generated-after.png" alt="修改后：查看点击「进行分组差异分析」后的结果区"></div></div><figcaption>双簇对比表的选择与生成 · 查看点击「进行分组差异分析」后的结果区</figcaption></figure>
+  <figure><div class="compare-grid"><div class="compare-col"><div class="compare-tag">修改前（主干）</div><img src="05-single-cluster-return-before.png" alt="修改前：查看返回后的单簇特征分布图区域"></div><div class="compare-col"><div class="compare-tag">修改后（当前 PR）</div><img src="05-single-cluster-return-after.png" alt="修改后：查看返回后的单簇特征分布图区域"></div></div><figcaption>切换步骤后返回差异基因 · 查看返回后的单簇特征分布图区域</figcaption></figure>
+  <figure><div class="compare-grid"><div class="compare-col"><div class="compare-tag">修改前（主干）</div><img src="06-pairwise-return-before.png" alt="修改前：查看返回后的双簇对比表区域"></div><div class="compare-col"><div class="compare-tag">修改后（当前 PR）</div><img src="06-pairwise-return-after.png" alt="修改后：查看返回后的双簇对比表区域"></div></div><figcaption>切换步骤后返回差异基因 · 查看返回后的双簇对比表区域</figcaption></figure>
+</main>
+</html>

@@ -1,0 +1,54 @@
+{
+  "summary": "更新 UI Preview 录制器的定位与滚动逻辑：按文字匹配时优先选择最内层可点击节点，并处理祖先禁用状态。大纲过滤并转义包含小数点或斜杠的 Tailwind 类名，同时支持页面边缘滚动和按可见文字滚动。",
+  "mismatch": "",
+  "unseen": "未在隔离的 7 容器 Playwright 全流程中重放验证；本次录制计划仅覆盖真实页面中的相关定位与滚动路径。",
+  "comparison": false,
+  "scenes": [
+    {
+      "title": "重新配置后续分析并展开模块",
+      "shots": [
+        {
+          "file": "01-completed-analysis-before-reconfigure.png",
+          "caption": "查看已完成分析流程区域",
+          "width": 2560
+        },
+        {
+          "file": "02-phase2-configuration-area.png",
+          "caption": "查看后续分析配置区域",
+          "width": 2560
+        },
+        {
+          "file": "03-expanded-transcription-factor-module.png",
+          "caption": "查看展开后的转录因子调控分析区域",
+          "width": 2560
+        }
+      ]
+    },
+    {
+      "title": "查看差异基因结果标签页",
+      "shots": [
+        {
+          "file": "04-differential-genes-overview.png",
+          "caption": "查看差异基因结果区域",
+          "width": 2560
+        },
+        {
+          "file": "05-single-cluster-feature-tab.png",
+          "caption": "查看单簇特征分布图区域",
+          "width": 2560
+        }
+      ]
+    }
+  ],
+  "video": "preview.mp4",
+  "webp": "preview.webp",
+  "poster": "poster.png",
+  "durationSec": 28,
+  "repaired": [
+    "重新配置后续分析并展开模块 · scroll : nothing visible matches 转录因子调控分析 (0 total)",
+    "重新配置后续分析并展开模块 · scroll : nothing visible matches bottom (0 total)"
+  ],
+  "errors": [],
+  "leak": false,
+  "skipped": null
+}
