@@ -23,6 +23,7 @@ for extra in (ROOT / "scripts", ROOT / "tests"):
 
 from check_lessons_delta import compute_delta, parse_cursor_sha, write_github_outputs  # noqa: E402
 from nightly_lessons_agent import (  # noqa: E402
+    TokenUsageTracker,
     _build_lessons_diff,
     _build_prompts,
     _call_llm_turn,
@@ -32,7 +33,9 @@ from nightly_lessons_agent import (  # noqa: E402
     _resolve_openai_url,
     _select_preferred_model,
     _summarize_merged_pr,
+    format_token_usage_markdown,
     is_allowed_write_path,
+    normalize_token_usage,
     resolve_llm_config,
     run_agent,
     update_lessons_cursor,
@@ -408,6 +411,7 @@ class NightlyLessonsTests(unittest.TestCase):
             b'data: {"choices":[{"delta":{"content":"checked"}}]}\n',
             b'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_sse","type":"function","function":{"name":"read_","arguments":"{\\"path\\": "}}]}}]}\n',
             b'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"file","arguments":"\\"LESSONS.md\\"}"}}]}}]}\n',
+            b'data: {"choices":[],"usage":{"prompt_tokens":1500,"completion_tokens":400,"total_tokens":1900,"prompt_tokens_details":{"cached_tokens":900},"completion_tokens_details":{"reasoning_tokens":150}}}\n',
             b"data: [DONE]\n",
         ]
 
@@ -428,6 +432,7 @@ class NightlyLessonsTests(unittest.TestCase):
             captured_reqs.append(req)
             return _FakeSseResp(b"".join(sse_lines))
 
+        tracker = TokenUsageTracker()
         with patch("urllib.request.urlopen", side_effect=_fake_urlopen):
             text, calls, raw_msg = _call_llm_turn(
                 cfg,
@@ -435,6 +440,8 @@ class NightlyLessonsTests(unittest.TestCase):
                 [{"role": "user", "content": "review"}],
                 use_tools=True,
                 env={},
+                usage_sink=tracker,
+                turn_label="turn-1",
             )
 
         self.assertEqual(text, "Done: checked")
@@ -445,7 +452,116 @@ class NightlyLessonsTests(unittest.TestCase):
         self.assertEqual(raw_msg["reasoning_content"], "think-1 think-2")
         sent_payload = json.loads(captured_reqs[0].data.decode("utf-8"))  # type: ignore[attr-defined]
         self.assertTrue(sent_payload["stream"])
+        self.assertEqual(sent_payload["stream_options"], {"include_usage": True})
         self.assertNotIn("temperature", sent_payload)
+        self.assertEqual(tracker.calls, 1)
+        self.assertEqual(tracker.reported_calls, 1)
+        self.assertEqual(tracker.prompt_tokens, 1500)
+        self.assertEqual(tracker.cached_tokens, 900)
+        self.assertEqual(tracker.completion_tokens, 400)
+        self.assertEqual(tracker.reasoning_tokens, 150)
+        self.assertEqual(tracker.total_tokens, 1900)
+
+    def test_token_usage_tracker_anthropic_stream_options_fallback_and_summary(self) -> None:
+        import urllib.error
+
+        anth_norm = normalize_token_usage(
+            {
+                "input_tokens": 100,
+                "cache_read_input_tokens": 800,
+                "cache_creation_input_tokens": 200,
+                "output_tokens": 250,
+            },
+            provider="anthropic",
+        )
+        self.assertEqual(
+            anth_norm,
+            {
+                "prompt_tokens": 1100,
+                "cached_tokens": 800,
+                "completion_tokens": 250,
+                "reasoning_tokens": 0,
+                "total_tokens": 1350,
+            },
+        )
+
+        tracker = TokenUsageTracker()
+        tracker.record(
+            provider="openai",
+            model="gpt-6-luna",
+            label="turn-1",
+            raw_usage={
+                "prompt_tokens": 1500,
+                "completion_tokens": 400,
+                "total_tokens": 1900,
+                "prompt_tokens_details": {"cached_tokens": 900},
+                "completion_tokens_details": {"reasoning_tokens": 150},
+            },
+        )
+        md_with_usage = format_token_usage_markdown(tracker)
+        self.assertIn("#### LLM Token Usage", md_with_usage)
+        self.assertIn("1,500", md_with_usage)
+        self.assertIn("900", md_with_usage)
+        self.assertIn("400", md_with_usage)
+        self.assertIn("150", md_with_usage)
+        self.assertIn("1,900", md_with_usage)
+
+        no_usage = TokenUsageTracker()
+        no_usage.record(provider="openai", model="gpt-6-luna", label="turn-1", raw_usage=None)
+        self.assertIn("gateway did not return `usage`", format_token_usage_markdown(no_usage))
+
+        cfg = resolve_llm_config(
+            {
+                "LLM_API_KEY": "sk-generic",
+                "LLM_BASE_URL": "https://opencode.ai/zen/go/v1",
+                "LLM_MODEL": "gpt-6-luna",
+            }
+        )
+        seen_payloads: list[dict[str, object]] = []
+
+        class _OkJsonResp(BytesIO):
+            def __enter__(self) -> "_OkJsonResp":
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                self.close()
+
+        def _fake_fallback_urlopen(req: object, timeout: int = 240) -> _OkJsonResp:
+            payload = json.loads(req.data.decode("utf-8"))  # type: ignore[attr-defined]
+            seen_payloads.append(payload)
+            if "stream_options" in payload:
+                raise urllib.error.HTTPError(
+                    url="https://opencode.ai/zen/go/v1/chat/completions",
+                    code=400,
+                    msg="Bad Request",
+                    hdrs={},  # type: ignore[arg-type]
+                    fp=BytesIO(b'{"error":{"message":"Unknown parameter: stream_options"}}'),
+                )
+            return _OkJsonResp(
+                json.dumps(
+                    {
+                        "choices": [{"message": {"role": "assistant", "content": "OK"}}],
+                        "usage": {"prompt_tokens": 320, "completion_tokens": 45, "total_tokens": 365},
+                    }
+                ).encode("utf-8")
+            )
+
+        fb_tracker = TokenUsageTracker()
+        with patch("urllib.request.urlopen", side_effect=_fake_fallback_urlopen):
+            txt, _calls, _raw = _call_llm_turn(
+                cfg,
+                "sys",
+                [{"role": "user", "content": "hi"}],
+                use_tools=False,
+                env={},
+                usage_sink=fb_tracker,
+                turn_label="fallback-turn",
+            )
+        self.assertEqual(txt, "OK")
+        self.assertEqual(len(seen_payloads), 2)
+        self.assertIn("stream_options", seen_payloads[0])
+        self.assertNotIn("stream_options", seen_payloads[1])
+        self.assertEqual(fb_tracker.total_tokens, 365)
 
     def test_extract_pr_numbers_from_log(self) -> None:
         log_text = (
@@ -582,8 +698,11 @@ class NightlyLessonsTests(unittest.TestCase):
             final_summary="Added fenced lesson.",
             before_lessons=before_fenced,
             after_lessons=after_fenced,
+            token_usage={"calls": 1, "reported_calls": 1, "prompt_tokens": 1200, "cached_tokens": 600, "completion_tokens": 300, "reasoning_tokens": 50, "total_tokens": 1500, "turns": []},
             env={},
         )
+        self.assertIn("#### LLM Token Usage", fenced_md)
+        self.assertIn("1,200", fenced_md)
         self.assertIn("#### `LESSONS.md` Changes", fenced_md)
         self.assertIn("--- a/LESSONS.md", fenced_md)
         self.assertIn("+++ b/LESSONS.md", fenced_md)

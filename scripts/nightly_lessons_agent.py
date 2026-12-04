@@ -166,6 +166,202 @@ class LLMConfig:
     candidate_models: tuple[str, ...] = ()
 
 
+def _coerce_usage_int(value: Any) -> int:
+    """Safely coerce a provider token count value into a non-negative integer."""
+    if isinstance(value, bool) or value is None:
+        return 0
+    try:
+        num = int(value)
+    except (TypeError, ValueError):
+        return 0
+    return num if num > 0 else 0
+
+
+def normalize_token_usage(
+    raw_usage: Mapping[str, Any] | None, provider: str = "openai"
+) -> dict[str, int] | None:
+    """Normalize OpenAI/Anthropic token usage payloads into canonical integer counters."""
+    if not isinstance(raw_usage, Mapping) or not raw_usage:
+        return None
+    norm_provider = str(provider or "openai").strip().lower()
+    if norm_provider == "anthropic":
+        uncached_in = _coerce_usage_int(raw_usage.get("input_tokens"))
+        cache_read = _coerce_usage_int(raw_usage.get("cache_read_input_tokens"))
+        cache_write = _coerce_usage_int(raw_usage.get("cache_creation_input_tokens"))
+        prompt_tokens = uncached_in + cache_read + cache_write
+        cached_tokens = cache_read
+        completion_tokens = _coerce_usage_int(raw_usage.get("output_tokens"))
+        reasoning_tokens = 0
+        total_tokens = _coerce_usage_int(raw_usage.get("total_tokens")) or (
+            prompt_tokens + completion_tokens
+        )
+    else:
+        prompt_details = (
+            raw_usage.get("prompt_tokens_details")
+            if isinstance(raw_usage.get("prompt_tokens_details"), Mapping)
+            else {}
+        )
+        comp_details = (
+            raw_usage.get("completion_tokens_details")
+            if isinstance(raw_usage.get("completion_tokens_details"), Mapping)
+            else {}
+        )
+        prompt_tokens = _coerce_usage_int(
+            raw_usage.get("prompt_tokens")
+        ) or _coerce_usage_int(raw_usage.get("input_tokens"))
+        cached_tokens = (
+            _coerce_usage_int(prompt_details.get("cached_tokens"))
+            or _coerce_usage_int(raw_usage.get("prompt_cache_hit_tokens"))
+            or _coerce_usage_int(raw_usage.get("cache_read_input_tokens"))
+        )
+        completion_tokens = _coerce_usage_int(
+            raw_usage.get("completion_tokens")
+        ) or _coerce_usage_int(raw_usage.get("output_tokens"))
+        reasoning_tokens = _coerce_usage_int(comp_details.get("reasoning_tokens"))
+        total_tokens = _coerce_usage_int(raw_usage.get("total_tokens")) or (
+            prompt_tokens + completion_tokens
+        )
+    return {
+        "prompt_tokens": prompt_tokens,
+        "cached_tokens": cached_tokens,
+        "completion_tokens": completion_tokens,
+        "reasoning_tokens": reasoning_tokens,
+        "total_tokens": total_tokens,
+    }
+
+
+@dataclass
+class TokenUsageTracker:
+    """Accumulates per-call and total LLM token usage counts for CI reporting."""
+
+    calls: int = 0
+    reported_calls: int = 0
+    prompt_tokens: int = 0
+    cached_tokens: int = 0
+    completion_tokens: int = 0
+    reasoning_tokens: int = 0
+    total_tokens: int = 0
+    turns: list[dict[str, Any]] = field(default_factory=list)
+
+    def record(
+        self, *, provider: str, model: str, label: str, raw_usage: Any
+    ) -> dict[str, Any]:
+        """Record one LLM HTTP turn's token usage and log normalized counts."""
+        self.calls += 1
+        norm = normalize_token_usage(
+            raw_usage if isinstance(raw_usage, Mapping) else None, provider=provider
+        )
+        if norm is not None:
+            self.reported_calls += 1
+            self.prompt_tokens += norm["prompt_tokens"]
+            self.cached_tokens += norm["cached_tokens"]
+            self.completion_tokens += norm["completion_tokens"]
+            self.reasoning_tokens += norm["reasoning_tokens"]
+            self.total_tokens += norm["total_tokens"]
+            entry: dict[str, Any] = {
+                "label": label,
+                "model": model,
+                **norm,
+                "has_usage": True,
+            }
+            print(
+                f"[llm-usage] label={label} model={model} "
+                f"prompt={norm['prompt_tokens']} cached={norm['cached_tokens']} "
+                f"completion={norm['completion_tokens']} reasoning={norm['reasoning_tokens']} "
+                f"total={norm['total_tokens']}",
+                flush=True,
+            )
+        else:
+            entry = {
+                "label": label,
+                "model": model,
+                "prompt_tokens": 0,
+                "cached_tokens": 0,
+                "completion_tokens": 0,
+                "reasoning_tokens": 0,
+                "total_tokens": 0,
+                "has_usage": False,
+            }
+        self.turns.append(entry)
+        return entry
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return a JSON-serializable snapshot of accumulated token usage."""
+        return {
+            "calls": self.calls,
+            "reported_calls": self.reported_calls,
+            "prompt_tokens": self.prompt_tokens,
+            "cached_tokens": self.cached_tokens,
+            "completion_tokens": self.completion_tokens,
+            "reasoning_tokens": self.reasoning_tokens,
+            "total_tokens": self.total_tokens,
+            "turns": [dict(t) for t in self.turns],
+        }
+
+
+def format_token_usage_markdown(
+    usage: TokenUsageTracker | Mapping[str, Any] | None,
+) -> str:
+    """Format token usage counters into a GitHub Actions step summary section."""
+    data = usage.to_dict() if isinstance(usage, TokenUsageTracker) else dict(usage or {})
+    calls = int(data.get("calls") or 0)
+    reported = int(data.get("reported_calls") or 0)
+    lines = ["#### LLM Token Usage", ""]
+    if calls == 0:
+        lines.append("- No LLM requests executed.")
+        return "\n".join(lines)
+    if reported == 0:
+        lines.append(
+            f"- **LLM Calls**: `{calls}` *(gateway did not return `usage` token counts)*"
+        )
+        return "\n".join(lines)
+
+    partial_note = (
+        f" *({reported}/{calls} calls reported)*" if reported < calls else ""
+    )
+    lines.extend(
+        [
+            f"| Calls | Input (Prompt) | Cache Read | Output (Completion) | Reasoning | Total Tokens |",
+            "|---:|---:|---:|---:|---:|---:|",
+            (
+                f"| {calls}{partial_note} "
+                f"| {int(data.get('prompt_tokens') or 0):,} "
+                f"| {int(data.get('cached_tokens') or 0):,} "
+                f"| {int(data.get('completion_tokens') or 0):,} "
+                f"| {int(data.get('reasoning_tokens') or 0):,} "
+                f"| {int(data.get('total_tokens') or 0):,} |"
+            ),
+        ]
+    )
+    turns = data.get("turns") or []
+    if turns:
+        lines.extend(
+            [
+                "",
+                f"<details><summary>Per-call breakdown ({len(turns)})</summary>",
+                "",
+                "| Turn | Model | Input | Cache Read | Output | Reasoning | Total |",
+                "|---|---|---:|---:|---:|---:|---:|",
+            ]
+        )
+        for t in turns:
+            lbl = str(t.get("label") or "").replace("|", "/")
+            mdl = str(t.get("model") or "").replace("|", "/")
+            if t.get("has_usage"):
+                lines.append(
+                    f"| `{lbl}` | `{mdl}` "
+                    f"| {int(t.get('prompt_tokens') or 0):,} "
+                    f"| {int(t.get('cached_tokens') or 0):,} "
+                    f"| {int(t.get('completion_tokens') or 0):,} "
+                    f"| {int(t.get('reasoning_tokens') or 0):,} "
+                    f"| {int(t.get('total_tokens') or 0):,} |"
+                )
+            else:
+                lines.append(f"| `{lbl}` | `{mdl}` | n/a | n/a | n/a | n/a | n/a |")
+        lines.extend(["", "</details>"])
+    return "\n".join(lines)
+
+
 def _session_headers(session_id: str) -> dict[str, str]:
     """Build standard client and sticky-session routing headers."""
     return {
@@ -909,6 +1105,7 @@ def _consume_openai_sse(resp: Any, env: Mapping[str, str]) -> dict[str, Any]:
     content_parts: list[str] = []
     reasoning_parts: list[str] = []
     tool_slots: dict[int, dict[str, Any]] = {}
+    usage_data: dict[str, Any] | None = None
 
     for raw_line in resp:
         line = (
@@ -928,6 +1125,9 @@ def _consume_openai_sse(resp: Any, env: Mapping[str, str]) -> dict[str, Any]:
         if isinstance(chunk, dict) and chunk.get("error"):
             err_msg = _scrub_secrets(json.dumps(chunk["error"], ensure_ascii=False), env)
             raise RuntimeError(f"LLM stream error: {err_msg}")
+        # Capture final stream_options usage chunk before choices check, since OpenAI emits choices: [].
+        if isinstance(chunk, dict) and isinstance(chunk.get("usage"), Mapping):
+            usage_data = dict(chunk["usage"])
         choices = chunk.get("choices") if isinstance(chunk, dict) else None
         if not choices or not isinstance(choices[0], dict):
             continue
@@ -965,7 +1165,10 @@ def _consume_openai_sse(resp: Any, env: Mapping[str, str]) -> dict[str, Any]:
         assembled_msg["reasoning_content"] = "".join(reasoning_parts)
     if tool_slots:
         assembled_msg["tool_calls"] = [tool_slots[idx] for idx in sorted(tool_slots)]
-    return {"choices": [{"message": assembled_msg}]}
+    result: dict[str, Any] = {"choices": [{"message": assembled_msg}]}
+    if usage_data is not None:
+        result["usage"] = usage_data
+    return result
 
 
 def _http_post_openai_chat(
@@ -976,11 +1179,12 @@ def _http_post_openai_chat(
     *,
     timeout: int = 240,
 ) -> dict[str, Any]:
-    """POST to an OpenAI chat endpoint, supporting both SSE streams and JSON bodies."""
-    body = json.dumps(payload).encode("utf-8")
-    req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+    """POST to an OpenAI chat endpoint, supporting SSE streams, JSON bodies, and stream_options fallback."""
     safe_target = _safe_url_target(url)
-    try:
+
+    def _send_once(req_payload: dict[str, Any]) -> dict[str, Any]:
+        body = json.dumps(req_payload).encode("utf-8")
+        req = urllib.request.Request(url, data=body, headers=headers, method="POST")
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             resp_headers = getattr(resp, "headers", None)
             content_type = (
@@ -992,7 +1196,32 @@ def _http_post_openai_chat(
                 return _consume_openai_sse(resp, env)
             raw = resp.read().decode("utf-8", errors="replace")
             return json.loads(raw)
-    except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError) as exc:
+
+    try:
+        return _send_once(payload)
+    except urllib.error.HTTPError as exc:
+        err_body = exc.read().decode("utf-8", errors="replace")[:600]
+        if (
+            exc.code in (400, 422)
+            and payload.get("stream")
+            and "stream_options" in payload
+            and re.search(
+                r"stream_options|include_usage|unknown|extra_forbidden|unrecognized",
+                err_body,
+                re.I,
+            )
+        ):
+            fallback_payload = {
+                k: v for k, v in payload.items() if k != "stream_options"
+            }
+            try:
+                return _send_once(fallback_payload)
+            except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError) as retry_exc:
+                raise _wrap_request_error(retry_exc, safe_target, timeout, env) from retry_exc
+        raise RuntimeError(
+            f"LLM HTTP {exc.code} from {safe_target}: {_scrub_secrets(err_body, env)}"
+        ) from exc
+    except (urllib.error.URLError, TimeoutError) as exc:
         raise _wrap_request_error(exc, safe_target, timeout, env) from exc
 
 
@@ -1013,6 +1242,8 @@ def _call_llm_turn(
     openai_tools: list[dict[str, Any]] | None = None,
     anthropic_tools: list[dict[str, Any]] | None = None,
     force_text: bool = False,
+    usage_sink: TokenUsageTracker | None = None,
+    turn_label: str = "turn",
 ) -> tuple[str, list[dict[str, Any]], Any]:
     """Call OpenAI or Anthropic endpoint cleanly and return (text, tool_calls, raw_msg)."""
     if cfg.provider == "anthropic":
@@ -1034,6 +1265,13 @@ def _call_llm_turn(
             if force_text:
                 payload["tool_choice"] = {"type": "none"}
         data = _http_post_json(url, headers, payload, env)
+        if usage_sink is not None:
+            usage_sink.record(
+                provider=cfg.provider,
+                model=cfg.model,
+                label=turn_label,
+                raw_usage=data.get("usage"),
+            )
         blocks = data.get("content") or []
         texts = [b.get("text", "") for b in blocks if b.get("type") == "text"]
         calls = [
@@ -1058,11 +1296,19 @@ def _call_llm_turn(
         "model": cfg.model,
         "messages": oai_messages,
         "stream": True,
+        "stream_options": {"include_usage": True},
     }
     if use_tools:
         payload["tools"] = OPENAI_TOOLS if openai_tools is None else openai_tools
         payload["tool_choice"] = "none" if force_text else "auto"
     data = _http_post_openai_chat(url, headers, payload, env)
+    if usage_sink is not None:
+        usage_sink.record(
+            provider=cfg.provider,
+            model=cfg.model,
+            label=turn_label,
+            raw_usage=data.get("usage"),
+        )
     choice = (data.get("choices") or [{}])[0]
     msg = choice.get("message") or {}
     text = (msg.get("content") or "").strip()
@@ -1191,6 +1437,7 @@ def _format_review_step_summary(
     final_summary: str,
     before_lessons: str,
     after_lessons: str,
+    token_usage: TokenUsageTracker | Mapping[str, Any] | None = None,
     env: Mapping[str, str] | None = None,
 ) -> str:
     """Render the scrubbed Markdown GitHub Actions step summary with LESSONS.md diff."""
@@ -1208,14 +1455,18 @@ def _format_review_step_summary(
     else:
         modified_display = ["LESSONS.md (cursor only)"]
 
-    report = "\n".join(
+    report_parts = [
+        "### Nightly LESSONS Review Result",
+        "",
+        f"- **Range**: `{resolved_last}..{target_sha}`",
+        f"- **Provider / Model**: `{provider}` / `{model}` (`{source_env}`)",
+        f"- **Files Modified by Agent**: `{modified_display}`",
+        f"- **Dry Run**: `{dry_run}`",
+    ]
+    if token_usage is not None:
+        report_parts.extend(["", format_token_usage_markdown(token_usage)])
+    report_parts.extend(
         [
-            "### Nightly LESSONS Review Result",
-            "",
-            f"- **Range**: `{resolved_last}..{target_sha}`",
-            f"- **Provider / Model**: `{provider}` / `{model}` (`{source_env}`)",
-            f"- **Files Modified by Agent**: `{modified_display}`",
-            f"- **Dry Run**: `{dry_run}`",
             "",
             "#### `LESSONS.md` Changes",
             "",
@@ -1226,6 +1477,7 @@ def _format_review_step_summary(
             "",
         ]
     )
+    report = "\n".join(report_parts)
     return _scrub_secrets(report, env)
 
 
@@ -1260,6 +1512,7 @@ def run_agent(
     ctx = _build_review_context(repo_root, resolved_last, target_sha)
     system_prompt, user_prompt = _build_prompts(resolved_last, target_sha, ctx)
     executor = ToolExecutor(repo_root, dry_run=dry_run)
+    usage_tracker = TokenUsageTracker()
 
     messages: list[dict[str, Any]] = [{"role": "user", "content": user_prompt}]
     active_cfg = cfg
@@ -1271,7 +1524,13 @@ def run_agent(
     ) -> tuple[str, list[dict[str, Any]], Any, bool]:
         try:
             t, c, r = _call_llm_turn(
-                target_cfg, system_prompt, messages, use_tools=allow_tools, env=os.environ
+                target_cfg,
+                system_prompt,
+                messages,
+                use_tools=allow_tools,
+                env=os.environ,
+                usage_sink=usage_tracker,
+                turn_label=f"turn-{turn_idx}",
             )
             return t, c, r, allow_tools
         except RuntimeError as exc:
@@ -1285,7 +1544,13 @@ def run_agent(
                     flush=True,
                 )
                 t, c, r = _call_llm_turn(
-                    target_cfg, system_prompt, messages, use_tools=False, env=os.environ
+                    target_cfg,
+                    system_prompt,
+                    messages,
+                    use_tools=False,
+                    env=os.environ,
+                    usage_sink=usage_tracker,
+                    turn_label=f"turn-{turn_idx}-fallback",
                 )
                 return t, c, r, False
             raise
@@ -1379,6 +1644,7 @@ def run_agent(
             final_summary=final_summary,
             before_lessons=lessons_text,
             after_lessons=updated_lessons,
+            token_usage=usage_tracker,
             env=os.environ,
         )
         if not summary_md.endswith("\n"):
@@ -1393,6 +1659,7 @@ def run_agent(
         "model": active_cfg.model,
         "written_files": executor.written_files,
         "check_returncode": check_rc,
+        "token_usage": usage_tracker.to_dict(),
         "summary": final_summary,
     }
 

@@ -29,10 +29,12 @@ from nightly_lessons_agent import (  # noqa: E402
     READ_ONLY_ANTHROPIC_TOOLS,
     READ_ONLY_OPENAI_TOOLS,
     READ_ONLY_TOOL_NAMES,
+    TokenUsageTracker,
     ToolExecutor,
     _call_llm_turn,
     _scrub_secrets,
     _split_clean_rel_path,
+    format_token_usage_markdown,
     resolve_llm_config,
 )
 
@@ -1076,6 +1078,7 @@ def run_pr_review(
     active_cfg = cfg
     use_tools = True
     raw_final_text = ""
+    usage_tracker = TokenUsageTracker()
 
     def _invoke_with_tool_fallback(
         target_cfg: LLMConfig, allow_tools: bool, turn_idx: int
@@ -1089,6 +1092,8 @@ def run_pr_review(
                 env=env,
                 openai_tools=PR_REVIEW_OPENAI_TOOLS,
                 anthropic_tools=PR_REVIEW_ANTHROPIC_TOOLS,
+                usage_sink=usage_tracker,
+                turn_label=f"turn-{turn_idx}",
             )
             return t, c, r, allow_tools
         except RuntimeError as exc:
@@ -1109,6 +1114,8 @@ def run_pr_review(
                     env=env,
                     openai_tools=PR_REVIEW_OPENAI_TOOLS,
                     anthropic_tools=PR_REVIEW_ANTHROPIC_TOOLS,
+                    usage_sink=usage_tracker,
+                    turn_label=f"turn-{turn_idx}-fallback",
                 )
                 return t, c, r, False
             raise
@@ -1199,6 +1206,8 @@ def run_pr_review(
                 env=env,
                 openai_tools=PR_REVIEW_OPENAI_TOOLS,
                 anthropic_tools=PR_REVIEW_ANTHROPIC_TOOLS,
+                usage_sink=usage_tracker,
+                turn_label="final-synthesis",
             )
         except RuntimeError as exc:
             msg_lower = str(exc).lower()
@@ -1214,6 +1223,8 @@ def run_pr_review(
                     env=env,
                     openai_tools=PR_REVIEW_OPENAI_TOOLS,
                     anthropic_tools=PR_REVIEW_ANTHROPIC_TOOLS,
+                    usage_sink=usage_tracker,
+                    turn_label="final-synthesis-fallback",
                 )
             else:
                 raise
@@ -1256,6 +1267,8 @@ def run_pr_review(
             f"- **Blocking Findings**: `{blocking}`",
             f"- **Inline Comments**: `{len(inline_comments)}`",
             "",
+            format_token_usage_markdown(usage_tracker),
+            "",
             "#### Generated Review",
             final_review,
             "",
@@ -1288,6 +1301,7 @@ def run_pr_review(
             "blocking_findings": blocking,
             "inline_comments": len(inline_comments),
             "review_length": len(final_review),
+            "token_usage": usage_tracker.to_dict(),
         }
 
     live_meta = _gh_api_json(
@@ -1310,6 +1324,7 @@ def run_pr_review(
             "blocking_findings": False,
             "inline_comments": 0,
             "reason": "head_moved",
+            "token_usage": usage_tracker.to_dict(),
         }
 
     def _post_review(body_text: str, comments_list: list[dict[str, Any]]) -> tuple[int, str, str]:
@@ -1376,6 +1391,7 @@ def run_pr_review(
         "blocking_findings": blocking,
         "inline_comments": len(posted_inline),
         "review_length": len(final_review),
+        "token_usage": usage_tracker.to_dict(),
     }
 
 
