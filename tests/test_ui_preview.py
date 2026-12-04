@@ -141,10 +141,14 @@ class UiPreviewNodeHelpersTest(unittest.TestCase):
     def test_publish_helpers_detect_and_xss_escape(self) -> None:
         script = f"""
 import assert from "node:assert/strict";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import {{
   BEGIN_MARKER,
   END_MARKER,
   buildGitAuthEnv,
+  detectCmd,
   extractReferencedPreviewShas,
   formatTokenUsageSummaryMd,
   isPreviewableFile,
@@ -155,7 +159,8 @@ import {{
 
 assert.equal(isPreviewableFile("frontend/src/app/dashboard/analysis/page.tsx"), true);
 assert.equal(isPreviewableFile("nginx/nginx.bridge.conf"), true);
-assert.equal(isPreviewableFile(".github/ui-preview/record.mjs"), true);
+assert.equal(isPreviewableFile(".github/ui-preview/record.mjs"), false);
+assert.equal(isPreviewableFile(".github/workflows/ui-preview.yml"), false);
 assert.equal(isPreviewableFile("frontend/src/app/lib/foo.test.ts"), false);
 assert.equal(isPreviewableFile("docs/code-standards.md"), false);
 assert.equal(isPreviewableFile("backend/app/main.py"), false);
@@ -333,10 +338,109 @@ const refs112 = extractReferencedPreviewShas(mdPages, 112);
 assert.deepEqual([...refs112], ["abcdef1"]);
 const refsOther = extractReferencedPreviewShas("other pr-99/1234567/poster.png", 112);
 assert.equal(refsOther.size, 0);
+
+const tmpDetectDir = await fs.mkdtemp(path.join(os.tmpdir(), "ui-preview-detect-"));
+try {{
+  let mockPr = {{
+    number: 151,
+    state: "open",
+    title: "chore: tweak ui-preview harness",
+    body: "original body",
+    labels: [],
+    head: {{ sha: "1234567890abcdef" }},
+  }};
+  let mockFiles = [".github/ui-preview/record.mjs", ".github/workflows/ui-preview.yml"];
+  const patchCalls = [];
+  const rawCalls = [];
+  const mockApi = async (_repo, _token, apiPath, init = {{}}) => {{
+    if (apiPath === "/repos/WeiLabCPU/scCloud/pulls/151" && (init.method || "GET") === "GET") {{
+      return mockPr;
+    }}
+    if (apiPath.startsWith("/repos/WeiLabCPU/scCloud/pulls/151/files")) {{
+      return mockFiles.map((filename) => ({{ filename }}));
+    }}
+    if (apiPath === "/repos/WeiLabCPU/scCloud/pulls/151" && init.method === "PATCH") {{
+      const payload = JSON.parse(init.body);
+      patchCalls.push(payload);
+      mockPr = {{ ...mockPr, body: payload.body }};
+      return mockPr;
+    }}
+    throw new Error(`unexpected detect api call: ${{init.method || "GET"}} ${{apiPath}}`);
+  }};
+  const mockRaw = async (_repo, _token, apiPath) => {{
+    rawCalls.push(apiPath);
+    return "diff --git a/x b/x\\n";
+  }};
+
+  const out1 = path.join(tmpDetectDir, "out-skip");
+  const ghOut1 = path.join(tmpDetectDir, "gh-out-1.txt");
+  const res1 = await detectCmd({{
+    env: {{
+      REPO: "WeiLabCPU/scCloud",
+      GH_TOKEN: "tok",
+      PR_NUMBER: "151",
+      EVENT_NAME: "pull_request_target",
+      EVENT_ACTION: "opened",
+      OUT_DIR: out1,
+      GITHUB_OUTPUT: ghOut1,
+    }},
+    ghApiImpl: mockApi,
+    ghRawImpl: mockRaw,
+  }});
+  assert.equal(res1.run, false);
+  assert.equal(rawCalls.length, 0);
+  assert.equal(patchCalls.length, 0);
+  assert.ok((await fs.readFile(ghOut1, "utf8")).includes("run=false\\n"));
+
+  mockPr = {{ ...mockPr, labels: [{{ name: "ui-preview" }}] }};
+  const out2 = path.join(tmpDetectDir, "out-labeled");
+  const ghOut2 = path.join(tmpDetectDir, "gh-out-2.txt");
+  const res2 = await detectCmd({{
+    env: {{
+      REPO: "WeiLabCPU/scCloud",
+      GH_TOKEN: "tok",
+      PR_NUMBER: "151",
+      EVENT_NAME: "pull_request_target",
+      EVENT_ACTION: "labeled",
+      EVENT_LABEL: "ui-preview",
+      OUT_DIR: out2,
+      GITHUB_OUTPUT: ghOut2,
+    }},
+    ghApiImpl: mockApi,
+    ghRawImpl: mockRaw,
+  }});
+  assert.equal(res2.run, true);
+  assert.equal(rawCalls.length, 1);
+  assert.equal(patchCalls.length, 1);
+  assert.ok((await fs.readFile(ghOut2, "utf8")).includes("run=true\\n"));
+  assert.ok((await fs.readFile(path.join(out2, "pr.diff"), "utf8")).includes("diff --git"));
+
+  mockPr = {{ ...mockPr, labels: [], body: "frontend body" }};
+  mockFiles = ["frontend/src/app/page.tsx"];
+  const out3 = path.join(tmpDetectDir, "out-frontend");
+  const ghOut3 = path.join(tmpDetectDir, "gh-out-3.txt");
+  const res3 = await detectCmd({{
+    env: {{
+      REPO: "WeiLabCPU/scCloud",
+      GH_TOKEN: "tok",
+      PR_NUMBER: "151",
+      EVENT_NAME: "pull_request_target",
+      EVENT_ACTION: "opened",
+      OUT_DIR: out3,
+      GITHUB_OUTPUT: ghOut3,
+    }},
+    ghApiImpl: mockApi,
+    ghRawImpl: mockRaw,
+  }});
+  assert.equal(res3.run, true);
+  assert.ok((await fs.readFile(ghOut3, "utf8")).includes("run=true\\n"));
+}} finally {{
+  await fs.rm(tmpDetectDir, {{ recursive: true, force: true }});
+}}
 console.log("OK");
 """
         proc = _run_node(script)
-        self.assertEqual(proc.stdout.strip(), "OK")
+        self.assertTrue(proc.stdout.strip().splitlines()[-1] == "OK")
         publish_src = PUBLISH_MJS.read_text(encoding="utf-8")
         self.assertNotIn("https://x-access-token:", publish_src)
 

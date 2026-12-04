@@ -38,9 +38,6 @@ export function isPreviewableFile(filename) {
     return true;
   }
   if (/^nginx\//.test(f)) return true;
-  if (f === ".github/workflows/ui-preview.yml" || /^\.github\/ui-preview\//.test(f)) {
-    return true;
-  }
   return false;
 }
 
@@ -234,25 +231,25 @@ async function ghRaw(repo, token, apiPath) {
   return res.text();
 }
 
-async function listPrFiles(repo, token, pr) {
+async function listPrFiles(repo, token, pr, ghApiImpl = ghApi) {
   const out = [];
   for (let page = 1; page <= 20; page++) {
-    const batch = await ghApi(repo, token, `/repos/${repo}/pulls/${pr}/files?per_page=100&page=${page}`);
+    const batch = await ghApiImpl(repo, token, `/repos/${repo}/pulls/${pr}/files?per_page=100&page=${page}`);
     out.push(...batch.map((f) => f.filename));
     if (batch.length < 100) break;
   }
   return out;
 }
 
-async function patchPrBlock(repo, token, pr, inner, expectedSha = "") {
-  const cur = await ghApi(repo, token, `/repos/${repo}/pulls/${pr}`);
+async function patchPrBlock(repo, token, pr, inner, expectedSha = "", ghApiImpl = ghApi) {
+  const cur = await ghApiImpl(repo, token, `/repos/${repo}/pulls/${pr}`);
   if (expectedSha && cur.head?.sha && cur.head.sha !== expectedSha) {
     console.log(`skipping stale PR #${pr} update (${expectedSha.slice(0, 7)} != ${cur.head.sha.slice(0, 7)})`);
     return;
   }
   const next = replacePreviewBlock(cur.body, inner);
   if (next !== (cur.body || "")) {
-    await ghApi(repo, token, `/repos/${repo}/pulls/${pr}`, {
+    await ghApiImpl(repo, token, `/repos/${repo}/pulls/${pr}`, {
       method: "PATCH",
       body: JSON.stringify({ body: next }),
     });
@@ -475,28 +472,28 @@ async function resolvePagesStatus({ repo, token, pr, sha }) {
   return { pagesBase, pagesLive };
 }
 
-async function detectCmd() {
-  const repo = process.env.REPO || process.env.GITHUB_REPOSITORY;
-  const token = process.env.GH_TOKEN || process.env.GITHUB_TOKEN;
-  const pr = Number(process.env.PR_NUMBER);
-  const eventName = process.env.EVENT_NAME || "";
-  const eventAction = process.env.EVENT_ACTION || "";
-  const eventLabel = process.env.EVENT_LABEL || "";
-  const runURL = process.env.RUN_URL || "";
-  const outDir = process.env.OUT_DIR || path.join(os.tmpdir(), "pr-info");
+export async function detectCmd({ env = process.env, ghApiImpl = ghApi, ghRawImpl = ghRaw } = {}) {
+  const repo = env.REPO || env.GITHUB_REPOSITORY;
+  const token = env.GH_TOKEN || env.GITHUB_TOKEN;
+  const pr = Number(env.PR_NUMBER);
+  const eventName = env.EVENT_NAME || "";
+  const eventAction = env.EVENT_ACTION || "";
+  const eventLabel = env.EVENT_LABEL || "";
+  const runURL = env.RUN_URL || "";
+  const outDir = env.OUT_DIR || path.join(os.tmpdir(), "pr-info");
 
   if (!pr || (eventName === "pull_request_target" && eventAction === "labeled" && eventLabel !== "ui-preview")) {
-    if (process.env.GITHUB_OUTPUT) await fs.appendFile(process.env.GITHUB_OUTPUT, "run=false\n");
-    return;
+    if (env.GITHUB_OUTPUT) await fs.appendFile(env.GITHUB_OUTPUT, "run=false\n");
+    return { run: false, pr, sha: "" };
   }
 
-  const p = await ghApi(repo, token, `/repos/${repo}/pulls/${pr}`);
-  const changed = await listPrFiles(repo, token, pr);
+  const p = await ghApiImpl(repo, token, `/repos/${repo}/pulls/${pr}`);
+  const changed = await listPrFiles(repo, token, pr, ghApiImpl);
   const forced = eventName === "workflow_dispatch" || (p.labels || []).some((l) => l.name === "ui-preview");
   const shouldRun = forced || changed.some(isPreviewableFile);
 
   if (shouldRun) {
-    const diff = await ghRaw(repo, token, `/repos/${repo}/pulls/${pr}`);
+    const diff = await ghRawImpl(repo, token, `/repos/${repo}/pulls/${pr}`);
     await fs.mkdir(outDir, { recursive: true });
     await fs.writeFile(path.join(outDir, "pr.diff"), diff, "utf8");
     await fs.writeFile(path.join(outDir, "body.txt"), p.body || "", "utf8");
@@ -506,19 +503,21 @@ async function detectCmd() {
         token,
         pr,
         `---\n### 🎬 界面预览\n\n<sub>⏳ 正在基于真实单细胞样本搭建 7 容器并录制 <code>${p.head.sha.slice(0, 7)}</code>…${runURL ? ` · [运行记录](${runURL})` : ""}</sub>`,
-        p.head.sha
+        p.head.sha,
+        ghApiImpl
       );
     }
   }
 
-  if (process.env.GITHUB_OUTPUT) {
+  if (env.GITHUB_OUTPUT) {
     const titleSafe = String(p.title || "").replace(/[\r\n]+/g, " ");
     await fs.appendFile(
-      process.env.GITHUB_OUTPUT,
+      env.GITHUB_OUTPUT,
       `run=${shouldRun}\npr=${pr}\nsha=${p.head.sha}\ntitle=${titleSafe}\n`
     );
   }
   console.log(`detect pr=#${pr} run=${shouldRun} sha=${p.head.sha.slice(0, 7)} files=${changed.filter(isPreviewableFile).length}`);
+  return { run: shouldRun, pr, sha: p.head.sha };
 }
 
 export function shouldPublishPreviewMedia(manifest, recordResult = "success") {
