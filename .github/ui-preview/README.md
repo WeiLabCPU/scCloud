@@ -6,7 +6,7 @@
 
 1. **`detect`（受信任主干，写 PR 占位标记）**
    - 仅检出 `main` 分支的 `.github/ui-preview/`；
-   - 命中前端代码（`frontend/src/**`、`frontend/public/**` 等）、`nginx/`、`.github/ui-preview/`，或手动打上 **`ui-preview` 标签** / 通过 `workflow_dispatch` 指定 PR 号时触发；
+   - 命中前端代码（`frontend/src/**`、`frontend/public/**` 等）或 `nginx/`，以及手动打上 **`ui-preview` 标签** / 通过 `workflow_dispatch` 指定 PR 号时触发（仅修改 `.github/ui-preview/` 脚本自身不自动触发）；
    - 在 PR 描述底部写入/更新固定标记块 `<!-- sccloud-ui-preview:begin --> ... <!-- sccloud-ui-preview:end -->` 并上传 `pr-info` 工件。
 2. **`record`（隔离沙箱，`permissions: { contents: read }`，零仓库写权限）**
    - `run.sh`、`seed.mjs`、`record.mjs` 与 `cursor.js` 仍从受信任 `main` 检出，防止恶意 Fork PR 篡改防泄密熔断逻辑；同时按稀疏检出加载 `main` 的 `frontend/` 与 `nginx/` 用于前后对比；
