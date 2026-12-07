@@ -3,7 +3,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 
 from app.auth.deps import get_current_user
@@ -86,12 +86,29 @@ def write_dataset_file(api, dataset_id: str, content: bytes = b"RDS") -> None:
     target.write_bytes(content)
 
 
-def test_catalog_public_and_unknown_dataset(client):
+def test_catalog_public_and_unknown_dataset(client, tmp_path):
+    dataset_dir = tmp_path / "datasets"
+    pbmc = dataset_dir / "pbmc3k" / "pbmc3k.rds"
+    pbmc.parent.mkdir(parents=True, exist_ok=True)
+    pbmc.write_bytes(b"RDS")
     response = client.get("/api/datasets")
     assert response.status_code == 200
     assert response.json()["total"] == len(response.json()["datasets"])
     assert client.get("/api/datasets/pbmc3k").status_code == 200
+    assert client.get("/api/datasets/bcell").status_code == 404
     assert client.get("/api/datasets/unknown").status_code == 404
+
+
+def test_catalog_hides_local_datasets_without_rds(client, tmp_path):
+    dataset_dir = tmp_path / "datasets"
+    pbmc = dataset_dir / "pbmc3k" / "pbmc3k.rds"
+    pbmc.parent.mkdir(parents=True, exist_ok=True)
+    pbmc.write_bytes(b"RDS")
+
+    listed = {item["id"] for item in client.get("/api/datasets").json()["datasets"]}
+    assert "pbmc3k" in listed
+    assert "bcell" not in listed
+    assert client.get("/api/datasets/bcell").status_code == 404
 
 
 def test_download_requires_registered_user(client, tmp_path):
@@ -146,22 +163,24 @@ def test_bundled_catalog_entries_are_analyzable():
             assert any(item.get("kind") == "rds" for item in ds["files"]), ds["id"]
 
 
-def test_bundled_catalog_rds_paths_resolve(tmp_path, monkeypatch):
-    data_root = tmp_path / "datasets"
-    public_root = tmp_path / "public"
-    monkeypatch.setattr(datasets, "_data_root", lambda: data_root)
-    monkeypatch.setattr(datasets, "_PUBLIC_DATA_ROOT", public_root)
-
+def test_bundled_catalog_local_rds_assets_are_real():
+    """目录中可展示的内置数据集必须指向真实、非空的 RDS，缺失的不得对外展示。"""
+    missing = []
     for ds in datasets._load_catalog()["datasets"]:
         if ds["mode"] != "local":
             continue
-        for item in ds.get("files", []):
-            target = data_root / ds["id"] / item["name"]
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(b"RDS")
-        entry, path = datasets._dataset_rds(ds["id"], ds)
+        try:
+            entry, path = datasets._dataset_rds(ds["id"], ds)
+        except HTTPException:
+            missing.append(ds["id"])
+            continue
         assert entry["kind"] == "rds"
-        assert path.read_bytes() == b"RDS"
+        assert path.is_file(), f"{ds['id']} 的 RDS 文件不存在: {path}"
+        assert path.stat().st_size > 0, f"{ds['id']} 的 RDS 文件为空: {path}"
+
+    # 仓库内随代码提供的样例必须真实可用，避免 CI 在空目录上误判通过
+    assert "pbmc3k" not in missing
+    assert "demo-test-subset" not in missing
 
 
 def test_create_project_from_dataset_requires_login_or_non_guest(dataset_api):

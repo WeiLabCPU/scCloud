@@ -90,6 +90,17 @@ def _dataset_rds(dataset_id: str, ds: dict) -> tuple[dict, Path]:
     raise HTTPException(status_code=404, detail="数据集文件不存在")
 
 
+def _local_dataset_available(dataset_id: str, ds: dict) -> bool:
+    """内置数据集只有 RDS 实际存在时才对外展示，避免列表可点但导入 404。"""
+    if ds.get("mode") != "local":
+        return True
+    try:
+        _dataset_rds(dataset_id, ds)
+        return True
+    except HTTPException:
+        return False
+
+
 def _r_engine_visible_path(dataset_id: str, source: Path) -> str:
     """把后端文件路径转换成 R 引擎容器可访问的路径。"""
     data_root = _data_root().resolve()
@@ -189,9 +200,13 @@ def _public_summary(ds: dict) -> dict:
 async def list_datasets():
     """数据集目录（公开浏览）。"""
     catalog = _load_catalog()
+    available = [
+        ds for ds in catalog["datasets"]
+        if _local_dataset_available(ds["id"], ds)
+    ]
     return {
-        "total": len(catalog["datasets"]),
-        "datasets": [_public_summary(ds) for ds in catalog["datasets"]],
+        "total": len(available),
+        "datasets": [_public_summary(ds) for ds in available],
     }
 
 
@@ -215,6 +230,8 @@ async def scenic_references():
 async def get_dataset(dataset_id: str):
     """数据集详情（公开浏览）。"""
     ds = _get_dataset(dataset_id)
+    if not _local_dataset_available(dataset_id, ds):
+        raise HTTPException(status_code=404, detail="数据集文件尚未部署")
     return ds
 
 
