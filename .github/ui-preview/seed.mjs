@@ -17,6 +17,20 @@ const METADATA_EXCLUDE = new Set([
   "barcode",
 ]);
 
+export async function readPreviewDbManifest(workDir) {
+  if (!workDir) return [];
+  const manifestPath = path.join(workDir, "preview-dbs.json");
+  try {
+    const parsed = JSON.parse(await fs.readFile(manifestPath, "utf8"));
+    if (Array.isArray(parsed?.databases)) {
+      return parsed.databases.filter((entry) => entry && typeof entry === "object" && entry.path);
+    }
+  } catch {
+    // Missing or unreadable optional preview DB manifest.
+  }
+  return [];
+}
+
 export function chooseDefaultGroupColumn(metadataColumns = []) {
   const candidates = metadataColumns.filter(
     (c) => !METADATA_EXCLUDE.has(c) && !c.startsWith("n_") && !c.startsWith("percent.")
@@ -446,6 +460,11 @@ export async function seedMain() {
     pipelineError = err.pipelineError || err.message;
   }
 
+  const previewDbs = await readPreviewDbManifest(workDir);
+  if (previewDbs.length) {
+    log(`loaded ${previewDbs.length} seeded mini preview database fixture(s) from preview-dbs.json`);
+  }
+
   const seedState = {
     auth: {
       access_token: auth.access_token,
@@ -459,6 +478,7 @@ export async function seedMain() {
     pipelineId,
     pipelineStatus,
     pipelineError,
+    previewDbs,
   };
 
   await fs.mkdir(path.dirname(stateFile), { recursive: true });
