@@ -10,10 +10,12 @@ import { IconQuestion } from "../../../components/Icons";
 import Tooltip from "../../../components/Tooltip";
 import AddSampleDropdown from "../../../components/AddSampleDropdown";
 import UploadedFilesTable, { type SampleRow } from "../../../components/UploadedFilesTable";
+import DatasetPicker from "./DatasetPicker";
 import NumberInput from "./NumberInput";
 import { getFeatureCap } from "../utils";
 
 interface UploadedFile {
+  dataset_id?: string;
   name: string;
   path: string;
   metadata_columns?: string[];
@@ -420,7 +422,7 @@ export default function PipelineForm({ projectId, projectSpecies, token, onSubmi
       </div>
 
       {/* 示例数据下载 */}
-      <div className="flex items-center gap-2.5 -mt-3">
+      <div className="flex flex-wrap items-center gap-2.5 -mt-3">
         <a
           href="/api/tasks/example-sample-rds"
           download="Samples.filter.rds"
@@ -437,6 +439,23 @@ export default function PipelineForm({ projectId, projectSpecies, token, onSubmi
           下载示例数据
         </a>
         <span className="text-[11px]" style={{ color: "var(--clr-text-faint)" }}>约 3.4 MB</span>
+        <DatasetPicker
+          projectId={projectId}
+          existingDatasetIds={uploadedFiles.map((f) => f.dataset_id).filter((id): id is string => !!id)}
+          onDatasetAdded={(file) => {
+            const normalized: UploadedFile = {
+              ...file,
+              n_cells: file.n_cells ?? undefined,
+              n_genes: file.n_genes ?? undefined,
+              n_rows: file.n_rows ?? undefined,
+              n_cols: file.n_cols ?? undefined,
+            };
+            const exists = uploadedFiles.some(
+              (f) => f.path === file.path || (!!file.dataset_id && f.dataset_id === file.dataset_id)
+            );
+            if (!exists) onUploadedFilesChange([...uploadedFiles, normalized]);
+          }}
+        />
       </div>
 
       <form onSubmit={handleSubmit} className="space-y-3">
