@@ -1,0 +1,4 @@
+# BuildKit Dockerfile-specific ignore for Dockerfile.base:
+# Allows COPY r-library/ while still excluding GB-scale cisTarget databases.
+data/cistarget/*
+!data/cistarget/README.md

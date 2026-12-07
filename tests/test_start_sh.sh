@@ -540,45 +540,41 @@ if grep -Eq '^compose .* build' "$dlog" 2>/dev/null; then
 fi
 [ "$ok_u6" = "1" ] && pass "U6: pull 失败但本地 6 镜像全齐时平滑回退本地缓存启动"
 
-# ---------------- U7: 无 r-library 传 --build（且无本地 R 镜像） ----------------
+# ---------------- U7: 无 r-library 传 --build 可直接全量分层构建 ----------------
 sb=$(setup_sandbox u7)
 dlog="$sb/docker.log"
 out=$(
   cd "$sb" && \
   env PATH="$sb/fake-bin:$PATH" HOME="$sb/home" \
-    MOCK_DOCKER_LOG="$dlog" MOCK_LOCAL_IMAGES="" \
+    MOCK_DOCKER_LOG="$dlog" MOCK_LOCAL_IMAGES="" MOCK_BUILD_RC=0 \
     sh ./start.sh --build 2>&1
 )
 rc=$?
 ok_u7=1
-[ "$rc" -ne 0 ] || { fail "U7" "expected non-zero exit"; ok_u7=0; }
-assert_contains "U7" "$out" "已拦截 --build" || ok_u7=0
-assert_contains "U7" "$out" "不含 r-engine/r-library" || ok_u7=0
-if grep -Eq '^compose .* build' "$dlog" 2>/dev/null; then
-  fail "U7" "build should be blocked before invoking docker compose build"
+[ "$rc" -eq 0 ] || { fail "U7" "expected exit 0, got $rc"; ok_u7=0; }
+assert_contains "U7" "$out" "无需 r-engine/r-library" || ok_u7=0
+if ! grep -Eq '^compose .* build$' "$dlog" 2>/dev/null; then
+  fail "U7" "expected full docker compose build without r-library"
+  cat "$dlog" >&2
   ok_u7=0
 fi
-[ "$ok_u7" = "1" ] && pass "U7: 无 r-library 且无本地 R 镜像时，--build 在调用 BuildKit 前被拦截"
+[ "$ok_u7" = "1" ] && pass "U7: 无 r-library 传 --build 时直接执行分层全量构建"
 
-# ---------------- U8: 无 r-library 传 --build（但本地已有 R 镜像） ----------------
+# ---------------- U8: 无 r-library 传 --build 构建失败（且无本地 R 镜像）输出离线兜底 ----------------
 sb=$(setup_sandbox u8)
 dlog="$sb/docker.log"
 out=$(
   cd "$sb" && \
   env PATH="$sb/fake-bin:$PATH" HOME="$sb/home" \
-    MOCK_DOCKER_LOG="$dlog" \
-    MOCK_LOCAL_IMAGES="ghcr.io/weilabcpu/sccloud-r-engine:latest" \
+    MOCK_DOCKER_LOG="$dlog" MOCK_LOCAL_IMAGES="" MOCK_BUILD_RC=1 \
     sh ./start.sh --build 2>&1
 )
 rc=$?
 ok_u8=1
-[ "$rc" -eq 0 ] || { fail "U8" "expected exit 0, got $rc"; ok_u8=0; }
-if ! grep -Eq '^compose .* build frontend backend$' "$dlog" 2>/dev/null; then
-  fail "U8" "expected docker compose build frontend backend only"
-  cat "$dlog" >&2
-  ok_u8=0
-fi
-[ "$ok_u8" = "1" ] && pass "U8: 无 r-library 但已有本地 R 镜像时，--build 仅构建 frontend 与 backend"
+[ "$rc" -ne 0 ] || { fail "U8" "expected non-zero exit"; ok_u8=0; }
+assert_contains "U8" "$out" "镜像构建失败" || ok_u8=0
+assert_contains "U8" "$out" "sccloud-r-engine-image.tar.gz" || ok_u8=0
+[ "$ok_u8" = "1" ] && pass "U8: 无 r-library 传 --build 失败且无本地 R 镜像时提示离线包兜底"
 
 # ---------------- U9: 旧 .env 自动迁移 + 600 权限保持 ----------------
 sb=$(setup_sandbox u9)

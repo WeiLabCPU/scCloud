@@ -1,3 +1,7 @@
 # cisTarget is mounted at runtime; never bake GB-scale databases into the image.
 data/cistarget/*
 !data/cistarget/README.md
+
+# Layered r-engine/Dockerfile builds on the published base digest and does not need
+# a local r-library/ directory. Exclude it so stray host copies do not bloat build context.
+r-library/

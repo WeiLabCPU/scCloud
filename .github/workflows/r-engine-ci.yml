@@ -1,0 +1,64 @@
+name: r-engine ci
+
+on:
+  pull_request:
+    paths:
+      - "r-engine/**"
+      - "tests/test_scenic_outputs.R"
+      - "tests/test_helpers.R"
+      - ".github/workflows/r-engine-ci.yml"
+  push:
+    branches: [main]
+    paths:
+      - "r-engine/**"
+      - "tests/test_scenic_outputs.R"
+      - "tests/test_helpers.R"
+      - ".github/workflows/r-engine-ci.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: r-engine-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Free unused runner SDK disk space
+        run: sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android
+
+      - name: Build layered r-engine image
+        run: docker build -t sccloud-r-engine:ci ./r-engine
+
+      - name: Verify image runtime, packages, reap.so, and reference data
+        run: |
+          docker run --rm --entrypoint Rscript sccloud-r-engine:ci -e '
+            stopifnot(identical(Sys.info()[["user"]], "rengine"))
+            dyn.load("/app/reap.so")
+            stopifnot(dir.exists("/app/data/ref"),
+                      length(list.files("/app/data/ref")) > 0L)
+            r_files <- c("/app/plumber.R", "/app/worker.R", "/app/run_job.R",
+                         list.files("/app/R", pattern = "[.]R$", full.names = TRUE))
+            stopifnot(length(r_files) >= 4L)
+            for (f in r_files) {
+              parse(file = f)
+            }
+            source("/app/extra_packages.R")
+            cat("Verified", length(r_files), "R entrypoints/modules, reap.so, refs, and non-root package access\n")
+          '
+
+      - name: Run R SCENIC output & matrix contract tests
+        run: |
+          docker run --rm \
+            -v "${GITHUB_WORKSPACE}:/work:ro" \
+            -w /work \
+            --entrypoint Rscript \
+            sccloud-r-engine:ci \
+            tests/test_scenic_outputs.R

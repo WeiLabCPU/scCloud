@@ -6,7 +6,7 @@
 #   sh ./start.sh --sync-proxy      # 将终端代理同步到 Docker daemon（sccloud-proxy.conf）并重启后启动
 #   sh ./start.sh --clear-proxy     # 清理 sccloud-proxy.conf 并重启 Docker daemon 恢复直连
 #   sh ./start.sh --no-pull         # 跳过 pull，仅使用本地已有镜像启动
-#   sh ./start.sh --build           # 本地源码构建（无 r-library 时自动跳过 r-engine 或拦截）
+#   sh ./start.sh --build           # 本地源码构建全部镜像（r-engine 基于预构建底座分层构建，无需 r-library）
 #   sh ./start.sh --install-docker  # 缺 Docker 时自动安装（共享机勿默认使用）
 #
 # 注意：不使用 set -e（步骤失败有分类诊断）；使用 set -u。
@@ -59,7 +59,7 @@ for arg in "$@"; do
   --sync-proxy       将当前终端 HTTP(S)_PROXY 写入 Docker daemon（sccloud-proxy.conf）并重启后继续启动
   --clear-proxy      删除 sccloud-proxy.conf 并重启 Docker daemon，恢复直连
   --no-pull          不 pull，直接使用本地已有镜像
-  --build            本地源码构建（缺 r-engine/r-library 时不会误构建 r-engine）
+  --build            本地源码构建全部镜像（r-engine 基于预构建底座分层构建，无需 r-library）
   --install-docker   未检测到 Docker 时自动运行 get.docker.com（仅限有 root 的独享主机）
 EOF
       exit 0
@@ -876,10 +876,6 @@ get_r_engine_image() {
   printf '%s' "${R_ENGINE_IMAGE:-$DEFAULT_R_ENGINE_IMAGE}"
 }
 
-has_r_library() {
-  [ -d ./r-engine/r-library ] && [ -n "$(ls -A ./r-engine/r-library 2>/dev/null)" ]
-}
-
 ensure_r_engine_image() {
   R_IMG=$(get_r_engine_image)
 
@@ -1377,29 +1373,19 @@ build_ok=0
 if [ "$DO_BUILD" = "1" ]; then
   ensure_r_engine_image || true
   R_IMG=$(get_r_engine_image)
-  if has_r_library; then
-    info "检测到 r-engine/r-library，本地构建全部镜像（R 引擎首次较慢）..."
-    if run_compose build; then
-      build_ok=1
-    else
-      die "镜像构建失败"
-    fi
-  elif image_exists_locally "$R_IMG"; then
-    info "未检测到 r-engine/r-library，复用本地 R 镜像（$R_IMG），仅构建 frontend 与 backend..."
-    if run_compose build frontend backend; then
-      build_ok=1
-    else
-      die "frontend/backend 镜像构建失败"
-    fi
+  info "本地源码构建镜像（r-engine 基于已发布底座分层构建，无需 r-engine/r-library）..."
+  if run_compose build; then
+    build_ok=1
   else
-    cat >&2 <<EOF
+    if ! image_exists_locally "$R_IMG"; then
+      cat >&2 <<EOF
 
-  普通用户克隆仓库不含 r-engine/r-library/（该目录为维护者预编译 R 包，不进 git），无需从源码构建 R 镜像。
-  请选择以下方式获取 R 镜像后再启动：
-    1) 直接拉取预构建镜像（推荐）：sh ./start.sh
+  若因访问 GHCR 底座镜像受限导致构建失败，无需准备 r-engine/r-library/，可改用以下方式：
+    1) 配置好代理后直接拉取预构建镜像：sh ./start.sh
     2) 离线包加载：下载 ${RELEASE_R_TAR_URL} 到 ./data/sccloud-r-engine-image.tar.gz 后重试
 EOF
-    die "已拦截 --build：缺少 r-engine/r-library 且本地无可用 R 镜像（$R_IMG）"
+    fi
+    die "镜像构建失败"
   fi
 else
   pull_ok=0
