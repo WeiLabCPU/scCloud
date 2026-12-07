@@ -166,6 +166,27 @@ def test_bundled_catalog_entries_are_analyzable():
             assert any(item.get("kind") == "rds" for item in ds["files"]), ds["id"]
 
 
+def test_catalog_lists_exactly_resolvable_local_assets():
+    """列表中的 local 数据集必须与真实目录中可解析的 RDS 集合完全一致。"""
+    catalog = datasets._load_catalog()["datasets"]
+    expected = set()
+    for ds in catalog:
+        if ds["mode"] != "local":
+            continue
+        try:
+            datasets._dataset_rds(ds["id"], ds)
+        except HTTPException:
+            continue
+        expected.add(ds["id"])
+
+    app = FastAPI()
+    app.include_router(datasets.router)
+    with TestClient(app) as real_client:
+        payload = real_client.get("/api/datasets").json()
+    listed = {item["id"] for item in payload["datasets"] if item["mode"] == "local"}
+    assert listed == expected
+
+
 def test_bundled_catalog_local_rds_assets_are_real():
     """目录中可展示的内置数据集必须指向真实、非空的 RDS，缺失的不得对外展示。"""
     missing = []
@@ -216,6 +237,29 @@ def test_create_project_from_dataset_copies_rds(dataset_api):
     assert payload["uploaded_file"]["path"].startswith(str(uploaded))
     assert Path(payload["uploaded_file"]["path"]).read_bytes() == b"dataset-rds"
     assert user.projects_created == 1
+
+
+def test_create_project_rolls_back_when_copy_fails(dataset_api, monkeypatch):
+    user = create_user(dataset_api.db, 1, "alice")
+    login_user(dataset_api, user)
+    write_dataset_file(dataset_api, "bcell", b"dataset-rds")
+    project_dir = dataset_api.tmp_path / "projects" / "users" / "alice_u1" / "rollback"
+
+    def fail_copy(*args, **kwargs):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(datasets, "_copy_dataset_to_project", fail_copy)
+    with pytest.raises(OSError, match="disk full"):
+        dataset_api.client.post(
+            "/api/datasets/bcell/create-project",
+            json={"name": "rollback"},
+        )
+
+    dataset_api.db.expire_all()
+    assert dataset_api.db.query(models.Project).count() == 0
+    dataset_api.db.refresh(user)
+    assert user.projects_created == 0
+    assert not project_dir.exists()
 
 
 def test_import_dataset_to_project_copies_and_checks_ownership(dataset_api):

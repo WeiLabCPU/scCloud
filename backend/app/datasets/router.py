@@ -22,8 +22,10 @@ from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from app.auth.deps import get_current_user
+from app.config import get_settings
 from app.db.models import Project, User, get_db
 from app.projects.router import ProjectCreate, ProjectResponse, create_project
+from app.utils.storage_paths import cleanup_empty_user_dir
 
 router = APIRouter(prefix="/api/datasets", tags=["数据集目录"])
 
@@ -312,7 +314,17 @@ async def create_project_from_dataset(
     if not project.storage_path:
         raise HTTPException(status_code=500, detail="项目存储目录创建失败")
 
-    uploaded_file = _copy_dataset_to_project(project, dataset_id, ds, file_entry, source)
+    try:
+        uploaded_file = _copy_dataset_to_project(project, dataset_id, ds, file_entry, source)
+    except Exception:
+        # 复制失败时回滚刚创建的项目，避免占用项目额度或留下空项目。
+        if project.storage_path:
+            shutil.rmtree(project.storage_path, ignore_errors=True)
+            cleanup_empty_user_dir(project.storage_path, get_settings().projects_root)
+        db.delete(project)
+        current_user.projects_created = max(0, (current_user.projects_created or 0) - 1)
+        db.commit()
+        raise
     return {
         "status": "ready",
         "project": ProjectResponse.model_validate(project).model_dump(mode="json"),
