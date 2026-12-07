@@ -995,6 +995,129 @@ class PRReviewAgentTests(unittest.TestCase):
         self.assertTrue(blocking_zh)
         self.assertTrue(has_blocking_findings(body_zh))
 
+    def test_label_only_gate_finding_suppressed_without_masking_real_code_defects(self) -> None:
+        compose_diff = (
+            "diff --git a/docker-compose.yml b/docker-compose.yml\n"
+            "--- a/docker-compose.yml\n"
+            "+++ b/docker-compose.yml\n"
+            "@@ -126,3 +126,4 @@\n"
+            "     volumes:\n"
+            "       - ./r-engine/data:/app/r-engine-data:ro\n"
+            "+      - ${CISTARGET_DATA_DIR:-./r-engine/data/cistarget}:/app/cistarget:ro\n"
+        )
+        _, diff_index = parse_and_annotate_diff(compose_diff)
+
+        # 1. Chinese label-only finding (exact PR #150 failure pattern) must be suppressed
+        #    and converted into a non-blocking overview reminder.
+        zh_body, zh_inline, zh_blocking = render_review_output(
+            {
+                "language": "zh",
+                "overview": "代码层问题已全部修复。",
+                "findings": [
+                    {
+                        "severity": "Major",
+                        "title": "受控路径门禁仍阻断合入",
+                        "path": "docker-compose.yml",
+                        "line": 128,
+                        "side": "RIGHT",
+                        "explanation": "本 PR 修改了受控路径 docker-compose.yml，作者不是维护者且缺少 maintainer-approved 标签。这不能通过修改业务代码解决，需要维护者审阅并放行。",
+                        "suggested_code": "无需替换代码。请维护者审阅受控路径改动，并在确认后为 PR 添加 `maintainer-approved` 标签。",
+                    }
+                ],
+            },
+            diff_index,
+            review_mode="follow-up after new commits",
+        )
+        self.assertFalse(zh_blocking)
+        self.assertEqual(zh_inline, [])
+        self.assertFalse(has_blocking_findings(zh_body))
+        self.assertIn("未发现需要修改的问题", zh_body)
+        self.assertIn("maintainer-approved", zh_body)
+
+        # 2. English label-only finding without suggested_code is also suppressed.
+        en_body, en_inline, en_blocking = render_review_output(
+            {
+                "language": "en",
+                "overview": "All code changes look clean.",
+                "findings": [
+                    {
+                        "severity": "Major",
+                        "title": "Protected-paths gate blocks merge without maintainer-approved label",
+                        "path": "docker-compose.yml",
+                        "line": 128,
+                        "explanation": "This PR modifies docker-compose.yml without the maintainer-approved label and requires a maintainer to add the label.",
+                        "suggested_code": "",
+                    }
+                ],
+            },
+            diff_index,
+            review_mode="initial",
+        )
+        self.assertFalse(en_blocking)
+        self.assertEqual(en_inline, [])
+        self.assertFalse(has_blocking_findings(en_body))
+        self.assertIn("No issues found.", en_body)
+        self.assertIn("maintainer-approved", en_body)
+
+        # 3. Real code/config defect in a protected file MUST NOT be suppressed even if
+        #    the explanation also mentions protected paths or maintainer-approved.
+        real_body, real_inline, real_blocking = render_review_output(
+            {
+                "language": "zh",
+                "overview": "发现一处路径硬编码缺陷。",
+                "findings": [
+                    {
+                        "severity": "Major",
+                        "title": "不要把 cisTarget 数据库绑定到作者机器的绝对路径",
+                        "path": "docker-compose.yml",
+                        "line": 128,
+                        "side": "RIGHT",
+                        "explanation": "本 PR 修改了受控路径 docker-compose.yml（需 maintainer-approved），且硬编码了 /data/home/user/cistarget，其他机器部署会找不到目录。",
+                        "suggested_code": "      - ${CISTARGET_DATA_DIR:-./r-engine/data/cistarget}:/app/cistarget:ro",
+                    }
+                ],
+            },
+            diff_index,
+            review_mode="initial",
+        )
+        self.assertTrue(real_blocking)
+        self.assertEqual(len(real_inline), 1)
+        self.assertTrue(has_blocking_findings(real_body))
+
+        # 4. Real security defect with empty suggested_code MUST NOT be suppressed.
+        sec_body, _, sec_blocking = render_review_output(
+            {
+                "language": "zh",
+                "overview": "发现容器提权风险。",
+                "findings": [
+                    {
+                        "severity": "Blocker",
+                        "title": "docker-compose.yml 放宽了容器特权选项",
+                        "path": "docker-compose.yml",
+                        "line": 128,
+                        "explanation": "添加了 privileged: true，破坏最小权限边界。",
+                        "suggested_code": "",
+                    }
+                ],
+            },
+            diff_index,
+            review_mode="initial",
+        )
+        self.assertTrue(sec_blocking)
+        self.assertTrue(has_blocking_findings(sec_body))
+
+        # 5. Prompts explicitly instruct the model not to emit missing-label findings.
+        sys_prompt, user_prompt = build_pr_review_prompts(
+            ROOT,
+            {"number": 150, "title": "feat: demo", "user": {"login": "bob"}},
+            compose_diff,
+            review_mode="initial",
+            head_sha="abc1234",
+            gate_message="protected-paths-gate: BLOCKED — missing maintainer-approved",
+        )
+        self.assertIn("Do NOT duplicate protected-paths label gating as a finding", sys_prompt)
+        self.assertIn("do NOT add a missing-label item to `findings`", user_prompt)
+
 
 class PRReviewTestSuiteSilenceTests(unittest.TestCase):
     def test_pr_review_tests_emit_no_mock_review_stdout_or_stderr(self) -> None:

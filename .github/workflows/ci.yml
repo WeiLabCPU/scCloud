@@ -12,9 +12,11 @@ permissions:
 
 jobs:
   governance:
+    name: governance
     runs-on: ubuntu-latest
     steps:
       - name: Checkout full history
+        if: github.event_name == 'pull_request'
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
@@ -28,6 +30,17 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           REPO_OWNER: ${{ github.repository_owner }}
         run: python3 tests/lib/protected_paths_gate.py
+
+      - name: Non-PR event note
+        if: github.event_name != 'pull_request'
+        run: echo "protected-paths-gate applies to pull_request events only; skipping on ${{ github.event_name }}."
+
+  static-contracts:
+    name: static-contracts
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
       - name: Shell syntax & ShellCheck on shell entrypoints
         run: |

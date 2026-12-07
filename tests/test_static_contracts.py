@@ -347,6 +347,50 @@ def check_promoted_lints_source(rel_path: str, py_source: str) -> list[str]:
     return errors
 
 
+def check_ci_workflow_split(ci_wf_text: str) -> list[str]:
+    """Ensure ci.yml runs protected_paths_gate and static-contracts in independent jobs."""
+    errors: list[str] = []
+    jobs_match = re.search(r"^jobs:\s*$", ci_wf_text, re.MULTILINE)
+    if not jobs_match:
+        return [".github/workflows/ci.yml missing top-level jobs: section."]
+    jobs_body = ci_wf_text[jobs_match.end() :]
+    job_blocks: dict[str, str] = {}
+    current_job: str | None = None
+    buf: list[str] = []
+    for line in jobs_body.splitlines():
+        m = re.match(r"^  ([A-Za-z0-9_-]+):\s*$", line)
+        if m:
+            if current_job is not None:
+                job_blocks[current_job] = "\n".join(buf)
+            current_job = m.group(1)
+            buf = []
+        elif current_job is not None:
+            buf.append(line)
+    if current_job is not None:
+        job_blocks[current_job] = "\n".join(buf)
+
+    gate_jobs = [name for name, body in job_blocks.items() if "protected_paths_gate.py" in body]
+    contract_jobs = [
+        name for name, body in job_blocks.items() if "unittest discover -s tests" in body
+    ]
+    if "governance" not in gate_jobs:
+        errors.append(".github/workflows/ci.yml must keep the 'governance' job running protected_paths_gate.py.")
+    if not contract_jobs:
+        errors.append(".github/workflows/ci.yml must run static-contracts unit tests.")
+    overlap = set(gate_jobs) & set(contract_jobs)
+    if overlap:
+        errors.append(
+            f".github/workflows/ci.yml couples protected_paths_gate.py and static-contracts tests in the same job ({sorted(overlap)}); "
+            "split them into independent parallel jobs so missing maintainer-approved never skips static contract checks."
+        )
+    for name in contract_jobs:
+        if re.search(r"^\s*needs:\s*.*governance\b", job_blocks[name], re.MULTILINE):
+            errors.append(
+                f".github/workflows/ci.yml job '{name}' must not depend on 'governance' via needs:."
+            )
+    return errors
+
+
 class StaticContractsTest(unittest.TestCase):
     def test_governance_routing_and_links(self) -> None:
         claude_text = (REPO_ROOT / "CLAUDE.md").read_text(encoding="utf-8")
@@ -461,6 +505,43 @@ class StaticContractsTest(unittest.TestCase):
         self.assertEqual(
             check_promoted_lints_source("tests/test_promoted_lints.py", good_lint), []
         )
+
+        # 6. ci.yml job split positive & negative checks
+        coupled_ci = (
+            "jobs:\n"
+            "  governance:\n"
+            "    steps:\n"
+            "      - run: python3 tests/lib/protected_paths_gate.py\n"
+            "      - run: python3 -m unittest discover -s tests -p 'test_*.py' -v\n"
+        )
+        self.assertTrue(any("split them" in e for e in check_ci_workflow_split(coupled_ci)))
+
+        dependent_ci = (
+            "jobs:\n"
+            "  governance:\n"
+            "    steps:\n"
+            "      - run: python3 tests/lib/protected_paths_gate.py\n"
+            "  static-contracts:\n"
+            "    needs: governance\n"
+            "    steps:\n"
+            "      - run: python3 -m unittest discover -s tests -p 'test_*.py' -v\n"
+        )
+        self.assertTrue(any("must not depend" in e for e in check_ci_workflow_split(dependent_ci)))
+
+        good_ci = (
+            "jobs:\n"
+            "  governance:\n"
+            "    steps:\n"
+            "      - run: python3 tests/lib/protected_paths_gate.py\n"
+            "  static-contracts:\n"
+            "    steps:\n"
+            "      - run: python3 -m unittest discover -s tests -p 'test_*.py' -v\n"
+        )
+        self.assertEqual(check_ci_workflow_split(good_ci), [])
+
+    def test_ci_workflow_separates_gate_and_static_contracts(self) -> None:
+        ci_text = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        self.assertEqual(check_ci_workflow_split(ci_text), [])
 
     def test_promoted_lints_module_integrity(self) -> None:
         lint_path = REPO_ROOT / "tests" / "test_promoted_lints.py"
