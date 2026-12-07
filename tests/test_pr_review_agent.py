@@ -150,9 +150,15 @@ class PRReviewAgentTests(unittest.TestCase):
         self.assertIn("protected-paths-gate: OK", user_prompt)
         self.assertTrue((ROOT / ".github" / "workflows" / "pr-review.yml").is_file())
         self.assertTrue((ROOT / ".github" / "prompts" / "pr-review.md").is_file())
+        self.assertTrue((ROOT / ".github" / "PULL_REQUEST_TEMPLATE.md").is_file())
+        pr_template = (ROOT / ".github" / "PULL_REQUEST_TEMPLATE.md").read_text(encoding="utf-8")
+        self.assertIn("tests/r/test_<module>.R", pr_template)
+        self.assertIn("tests/r/seed_preview_dbs.R", pr_template)
+        self.assertIn("r-engine/.dockerignore", pr_template)
         self.assertFalse((ROOT / ".github" / "workflows" / "mimo-pr-review.yml").exists())
         self.assertFalse((ROOT / ".github" / "prompts" / "mimo-pr-review.md").exists())
         self.assertIn("scCloud — PR Review Assistant", sys_prompt)
+        self.assertIn("New analysis pipelines involving datasets or external databases", sys_prompt)
 
     def test_run_pr_review_multi_turn_readonly_and_stale_head_guard(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
