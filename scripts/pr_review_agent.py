@@ -454,13 +454,6 @@ _GATE_LABEL_MENTION_RE = re.compile(
     r"(?:maintainer-approved|protected-paths-gate|受控路径门禁|放行标签)",
     re.IGNORECASE,
 )
-_NO_CODE_FIX_RE = re.compile(
-    r"(?:无需(?:替换|修改|改动)?代码|不需要(?:替换|修改|改动)?代码|"
-    r"no\s+code\s+(?:change|replacement|fix)|"
-    r"add\s+(?:the\s+)?[`'\"]?maintainer-approved[`'\"]?\s+label|"
-    r"添加\s*[`'\"]?maintainer-approved[`'\"]?\s*标签)",
-    re.IGNORECASE,
-)
 _LABEL_ONLY_GATE_TITLE_RE = re.compile(
     r"^(?:"
     r"(?:受控路径门禁|protected[- ]paths[- ]gate)(?:仍|当前|目前)?(?:阻断|阻塞|拦截)(?:合入|合并|CI)?|"
@@ -471,34 +464,61 @@ _LABEL_ONLY_GATE_TITLE_RE = re.compile(
     r")[。.!]?$",
     re.IGNORECASE,
 )
-_LABEL_ONLY_GATE_BODY_RE = re.compile(
-    r"(?:缺少\s*[`'\"]?maintainer-approved[`'\"]?|"
-    r"without\s+(?:the\s+)?[`'\"]?maintainer-approved[`'\"]?|"
-    r"门禁(?:仍)?阻断|protected-paths-gate:\s*blocked|"
-    r"不能通过修改(?:业务)?代码解决|"
-    r"cannot\s+be\s+resolved\s+by\s+code\s+changes|"
-    r"需要维护者.*(?:标签|放行)|"
-    r"requires?\s+a?\s*maintainer.*label)",
+_NO_CODE_FIX_SENTENCE_RE = re.compile(
+    r"^(?:"
+    r"(?:此处)?无需(?:替换|修改|改动)?代码|"
+    r"不需要(?:替换|修改|改动)?代码|"
+    r"请维护者审阅受控路径改动(?:，并在确认后(?:为\s*PR\s*)?添加\s*[`'\"]?maintainer-approved[`'\"]?\s*(?:放行|审批)?标签)?|"
+    r"为\s*PR\s*添加\s*[`'\"]?maintainer-approved[`'\"]?\s*(?:放行|审批)?标签|"
+    r"no\s+code\s+(?:changes?|replacements?|fixes?)\s*(?:needed|required)?|"
+    r"(?:ask\s+a\s+maintainer\s+to\s+|please\s+)?review\s+(?:the\s+)?protected[- ]path\s+changes?\s+and\s+add\s+(?:the\s+)?[`'\"]?maintainer-approved[`'\"]?\s+label|"
+    r"add\s+(?:the\s+)?[`'\"]?maintainer-approved[`'\"]?\s+label(?:\s+after\s+review)?"
+    r")$",
     re.IGNORECASE,
 )
+_GATE_ONLY_EXPLANATION_SENTENCE_RE = re.compile(
+    r"^(?:"
+    r"(?:本\s*PR\s*)?修改了受控路径[^。！？\n]*?(?:缺少|未添加)\s*[`'\"]?maintainer-approved[`'\"]?\s*(?:放行|审批)?标签|"
+    r"(?:当前|目前)?\s*(?:CI|门禁|受控路径门禁)(?:仍|会)?(?:阻断|阻塞|拦截)(?:合入|合并)|"
+    r"(?:这)?不能通过修改(?:业务)?代码解决(?:[，,]\s*需要维护者审阅(?:这些改动)?并(?:按仓库流程)?(?:添加\s*[`'\"]?maintainer-approved[`'\"]?\s*(?:放行|审批)?标签|放行))?|"
+    r"需要维护者审阅(?:这些改动)?并(?:按仓库流程)?(?:添加\s*[`'\"]?maintainer-approved[`'\"]?\s*(?:放行|审批)?标签|放行)|"
+    r"(?:protected[- ]paths[- ]gate:\s*blocked|this\s+pr\s+modifies\s+[^!?\n]+?\s+without\s+(?:the\s+)?[`'\"]?maintainer-approved[`'\"]?\s+label(?:\s+and\s+requires?\s+a\s+maintainer\s+to\s+(?:review\s+and\s+)?add\s+(?:the\s+)?label)?)|"
+    r"(?:this\s+)?cannot\s+be\s+resolved\s+by\s+code\s+changes(?:\s+and\s+requires?\s+a\s+maintainer\s+to\s+(?:review\s+and\s+)?add\s+(?:the\s+)?[`'\"]?maintainer-approved[`'\"]?\s+label)?|"
+    r"(?:a\s+)?maintainer\s+(?:must|needs?\s+to)\s+review\s+(?:these\s+)?(?:protected[- ]path\s+)?changes?\s+and\s+add\s+(?:the\s+)?[`'\"]?maintainer-approved[`'\"]?\s+label"
+    r")$",
+    re.IGNORECASE,
+)
+_SENTENCE_SPLIT_RE = re.compile(r"[。！？!?；;\n]+|(?<=[A-Za-z0-9`'\"\)])\.(?:\s+|$)")
+
+
+def _split_gate_sentences(text: str) -> list[str]:
+    return [seg.strip() for seg in _SENTENCE_SPLIT_RE.split(text or "") if seg.strip()]
 
 
 def _is_label_only_gate_finding(item: Mapping[str, Any]) -> bool:
-    """Return True only when the finding title itself explicitly reports a missing-label gate block."""
+    """Return True only when title, every explanation sentence, and optional suggested_code strictly describe a missing-label gate block."""
     title = _strip_leading_decorations(str(item.get("title") or "").strip())
     explanation = _coerce_text_field(item.get("explanation") or item.get("reason")).strip()
     suggested_code = str(item.get("suggested_code") or "").strip()
     combined = f"{title}\n{explanation}\n{suggested_code}"
     if not _GATE_LABEL_MENTION_RE.search(combined):
         return False
-    # Never suppress a finding that proposes a concrete code replacement.
-    if suggested_code and not _NO_CODE_FIX_RE.search(suggested_code):
-        return False
-    # Require the title itself to be strictly a missing-label gate notice so a real
-    # code/security defect that merely mentions maintainer-approved in its body is never masked.
+    # Require the title itself to be strictly a missing-label gate notice.
     if not _LABEL_ONLY_GATE_TITLE_RE.fullmatch(title):
         return False
-    return bool(_LABEL_ONLY_GATE_BODY_RE.search(f"{title}\n{explanation}"))
+    # Every sentence in non-empty suggested_code must strictly be a no-code/add-label instruction.
+    if suggested_code:
+        code_sentences = _split_gate_sentences(suggested_code)
+        if not code_sentences or not all(
+            _NO_CODE_FIX_SENTENCE_RE.fullmatch(s) for s in code_sentences
+        ):
+            return False
+    # Every sentence in explanation must strictly be a protected-paths gate/label notice;
+    # any extra sentence mentioning a real code, config, or security issue prevents suppression.
+    exp_sentences = _split_gate_sentences(explanation)
+    if not exp_sentences:
+        return True
+    return all(_GATE_ONLY_EXPLANATION_SENTENCE_RE.fullmatch(s) for s in exp_sentences)
 
 
 def _normalize_severity(raw: Any) -> str:

@@ -1136,7 +1136,31 @@ class PRReviewAgentTests(unittest.TestCase):
         self.assertTrue(mixed_blocking)
         self.assertTrue(has_blocking_findings(mixed_body))
 
-        # 6. Prompts explicitly instruct the model not to emit missing-label findings.
+        # 6. Pure gate title whose explanation ALSO describes a real security/config defect
+        #    MUST NOT be suppressed even when suggested_code is empty.
+        hidden_defect_body, _, hidden_defect_blocking = render_review_output(
+            {
+                "language": "zh",
+                "overview": "发现受控文件安全问题。",
+                "findings": [
+                    {
+                        "severity": "Major",
+                        "title": "缺少 maintainer-approved 标签",
+                        "path": "docker-compose.yml",
+                        "line": 128,
+                        "explanation": "本 PR 修改了受控路径 docker-compose.yml 且缺少 maintainer-approved 标签。此外在 docker-compose.yml 中添加了 privileged: true，放宽了容器权限边界。",
+                        "suggested_code": "",
+                    }
+                ],
+            },
+            diff_index,
+            review_mode="initial",
+        )
+        self.assertTrue(hidden_defect_blocking)
+        self.assertTrue(has_blocking_findings(hidden_defect_body))
+        self.assertIn("缺少 maintainer-approved 标签", hidden_defect_body)
+
+        # 7. Prompts explicitly instruct the model not to emit missing-label findings.
         sys_prompt, user_prompt = build_pr_review_prompts(
             ROOT,
             {"number": 150, "title": "feat: demo", "user": {"login": "bob"}},
