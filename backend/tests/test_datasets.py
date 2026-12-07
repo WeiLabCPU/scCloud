@@ -1,4 +1,5 @@
 """目录公开访问、下载鉴权及路径边界回归测试。"""
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -6,7 +7,10 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from app.auth.deps import get_current_user
+from app.config import get_settings
 from app.datasets import router as datasets
+from app.db import models
+from app.db.models import get_db
 
 
 @pytest.fixture
@@ -21,6 +25,65 @@ def client(tmp_path, monkeypatch):
 
 def login(client, *, guest=False):
     client.app.dependency_overrides[get_current_user] = lambda: SimpleNamespace(is_guest=guest)
+
+
+@pytest.fixture
+def dataset_api(tmp_path, monkeypatch, sqlite_session):
+    data_root = tmp_path / "datasets"
+    public_root = tmp_path / "public"
+    data_root.mkdir()
+    public_root.mkdir()
+    monkeypatch.setattr(datasets, "_data_root", lambda: data_root)
+    monkeypatch.setattr(datasets, "_PUBLIC_DATA_ROOT", public_root)
+    monkeypatch.setenv("PROJECTS_ROOT", str(tmp_path / "projects"))
+    get_settings.cache_clear()
+
+    db = sqlite_session()
+    app = FastAPI()
+    app.include_router(datasets.router)
+    app.dependency_overrides[get_db] = lambda: db
+    with TestClient(app) as client:
+        yield SimpleNamespace(
+            client=client,
+            app=app,
+            db=db,
+            data_root=data_root,
+            tmp_path=tmp_path,
+        )
+    db.close()
+    get_settings.cache_clear()
+
+
+def create_user(db, user_id: int, username: str) -> models.User:
+    user = models.User(
+        id=user_id,
+        username=username,
+        email=f"{username}@example.com",
+        password_hash="not-a-real-hash",
+        role="super",
+        is_guest=False,
+        is_active=True,
+        max_projects=10,
+        projects_created=0,
+        total_quota=100,
+        used_quota=0,
+    )
+    db.add(user)
+    db.commit()
+    db.refresh(user)
+    return user
+
+
+def login_user(api, user: models.User) -> None:
+    api.app.dependency_overrides[get_current_user] = lambda: user
+
+
+def write_dataset_file(api, dataset_id: str, content: bytes = b"RDS") -> None:
+    dataset = datasets._get_dataset(dataset_id)
+    entry = next(item for item in dataset["files"] if item["kind"] == "rds")
+    target = api.data_root / dataset_id / entry["name"]
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(content)
 
 
 def test_catalog_public_and_unknown_dataset(client):
@@ -81,6 +144,109 @@ def test_bundled_catalog_entries_are_analyzable():
         if ds["mode"] == "local":
             assert ds.get("files"), f"{ds['id']} 未登记文件"
             assert any(item.get("kind") == "rds" for item in ds["files"]), ds["id"]
+
+
+def test_bundled_catalog_rds_paths_resolve(tmp_path, monkeypatch):
+    data_root = tmp_path / "datasets"
+    public_root = tmp_path / "public"
+    monkeypatch.setattr(datasets, "_data_root", lambda: data_root)
+    monkeypatch.setattr(datasets, "_PUBLIC_DATA_ROOT", public_root)
+
+    for ds in datasets._load_catalog()["datasets"]:
+        if ds["mode"] != "local":
+            continue
+        for item in ds.get("files", []):
+            target = data_root / ds["id"] / item["name"]
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(b"RDS")
+        entry, path = datasets._dataset_rds(ds["id"], ds)
+        assert entry["kind"] == "rds"
+        assert path.read_bytes() == b"RDS"
+
+
+def test_create_project_from_dataset_requires_login_or_non_guest(dataset_api):
+    response = dataset_api.client.post("/api/datasets/bcell/create-project", json={})
+    assert response.status_code == 401
+
+    dataset_api.app.dependency_overrides[get_current_user] = lambda: SimpleNamespace(is_guest=True)
+    response = dataset_api.client.post("/api/datasets/bcell/create-project", json={})
+    assert response.status_code == 403
+    response = dataset_api.client.post(
+        "/api/datasets/bcell/import-to-project",
+        json={"project_id": 1},
+    )
+    assert response.status_code == 403
+
+
+def test_create_project_from_dataset_copies_rds(dataset_api):
+    user = create_user(dataset_api.db, 1, "alice")
+    login_user(dataset_api, user)
+    write_dataset_file(dataset_api, "bcell", b"dataset-rds")
+
+    response = dataset_api.client.post("/api/datasets/bcell/create-project", json={})
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    assert payload["status"] == "ready"
+    assert payload["uploaded_file"]["dataset_id"] == "bcell"
+
+    project = dataset_api.db.query(models.Project).filter_by(id=payload["project"]["id"]).one()
+    uploaded = dataset_api.tmp_path / "projects" / "users" / "alice_u1" / project.name / "_uploaded"
+    assert payload["uploaded_file"]["path"].startswith(str(uploaded))
+    assert Path(payload["uploaded_file"]["path"]).read_bytes() == b"dataset-rds"
+    assert user.projects_created == 1
+
+
+def test_import_dataset_to_project_copies_and_checks_ownership(dataset_api):
+    alice = create_user(dataset_api.db, 1, "alice")
+    bob = create_user(dataset_api.db, 2, "bob")
+    write_dataset_file(dataset_api, "bcell", b"dataset-rds")
+
+    login_user(dataset_api, alice)
+    alice_project = dataset_api.client.post("/api/datasets/bcell/create-project", json={}).json()["project"]
+    imported = dataset_api.client.post(
+        "/api/datasets/bcell/import-to-project",
+        json={"project_id": alice_project["id"]},
+    )
+    assert imported.status_code == 200, imported.text
+    imported_payload = imported.json()
+    assert imported_payload["status"] == "ready"
+    assert imported_payload["project_id"] == alice_project["id"]
+    assert Path(imported_payload["uploaded_file"]["path"]).read_bytes() == b"dataset-rds"
+
+    login_user(dataset_api, bob)
+    bob_project = dataset_api.client.post("/api/datasets/bcell/create-project", json={}).json()["project"]
+    login_user(dataset_api, alice)
+    forbidden = dataset_api.client.post(
+        "/api/datasets/bcell/import-to-project",
+        json={"project_id": bob_project["id"]},
+    )
+    assert forbidden.status_code == 404
+
+    bob_row = dataset_api.db.query(models.Project).filter_by(id=bob_project["id"]).one()
+    bob_row.has_analyzed = True
+    dataset_api.db.commit()
+    login_user(dataset_api, bob)
+    analyzed = dataset_api.client.post(
+        "/api/datasets/bcell/import-to-project",
+        json={"project_id": bob_project["id"]},
+    )
+    assert analyzed.status_code == 403
+
+
+def test_import_dataset_rejects_missing_source(dataset_api):
+    user = create_user(dataset_api.db, 1, "alice")
+    login_user(dataset_api, user)
+    write_dataset_file(dataset_api, "bcell", b"dataset-rds")
+    project = dataset_api.client.post("/api/datasets/bcell/create-project", json={}).json()["project"]
+
+    dataset = datasets._get_dataset("bcell")
+    entry = next(item for item in dataset["files"] if item["kind"] == "rds")
+    (dataset_api.data_root / "bcell" / entry["name"]).unlink()
+    response = dataset_api.client.post(
+        "/api/datasets/bcell/import-to-project",
+        json={"project_id": project["id"]},
+    )
+    assert response.status_code == 404
 
 
 def test_public_dataset_fallback_and_symlink_escape(client, tmp_path, monkeypatch):

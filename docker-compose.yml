@@ -125,7 +125,7 @@ services:
     volumes:
       - ${PROJECTS_DATA_DIR:-./data/projects}:${PROJECTS_ROOT:-/data/projects}
       - ./r-engine/data:/app/r-engine-data:ro
-      - /data/home/xiw1/scRNAseq/cistarget:/app/cistarget:ro
+      - ${CISTARGET_DATA_DIR:-./r-engine/data/cistarget}:/app/cistarget:ro
     secrets:
       - db_password
       - jwt_secret
@@ -173,9 +173,9 @@ services:
     volumes:
       - ${PROJECTS_DATA_DIR:-./data/projects}:${PROJECTS_ROOT:-/data/projects}
       - ./r-engine/data:/app/data:ro
-      - /data/home/xiw1/scRNAseq/cistarget:/app/data/cistarget:ro
+      - ${CISTARGET_DATA_DIR:-./r-engine/data/cistarget}:/app/data/cistarget:ro
       - ./r-engine/Rlib:/rlib:ro
-      - /data/home/xiw1/scRNAseq/cistarget:/app/cistarget:ro
+      - ${CISTARGET_DATA_DIR:-./r-engine/data/cistarget}:/app/cistarget:ro
       - ./r-engine/plumber.R:/app/plumber.R:ro
       - ./r-engine/R:/app/R:ro
     mem_limit: ${R_ENGINE_MEM_LIMIT:-16g}
@@ -214,9 +214,9 @@ services:
     volumes:
       - ${PROJECTS_DATA_DIR:-./data/projects}:${PROJECTS_ROOT:-/data/projects}
       - ./r-engine/data:/app/data:ro
-      - /data/home/xiw1/scRNAseq/cistarget:/app/data/cistarget:ro
+      - ${CISTARGET_DATA_DIR:-./r-engine/data/cistarget}:/app/data/cistarget:ro
       - ./r-engine/Rlib:/rlib:ro
-      - /data/home/xiw1/scRNAseq/cistarget:/app/cistarget:ro
+      - ${CISTARGET_DATA_DIR:-./r-engine/data/cistarget}:/app/cistarget:ro
       - ./r-engine/run_job.R:/app/run_job.R:ro
       - ./r-engine/worker.R:/app/worker.R:ro
       - ./r-engine/plumber.R:/app/plumber.R:ro
