@@ -1160,7 +1160,42 @@ class PRReviewAgentTests(unittest.TestCase):
         self.assertTrue(has_blocking_findings(hidden_defect_body))
         self.assertIn("缺少 maintainer-approved 标签", hidden_defect_body)
 
-        # 7. Prompts explicitly instruct the model not to emit missing-label findings.
+        # 7. Single-sentence explanation embedding a real defect between protected-path
+        #    and missing-label wording MUST NOT be suppressed (both zh and en).
+        for lang, title, exp in (
+            (
+                "zh",
+                "缺少 maintainer-approved 标签",
+                "本 PR 修改了受控路径 docker-compose.yml 并添加了 privileged: true，且缺少 maintainer-approved 标签。",
+            ),
+            (
+                "en",
+                "Protected-paths gate blocks merge without maintainer-approved label",
+                "This PR modifies docker-compose.yml to enable privileged mode without the maintainer-approved label.",
+            ),
+        ):
+            inline_defect_body, _, inline_defect_blocking = render_review_output(
+                {
+                    "language": lang,
+                    "overview": "Defect inside protected file.",
+                    "findings": [
+                        {
+                            "severity": "Major",
+                            "title": title,
+                            "path": "docker-compose.yml",
+                            "line": 128,
+                            "explanation": exp,
+                            "suggested_code": "",
+                        }
+                    ],
+                },
+                diff_index,
+                review_mode="initial",
+            )
+            self.assertTrue(inline_defect_blocking)
+            self.assertTrue(has_blocking_findings(inline_defect_body))
+
+        # 8. Prompts explicitly instruct the model not to emit missing-label findings.
         sys_prompt, user_prompt = build_pr_review_prompts(
             ROOT,
             {"number": 150, "title": "feat: demo", "user": {"login": "bob"}},

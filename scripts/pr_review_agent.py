@@ -476,13 +476,20 @@ _NO_CODE_FIX_SENTENCE_RE = re.compile(
     r")$",
     re.IGNORECASE,
 )
+_PATH_TOKEN = r"`?[A-Za-z0-9._/\-]+`?"
+_PATH_LIST_ZH = rf"{_PATH_TOKEN}(?:(?:[、,，]\s*|\s*[和与]\s*){_PATH_TOKEN})*"
+_PATH_LIST_EN = rf"{_PATH_TOKEN}(?:(?:,\s*|\s+and\s+){_PATH_TOKEN})*"
 _GATE_ONLY_EXPLANATION_SENTENCE_RE = re.compile(
     r"^(?:"
-    r"(?:本\s*PR\s*)?修改了受控路径[^。！？\n]*?(?:缺少|未添加)\s*[`'\"]?maintainer-approved[`'\"]?\s*(?:放行|审批)?标签|"
+    rf"(?:本\s*PR\s*)?修改了受控路径(?:\s*{_PATH_LIST_ZH})?"
+    r"(?:[，,]\s*(?:而门禁结果(?:明确)?显示)?(?:作者不是维护者|非维护者))?"
+    r"(?:[，,]\s*)?(?:且|并)?(?:缺少|未添加)\s*[`'\"]?maintainer-approved[`'\"]?\s*(?:放行|审批)?标签|"
     r"(?:当前|目前)?\s*(?:CI|门禁|受控路径门禁)(?:仍|会)?(?:阻断|阻塞|拦截)(?:合入|合并)|"
     r"(?:这)?不能通过修改(?:业务)?代码解决(?:[，,]\s*需要维护者审阅(?:这些改动)?并(?:按仓库流程)?(?:添加\s*[`'\"]?maintainer-approved[`'\"]?\s*(?:放行|审批)?标签|放行))?|"
     r"需要维护者审阅(?:这些改动)?并(?:按仓库流程)?(?:添加\s*[`'\"]?maintainer-approved[`'\"]?\s*(?:放行|审批)?标签|放行)|"
-    r"(?:protected[- ]paths[- ]gate:\s*blocked|this\s+pr\s+modifies\s+[^!?\n]+?\s+without\s+(?:the\s+)?[`'\"]?maintainer-approved[`'\"]?\s+label(?:\s+and\s+requires?\s+a\s+maintainer\s+to\s+(?:review\s+and\s+)?add\s+(?:the\s+)?label)?)|"
+    r"protected[- ]paths[- ]gate:\s*blocked|"
+    rf"this\s+pr\s+modifies\s+(?:protected\s+paths?\s+)?{_PATH_LIST_EN}\s+without\s+(?:the\s+)?[`'\"]?maintainer-approved[`'\"]?\s+label"
+    r"(?:\s+and\s+requires?\s+a\s+maintainer\s+to\s+(?:review\s+and\s+)?add\s+(?:the\s+)?label)?|"
     r"(?:this\s+)?cannot\s+be\s+resolved\s+by\s+code\s+changes(?:\s+and\s+requires?\s+a\s+maintainer\s+to\s+(?:review\s+and\s+)?add\s+(?:the\s+)?[`'\"]?maintainer-approved[`'\"]?\s+label)?|"
     r"(?:a\s+)?maintainer\s+(?:must|needs?\s+to)\s+review\s+(?:these\s+)?(?:protected[- ]path\s+)?changes?\s+and\s+add\s+(?:the\s+)?[`'\"]?maintainer-approved[`'\"]?\s+label"
     r")$",
