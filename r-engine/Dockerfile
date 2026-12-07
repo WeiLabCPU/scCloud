@@ -1,111 +1,49 @@
-# scCloud v2 — R 计算引擎 Dockerfile
-# 基于 rocker/r-ver 官方镜像 + 服务器预编译 R 库
+# scCloud v2 — R 计算引擎 Dockerfile（云端可构建的增量分层版）
 #
-# 构建前准备:
-#   cp -r /data/software/scRNAseq/anaconda3/envs/R4.3/lib/R/library ~/sccloud-r-engine/r-library
-# 构建: docker build -t sccloud-r-engine .
-# 运行: docker run -p 8787:8787 -v /data/projects:/data/projects sccloud-r-engine
+# 基于已发布且按不可变 digest 锁定的底座镜像（含 R 4.3.2、622 个预编译生信包、
+# SCENIC/RcisTarget 及 /app/data/ref 单细胞注释参考库），无需宿主机 r-library/ 目录。
+#
+# - 修改 R 代码（plumber.R / worker.R / run_job.R / R/）或 data/：直接重建，秒级出包。
+# - 新增生信 R 包：在 r-engine/extra_packages.R 中声明，CI 与本机均自动增量安装并校验。
+# - 重建整个 R 底座环境（如升级 R 主版本）：使用 r-engine/Dockerfile.base。
 
-FROM rocker/r-ver:4.3.2
+ARG R_BASE_IMAGE=ghcr.io/weilabcpu/sccloud-r-engine@sha256:73c521aa156207acd920c7290976ed7ce5579fd78672bf66e373df5db14bcfea
+FROM ${R_BASE_IMAGE}
 
 LABEL maintainer="scCloud Team"
 LABEL description="scCloud v2 R Compute Engine — Seurat + Plumber API"
 LABEL org.opencontainers.image.source="https://github.com/WeiLabCPU/scCloud"
 LABEL org.opencontainers.image.description="scCloud R compute engine (Seurat + Plumber + worker)"
 
-# ===== 系统依赖 =====
-# Seurat/HDF5/网络/图形渲染所需的 C/C++ 运行时库
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    libhdf5-dev \
-    libcurl4-openssl-dev \
-    libssl-dev \
-    libxml2-dev \
-    libpng-dev \
-    libjpeg-dev \
-    libgit2-dev \
-    libfontconfig1-dev \
-    libharfbuzz-dev \
-    libfribidi-dev \
-    libtiff5-dev \
-    libglpk-dev \
-    libcairo2-dev \
-    libsodium-dev \
-    libhiredis-dev \
-    libfreetype6-dev \
-    libwebp-dev \
-    jags \
-    cmake \
-    make \
-    curl \
-    python3 \
-    python3-pip \
-    && rm -rf /var/lib/apt/lists/*
-
-# Ubuntu 的 jags 把模块装到 /usr/lib/x86_64-linux-gnu/JAGS，rjags 编译时按 /usr/local/JAGS 找
-RUN ln -s /usr/lib/x86_64-linux-gnu/JAGS /usr/local/JAGS
-
-# ===== Python 依赖（reticulate 用于 H5AD/Loom 格式处理）=====
-RUN pip3 install --no-cache-dir anndata loompy
-
-ENV RETICULATE_PYTHON=/usr/bin/python3
-
+USER root
 WORKDIR /app
+
+# ===== 增量 R 包（需要新增系统 apt 依赖时可在此层之前追加 apt-get install）=====
+ARG CRAN_MIRROR=https://cloud.r-project.org
+ENV LIBARROW_BINARY=true
+COPY extra_packages.R /app/extra_packages.R
+RUN umask 022 \
+    && CRAN_MIRROR="${CRAN_MIRROR}" Rscript /app/extra_packages.R \
+    && chown rengine:rengine /app/extra_packages.R
 
 # ===== 编译子进程 reap 助手（解决 system(wait=FALSE) 留下僵尸导致任务卡死）=====
 COPY reap.c /app/reap.c
-RUN R CMD SHLIB /app/reap.c
+RUN R CMD SHLIB -o /app/reap.so /app/reap.c \
+    && chown rengine:rengine /app/reap.c /app/reap.o /app/reap.so
 
-# ===== R 库：从服务器预编译包直接复制 =====
-# 572 个已编译包，包含 Seurat、Bioconductor、SingleR、clusterProfiler 等
-# 源路径: /data/software/scRNAseq/anaconda3/envs/R4.3/lib/R/library
-COPY r-library/ /usr/local/lib/R/site-library/
-# 关键: COPY 进来的 conda 包属 root、默认权限不让容器 rengine 用户读, 须放开读/执行位
-# (否则 R 只认出极少数包, 镜像不可用)
-RUN chmod -R a+rX /usr/local/lib/R/site-library/
+# ===== 应用代码（清理旧 /app/R 避免删除文件残留）=====
+RUN rm -rf /app/R && mkdir -p /app/R && chown rengine:rengine /app/R
+COPY --chown=rengine:rengine plumber.R worker.R run_job.R /app/
+COPY --chown=rengine:rengine R/ /app/R/
 
-# ===== 修复 ABI 不兼容的包 + 补装容器专用包 =====
-# stringi/Cairo: 服务器编译时链接了 ICU 75，容器内只有 ICU 70，须重编译
-# ragg/svglite: 二进制 ragg 链接 libtiff.so.6, 镜像内只有 libtiff5, 须源码重编;
-#   ragg/svglite 依赖 systemfonts/textshaping, 一并源码装(供 SVG/TIFF 导出持久内置)
-# plumber/redux: API 服务层，原研究环境不需要，仅容器需要
-RUN Rscript -e " \
-    options(repos = c(CRAN = 'https://mirrors.ustc.edu.cn/CRAN/')); \
-    install.packages(c('stringi', 'Cairo', 'systemfonts', 'textshaping', 'svglite', 'ragg'), type = 'source', Ncpus = 1L); \
-    install.packages(c('plumber', 'redux'), Ncpus = 2L); \
-    install.packages('rjags', type = 'source', Ncpus = 2L) \
-"
+# ===== 数据资源（覆盖更新仓库内置数据，保留底座中预置的 /app/data/ref）=====
+COPY --chown=rengine:rengine data/ /app/data/
 
-# ===== SCENIC：官方源安装；不依赖宿主机私有 tarball =====
-ARG SCENIC_REF=7a74341745cecd3505310c6c5755cad456756cf9
-ARG RCISTARGET_REF=cddbff8ccb685557d25b821953ba5e1750f3174a
-ENV LIBARROW_BINARY=true
-RUN Rscript -e "options(repos = c(CRAN = 'https://cloud.r-project.org')); \
-    install.packages(c('BiocManager', 'remotes', 'arrow', 'mixtools', 'doRNG', 'doMC')); \
-    BiocManager::install(c('GSEABase', 'GENIE3', 'AUCell', 'BiocParallel', 'org.Hs.eg.db', 'org.Mm.eg.db'), ask = FALSE, update = FALSE); \
-    remotes::install_github('aertslab/RcisTarget@${RCISTARGET_REF}', upgrade = 'never', build_vignettes = FALSE); \
-    remotes::install_github('aertslab/SCENIC@${SCENIC_REF}', upgrade = 'never', build_vignettes = FALSE); \
-    required <- c('SCENIC', 'RcisTarget', 'GENIE3', 'AUCell', 'arrow', 'BiocParallel', 'org.Hs.eg.db', 'org.Mm.eg.db', 'pheatmap'); \
-    stopifnot(all(vapply(required, requireNamespace, logical(1), quietly = TRUE)))"
-
-# ===== 应用代码 =====
-COPY plumber.R worker.R run_job.R ./
-COPY R/ R/
-
-# ===== 数据资源 =====
-# SingleR 参考数据等（可选，首次运行时也会自动下载）
-COPY data/ data/
-
-# ===== 安全 =====
-# 以非 root 用户运行
-RUN useradd -m rengine && chown -R rengine:rengine /app
 USER rengine
 
-# ===== 端口 =====
 EXPOSE 8787
 
-# ===== 健康检查 =====
 HEALTHCHECK --interval=30s --timeout=5s --retries=3 \
     CMD curl -f http://localhost:8787/health || exit 1
 
-# ===== 启动 =====
 CMD ["R", "-e", "plumber::plumb('plumber.R')$run(host='0.0.0.0', port=8787)"]

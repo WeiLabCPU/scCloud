@@ -12,8 +12,9 @@
    - 严禁将 `${{ github.event.pull_request.title }}`、分支名、PR 正文直接拼接进 Shell `run:` 脚本，所有不可信上下文一律通过 `env:` 注入再由脚本安全读取。
 2. **受控系统配置或安全防线私自放宽**：
    - 未经维护者明确沟通与评审，协作者不得私自放宽 `docker-compose*.yml` 安全选项（如 `cap_drop`、`no-new-privileges`）、删除 `init: true`、修改 `nginx` 访问规则，或修改本治理文档与静态门禁测试来绕过红灯。
-3. **直接打回的脏工作区提交**：
+3. **直接打回的脏工作区提交与测试数据规范**：
    - PR 严禁夹带开发过程中的大体积数据文件（`.rds`、`*.feather`、`*.h5ad`、`*.h5seurat`）、运行生成的测试数据库修改（如无故修改 [`backend/test.db`](../backend/test.db)）、本地 `.env`、`secrets/` 明文密钥或构建缓存。
+   - 若 PR 新增或改动涉及新数据格式或外部参考数据库的分析流程，不得直接提交原始大文件，应按 [`.github/PULL_REQUEST_TEMPLATE.md`](../.github/PULL_REQUEST_TEMPLATE.md) 提供几 KB 级合成迷你测试数据/假库生成脚本（`tests/r/test_<module>.R`，涉及界面选库时同步扩展 `tests/r/seed_preview_dbs.R`），并在 PR 描述中附本地真实数据实跑记录。
 4. **主干修复回退检查**：
    - 检查 PR `diff` 是否因为旧分支滞后而回退了 `main` 上近期已合入的关键修复（如 SCENIC `dgCMatrix` 修复、GHCR `ghcr.io/weilabcpu/` 默认地址、`/tmp` tmpfs 防护等）。
 

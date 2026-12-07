@@ -1,0 +1,143 @@
+name: r-engine ci
+
+on:
+  pull_request:
+    paths:
+      - "r-engine/**"
+      - "tests/test_scenic_outputs.R"
+      - "tests/test_helpers.R"
+      - "tests/r/**"
+      - ".github/workflows/r-engine-ci.yml"
+  push:
+    branches: [main]
+    paths:
+      - "r-engine/**"
+      - "tests/test_scenic_outputs.R"
+      - "tests/test_helpers.R"
+      - "tests/r/**"
+      - ".github/workflows/r-engine-ci.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: r-engine-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Free unused runner SDK disk space
+        run: sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android
+
+      - name: Build layered r-engine image
+        run: docker build -t sccloud-r-engine:ci ./r-engine
+
+      - name: Verify image runtime, packages, reap.so, and reference data
+        run: |
+          docker run --rm --entrypoint Rscript sccloud-r-engine:ci -e '
+            stopifnot(identical(Sys.info()[["user"]], "rengine"))
+            dyn.load("/app/reap.so")
+            stopifnot(dir.exists("/app/data/ref"),
+                      length(list.files("/app/data/ref")) > 0L)
+            r_files <- c("/app/plumber.R", "/app/worker.R", "/app/run_job.R",
+                         list.files("/app/R", pattern = "[.]R$", full.names = TRUE))
+            stopifnot(length(r_files) >= 4L)
+            for (f in r_files) {
+              parse(file = f)
+            }
+            source("/app/extra_packages.R")
+            cat("Verified", length(r_files), "R entrypoints/modules, reap.so, refs, and non-root package access\n")
+          '
+
+      - name: Run R contract & module tests (SCENIC + tests/r/test_*.R)
+        run: |
+          set -eu
+          docker run --rm \
+            -v "${GITHUB_WORKSPACE}:/work:ro" \
+            -w /work \
+            --entrypoint Rscript \
+            sccloud-r-engine:ci \
+            tests/test_scenic_outputs.R
+
+          for r_test in tests/r/test_*.R; do
+            [ -f "$r_test" ] || continue
+            echo "• Running ${r_test} inside sccloud-r-engine:ci ..."
+            docker run --rm \
+              -v "${GITHUB_WORKSPACE}:/work:ro" \
+              -w /work \
+              --entrypoint Rscript \
+              sccloud-r-engine:ci \
+              "$r_test"
+          done
+
+      - name: Smoke-test built Plumber /health and worker BRPOP readiness
+        run: |
+          set -eu
+          NET="sccloud-r-ci-net"
+          REDIS_CTR="sccloud-r-ci-redis"
+          API_CTR="sccloud-r-ci-plumber"
+          WORKER_CTR="sccloud-r-ci-worker"
+
+          cleanup() {
+            docker rm -f "$WORKER_CTR" "$API_CTR" "$REDIS_CTR" >/dev/null 2>&1 || true
+            docker network rm "$NET" >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+          cleanup
+
+          docker network create "$NET" >/dev/null
+          docker run -d --name "$REDIS_CTR" --network "$NET" \
+            redis:7-alpine@sha256:ff02b58f971e7d7d156a1267e283fcbbeee91773b6aa36c49dac28ecfe28eadf >/dev/null
+
+          docker run -d --name "$API_CTR" --network "$NET" \
+            -p 127.0.0.1:18787:8787 \
+            -e "REDIS_URL=redis://${REDIS_CTR}:6379/0" \
+            sccloud-r-engine:ci >/dev/null
+
+          docker run -d --name "$WORKER_CTR" --network "$NET" \
+            --init \
+            -e "REDIS_URL=redis://${REDIS_CTR}:6379/0" \
+            sccloud-r-engine:ci \
+            Rscript /app/worker.R >/dev/null
+
+          api_ok=0
+          i=0
+          while [ "$i" -lt 45 ]; do
+            if curl --noproxy '*' -fsS --max-time 5 http://127.0.0.1:18787/health >/dev/null 2>&1; then
+              api_ok=1
+              break
+            fi
+            sleep 1
+            i=$((i + 1))
+          done
+          if [ "$api_ok" != "1" ]; then
+            echo "Plumber /health did not become ready within 45s" >&2
+            docker logs --tail 60 "$API_CTR" >&2 || true
+            exit 1
+          fi
+          echo "✓ Plumber /health responded 200 OK."
+
+          worker_ok=0
+          i=0
+          while [ "$i" -lt 45 ]; do
+            ws=$(docker inspect -f '{{.State.Status}}' "$WORKER_CTR" 2>/dev/null || true)
+            if [ "$ws" = "running" ] && docker logs "$WORKER_CTR" 2>&1 | grep -q 'BRPOP scc:heavyqueue'; then
+              worker_ok=1
+              break
+            fi
+            sleep 1
+            i=$((i + 1))
+          done
+          if [ "$worker_ok" != "1" ]; then
+            echo "r-engine worker did not reach running + BRPOP scc:heavyqueue within 45s" >&2
+            docker logs --tail 60 "$WORKER_CTR" >&2 || true
+            exit 1
+          fi
+          echo "✓ r-engine worker running and listening on BRPOP scc:heavyqueue."

@@ -1557,6 +1557,55 @@ console.log("OK");
             self.assertEqual(manifest["scenes"], [])
             self.assertIn("Phase 1 实跑失败 (reduce)", manifest["errors"])
 
+    def test_preview_db_manifest_reader_and_prompt_context(self) -> None:
+        script = f"""
+import assert from "node:assert/strict";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import {{ readPreviewDbManifest }} from {json.dumps(SEED_MJS.resolve().as_uri())};
+import {{ formatPreviewDbContext }} from {json.dumps(RECORD_MJS.resolve().as_uri())};
+
+const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "ui-preview-dbs-"));
+try {{
+  // Missing manifest returns empty array cleanly
+  assert.deepEqual(await readPreviewDbManifest(tmp), []);
+  assert.equal(formatPreviewDbContext({{ previewDbs: [] }}), "");
+
+  // Corrupt JSON fails gracefully without crashing seed
+  await fs.writeFile(path.join(tmp, "preview-dbs.json"), "{{broken", "utf8");
+  assert.deepEqual(await readPreviewDbManifest(tmp), []);
+
+  // Valid manifest is read and formatted for the planner prompt
+  await fs.writeFile(
+    path.join(tmp, "preview-dbs.json"),
+    JSON.stringify({{
+      databases: [
+        {{
+          module: "scenic",
+          genome: "hg38",
+          path: "cistarget/hg38__refseq-r80__10kb_up_and_down_tss.mc9nr.genes_vs_motifs.rankings.feather",
+          bytes: 2048,
+          note: "synthetic mini fixture",
+        }},
+        {{ bad: true }},
+      ],
+    }}),
+    "utf8"
+  );
+  const dbs = await readPreviewDbManifest(tmp);
+  assert.equal(dbs.length, 1);
+  assert.equal(dbs[0].module, "scenic");
+  const ctx = formatPreviewDbContext({{ previewDbs: dbs }});
+  assert.match(ctx, /seeded mini preview databases/);
+  assert.match(ctx, /\\[scenic \\(hg38\\)\\]/);
+  assert.match(ctx, /NOT full GB-scale computation/);
+}} finally {{
+  await fs.rm(tmp, {{ recursive: true, force: true }});
+}}
+"""
+        _run_node(script)
+
 
 class UiPreviewRunScriptTest(unittest.TestCase):
     def test_run_sh_syntax_and_shared_host_refusal(self) -> None:
@@ -1582,6 +1631,24 @@ class UiPreviewRunScriptTest(unittest.TestCase):
             proc = subprocess.run(["sh", str(RUN_SH)], env=env, capture_output=True, text=True)
             self.assertNotEqual(proc.returncode, 0)
             self.assertIn("sccloud-*", proc.stderr)
+
+    def test_run_sh_r_image_build_and_network_isolated_mini_db_seed(self) -> None:
+        run_src = RUN_SH.read_text(encoding="utf-8")
+        self.assertIn("R_IMAGE_CHANGED", run_src)
+        self.assertIn("sccloud-pr-r-engine:local", run_src)
+        self.assertIn("r-library", run_src)
+        self.assertIn("tests/r/seed_preview_dbs.R", run_src)
+        self.assertIn("seed_preview_dbs.R", run_src)
+        self.assertIn("--network=none", run_src)
+        self.assertIn("--cap-drop=ALL", run_src)
+        self.assertIn("no-new-privileges:true", run_src)
+        self.assertIn("preview-dbs.json", run_src)
+
+        seed_r = UI_PREVIEW_DIR / "seed_preview_dbs.R"
+        self.assertTrue(seed_r.is_file(), "default .github/ui-preview/seed_preview_dbs.R must exist")
+        seed_r_src = seed_r.read_text(encoding="utf-8")
+        self.assertIn("arrow::write_ipc_file", seed_r_src)
+        self.assertIn("PREVIEW_MANIFEST_OUT", seed_r_src)
 
 
 if __name__ == "__main__":

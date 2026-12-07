@@ -814,6 +814,22 @@ export function buildRetryPlanPrompt(previousErrors = []) {
   );
 }
 
+export function formatPreviewDbContext(seedState) {
+  const dbs = Array.isArray(seedState?.previewDbs) ? seedState.previewDbs : [];
+  if (!dbs.length) return "";
+  const lines = dbs.slice(0, 12).map((d) => {
+    const mod = String(d.module || "unknown");
+    const genome = d.genome ? ` (${d.genome})` : "";
+    const rel = String(d.path || "");
+    const note = d.note ? ` — ${String(d.note)}` : "";
+    return `- [${mod}${genome}] ${rel}${note}`;
+  });
+  return (
+    "=== seeded mini preview databases (for UI parameter/selector visibility; NOT full GB-scale computation) ===\n" +
+    lines.join("\n")
+  );
+}
+
 export function shouldFailRecording(manifest) {
   if (!manifest || manifest.leak) return true;
   if (Array.isArray(manifest.errors) && manifest.errors.length > 0) return true;
@@ -1270,6 +1286,7 @@ export async function recordMain() {
 
   // Phase 2 & 3: plan walkthrough scenes + record PR ("after") walkthrough with retry on failure.
   const srcCtx = await extractCodeContext(diff, process.env.SRC_DIR);
+  const previewDbCtx = formatPreviewDbContext(seedState);
   const ask = [
     { role: "system", content: GUIDE },
     {
@@ -1281,6 +1298,7 @@ export async function recordMain() {
         Object.entries(outlines)
           .map(([k, v]) => `=== outline: ${k} ===\n${v}`)
           .join("\n\n") +
+        (previewDbCtx ? `\n\n${previewDbCtx}` : "") +
         (srcCtx ? `\n\n=== changed frontend source ===\n${srcCtx}` : ""),
     },
   ];
