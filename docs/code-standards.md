@@ -59,6 +59,7 @@
 2. **`128MB /tmp` tmpfs 红线**：后端运行容器 `/tmp` 容量受限于 `128MB tmpfs`。严禁在 `backend/app/` 中调用无显式 `dir=` 的 `tempfile.*`（或硬编码 `dir="/tmp"`），大临时文件统一写入 `get_settings().tmp_root` 下的专用子目录（`export_tmp_dir`、`upload_chunk_dir`、`inspect_tmp_dir`）。
 3. **长任务收尾防覆盖与连接失效**：重任务在 `scc:heavyqueue` 等待分钟级后 原 FastAPI 请求持有的 DB 连接可能已超时断开；收尾须使用短寿命新 Session 并传 `_finalize_task(..., skip_if_cancelled=True)`，避免把用户主动停止的 `cancelled` 覆盖回 `completed`/`failed`。
 4. **R 稀疏矩阵与子进程回收**：对 `dgCMatrix` 做对数变换时仅作用于 `@x` 非零元素（如 `scenic_logcounts`），避免转稠密触发 OOM 或 S4 派发失败；Worker 保持 `init: true` 与 `reap.so` 僵尸回收，避免在生产环境中绕过该保护。
+5. **新增 R 包与外部大数据库分析测试规范**：新增生信 R 包必须声明在 [`r-engine/extra_packages.R`](../r-engine/extra_packages.R) 中（由 `r-engine-ci.yml` 增量打包校验，禁止仅靠宿主机私有挂载目录兜底）；新增依赖 GB 级外部数据库的分析模块时，必须将大数据库目录加入 [`r-engine/.dockerignore`](../r-engine/.dockerignore) 防止误入镜像，并在 `tests/r/test_<module>.R` 中使用现场生成的迷你模拟数据库覆盖“缺库报错、非目标文件忽略、有库正常输出”三类边界（禁止联网下载真实大库）。
 
 ---
 
@@ -92,5 +93,6 @@
 | 后端禁止使用默认 `/tmp`（防撑爆 `128MB tmpfs`） | Level 2 静态 + Level 3 单测 | [`tests/test_static_contracts.py`](../tests/test_static_contracts.py) (`test_backend_tmp_storage_ast_guard`) + [`backend/tests/test_tmp_storage.py`](../backend/tests/test_tmp_storage.py) |
 | 一键部署 `start.sh` / `sccloud-ops.sh` POSIX 兼容与 Podman / 7 容器端到端冒烟验证 | Level 3 行为单测 + 冒烟 | [`tests/test_start_sh.sh`](../tests/test_start_sh.sh) (`U1`–`U28`, `.github/workflows/deploy-scripts-test.yml`) + [`scripts/smoke-test-stack.sh`](../scripts/smoke-test-stack.sh) |
 | 后端目录归属、并发准入、任务取消与格式转换导入隔离 | Level 3 行为单测 | [`backend/tests/test_storage_paths.py`](../backend/tests/test_storage_paths.py)、`test_admission.py`、`test_finalize_cancel.py`、`test_convert_import.py` |
-| SCENIC 稀疏矩阵 `dgCMatrix` 保持、参数校验与输出归档契约 | Level 3 行为单测 | [`tests/test_scenic_outputs.R`](../tests/test_scenic_outputs.R) |
+| SCENIC 稀疏矩阵 `dgCMatrix` 保持、参数校验与输出归档契约 | Level 3 行为单测 | [`tests/test_scenic_outputs.R`](../tests/test_scenic_outputs.R) + `tests/r/test_*.R`（由 [`.github/workflows/r-engine-ci.yml`](../.github/workflows/r-engine-ci.yml) 自动执行） |
+| R 引擎固定 digest 底座分层构建、增量包校验与容器启动探活（`/health` + `BRPOP`） | Level 2 静态 + Level 3 容器冒烟 | [`tests/test_static_contracts.py`](../tests/test_static_contracts.py) (`test_r_engine_layered_build_contract`) + [`.github/workflows/r-engine-ci.yml`](../.github/workflows/r-engine-ci.yml) |
 | 跨端 JSON/UI 语义完备性、Grep 盲区穿透与 `Break it on purpose` 自觉 | Level 4 文字规范 | PR 审查判断（二次违背时强制升级进 Level 2/3 测试套件） |

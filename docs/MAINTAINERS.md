@@ -33,13 +33,13 @@
 |------|------|
 | `ghcr.io/weilabcpu/sccloud-frontend` | CI 推送，**只打 linux/amd64**（arm64 在 QEMU 里 Next 静态生成会 SIGILL） |
 | `ghcr.io/weilabcpu/sccloud-backend` | CI 推送，**amd64 + arm64** |
-| `ghcr.io/weilabcpu/sccloud-r-engine` | 不进 FE/BE 的 publish workflow；本机/GPU 有 `r-library` 再 build、push（token 要 `write:packages`） |
+| `ghcr.io/weilabcpu/sccloud-r-engine` | CI 推送，**只打 linux/amd64**（基于不可变 digest 底座镜像分层构建，支持增量装包与代码更新） |
 
 | 何时 | tag |
 |------|-----|
-| `main` 改 `frontend/**` 或 `backend/**` | `latest` + 短 SHA（只建改动的那个） |
+| `main` 改 `frontend/**`、`backend/**` 或 `r-engine/**` | `latest` + 短 SHA（只建改动的组件） |
 | GitHub Release（Release Please 合并后） | 再加 `vX.Y.Z`、`X.Y.Z` |
-| Actions 手动 `workflow_dispatch` | FE/BE 都建 `latest` + SHA |
+| Actions 手动 `workflow_dispatch` | FE/BE/R 三个镜像都建 `latest` + SHA |
 
 默认拉取与 CI 自动发布均使用组织命名空间 `ghcr.io/weilabcpu/...`（`sccloud-frontend`、`sccloud-backend`、`sccloud-r-engine` 均已设为 Public 并关联 `WeiLabCPU/scCloud`，支持匿名拉取）。`start.sh` 与 `scripts/setup-wizard.sh` 会将旧 `.env` 中的 `ghcr.io/zyzhou-saffron/*` 或 `ghcr.io/cangiolo/*` 自动迁移至 `ghcr.io/weilabcpu/*`。
 
@@ -64,19 +64,21 @@ LABEL org.opencontainers.image.source="https://github.com/WeiLabCPU/scCloud"
 
 ## R 引擎镜像
 
-`r-library/` 不进 git。查找顺序见用户 README；维护者常用：
+默认 [`r-engine/Dockerfile`](../r-engine/Dockerfile) 采用**基于不可变 digest 底座的分层构建**，无需宿主机 `r-library/`，支持本地与 GitHub Actions（`r-engine-ci.yml`、`docker-publish.yml`）直接构建和发布：
+
+- **只改 R 源码（`plumber.R` / `worker.R` / `run_job.R` / `R/` / `reap.c`）或内置小数据**：提交 PR 时 `r-engine-ci.yml` 自动构建镜像并运行 `tests/test_scenic_outputs.R`；合入 `main` 后 `docker-publish.yml` 自动推送 `ghcr.io/weilabcpu/sccloud-r-engine:latest` 与短 SHA。
+- **新增生信 R 包**：在 [`r-engine/extra_packages.R`](../r-engine/extra_packages.R) 中声明 CRAN / Bioconductor / GitHub 包（需要额外 apt 系统库时同步写入 `r-engine/Dockerfile` 对应层），PR 阶段会自动增量构建并验证所有包在非 root `rengine` 用户下可加载。
+- **重建底层 R 基础环境（如升级 R 主版本或替换 572 个预编译基线库）**：在带 `r-library/` 的机器上使用 [`r-engine/Dockerfile.base`](../r-engine/Dockerfile.base) 构建推送新底座，再把返回的不可变 `@sha256:...` 更新到 `r-engine/Dockerfile` 的 `R_BASE_IMAGE`：
 
 ```bash
 cp -r /path/to/R/library r-engine/r-library
-docker build -t ghcr.io/weilabcpu/sccloud-r-engine:latest ./r-engine
-docker push ghcr.io/weilabcpu/sccloud-r-engine:latest
+docker build -f r-engine/Dockerfile.base -t ghcr.io/weilabcpu/sccloud-r-engine:base-r4.3.2 ./r-engine
+docker push ghcr.io/weilabcpu/sccloud-r-engine:base-r4.3.2
 ```
 
-从零装包约两小时：Dockerfile 用 `install_packages.R` 代替 `COPY r-library/`。
+从零不借助 `r-library/` 装包约两小时：可参考 `r-engine/install_packages.R`。
 
-只改 `plumber.R` / `worker.R` / `run_job.R` / `R/` 时，可 `FROM` 现有镜像再 `COPY` 做 thin bake，避免重编 library。注意：若 compose bind-mount 了这些文件，进程读的是挂载内容不是镜像层。
-
-Dockerfile 需 `COPY plumber.R worker.R run_job.R`，无挂载时 worker 才能启动。
+注意：若 compose bind-mount 了 `plumber.R` / `R/`，运行中容器读的是宿主机挂载文件；若新增了 R 包依赖，则必须拉取/重建新镜像并重建 `r-engine` 与 `r-engine-worker` 容器。Dockerfile 始终 `COPY plumber.R worker.R run_job.R`，无挂载时 worker 也能正常启动。
 
 ## Host 网络部署
 
@@ -191,9 +193,9 @@ sccloud/
 
 ## SCENIC 与本地构建
 
-SCENIC 的依赖安装现已纳入 `r-engine/Dockerfile`，包括 SCENIC、RcisTarget、GENIE3、AUCell、Arrow 和人/鼠注释包；构建末尾检查依赖是否可加载，缺包即失败。仍需按 Dockerfile 说明准备现有 `r-library/` 构建上下文。`SCENIC_REF` / `RCISTARGET_REF` 构建参数固定官方源码版本，升级时需验证 motif 注释与 feather 格式兼容性。
+SCENIC 的依赖安装已固化在 R 底座镜像及 [`r-engine/Dockerfile.base`](../r-engine/Dockerfile.base) 中，包括 SCENIC、RcisTarget、GENIE3、AUCell、Arrow 和人/鼠注释包；分层构建 [`r-engine/Dockerfile`](../r-engine/Dockerfile) 通过 [`r-engine/extra_packages.R`](../r-engine/extra_packages.R) 校验基线包与增量包均可加载，缺包即失败。`SCENIC_REF` / `RCISTARGET_REF` 构建参数固定官方源码版本，升级时需验证 motif 注释与 feather 格式兼容性。
 
-R 镜像目前不由前后端发布 workflow 自动构建。合并 R 代码后，维护者仍须构建、验证并发布新 R 镜像，随后让 `R_ENGINE_IMAGE` 指向新标签并重建 `r-engine` 和 `r-engine-worker`。仅重启旧容器不会安装新依赖或更新代码。不要把“修改了 Dockerfile”视为“线上镜像已更新”。
+R 镜像现已纳入 `.github/workflows/r-engine-ci.yml`（PR 阶段自动构建与 R 契约测试）与 `.github/workflows/docker-publish.yml`（合入 `main` 与发版时自动发布）。线上部署节点在镜像更新后仍须执行 `docker compose pull r-engine r-engine-worker && docker compose up -d` 重建容器；仅重启旧容器不会生效新依赖。
 
 cisTarget 数据库需提前下载到 `r-engine/data/cistarget/`，步骤见[数据库说明](../r-engine/data/cistarget/README.md)。该目录在 compose 中同时挂载给 R API、worker 和后端；数据库不进入 Git 和镜像。小型内置 RDS 与各自 README 则纳入 Git，部署时由后端只读挂载分发。
 
