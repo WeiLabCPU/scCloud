@@ -25,6 +25,55 @@ split_genie3_targets <- function(genesLeft, nParts) {
   split(genesLeft, ceiling(seq_along(genesLeft) / partSize))
 }
 
+find_scenic_dbs <- function(dbDir, ref) {
+  dirs <- unique(c(dbDir, file.path(dbDir, "old")))
+  pattern <- paste0("^", ref, ".*mc9nr.*[.]feather$")
+  for (dir in dirs) {
+    if (!dir.exists(dir)) next
+    dbs <- list.files(dir, pattern = pattern)
+    if (length(dbs) > 0) return(list(dbDir = dir, dbs = dbs))
+  }
+  list(dbDir = dbDir, dbs = character())
+}
+
+scenic_db_index_col <- function(dbFile) {
+  rf <- arrow::ReadableFile$create(dbFile)
+  fr <- arrow::FeatherReader$create(rf)
+  if ("features" %in% names(fr)) "features" else "motifs"
+}
+
+scenic_patch_check_annots <- function() {
+  if (isTRUE(getOption("scc_scenic_patched"))) return(invisible(NULL))
+  patched <- function(object, motifAnnot) {
+    allFeaturesInAnnot <- unlist(motifAnnot[, 1])
+    lapply(getDatabases(object), function(dbFile) {
+      cols <- RcisTarget::getColumnNames(dbFile)
+      rnktype <- if ("features" %in% cols) "features" else "motifs"
+      ranking <- RcisTarget::importRankings(dbFile, columns = rnktype, indexCol = rnktype)
+      nRnks <- as.data.frame(RcisTarget::getRanking(ranking))[[rnktype]]
+      length(intersect(allFeaturesInAnnot, nRnks)) /
+        length(unique(c(allFeaturesInAnnot, nRnks)))
+    })
+  }
+  environment(patched) <- asNamespace("SCENIC")
+  tryCatch({
+    assignInNamespace("checkAnnots", patched, ns = "SCENIC")
+    options(scc_scenic_patched = TRUE)
+    message("[SCENIC] checkAnnots patched for dynamic RcisTarget index column")
+  }, error = function(e) message("[SCENIC] patch failed: ", e$message))
+}
+
+scenic_patch_create_regulons <- function() {
+  fn <- get("runSCENIC_2_createRegulons", envir = asNamespace("SCENIC"))
+  src <- paste(deparse(body(fn)), collapse = "\n")
+  src <- gsub("dbIndexCol = indexCol", "indexCol = dbIndexCol", src, fixed = TRUE)
+  src <- gsub('rnktype <- "features"', 'rnktype <- c("features", "motifs")', src, fixed = TRUE)
+  src <- gsub("genesInDb <- genesInDb[genesInDb != rnktype]",
+              "genesInDb <- genesInDb[!genesInDb %in% rnktype]", src, fixed = TRUE)
+  body(fn) <- parse(text = src)[[1]]
+  fn
+}
+
 run_genie3_progress <- function(exprMat, scenicOptions, nParts, ntrees, nCores,
                                 send_msg, progress_start = 25, progress_end = 55) {
   genesLeft <- sort(rownames(exprMat))
@@ -116,31 +165,10 @@ RunScenic <- function(pro, outdir, ref = "hg38", nCores = 16,
   })
 
   # -------------------------------------------------------------------
-  # 兼容补丁：SCENIC 1.3.1 内部 checkAnnots() 硬编码数据库索引列为 "features"，
-  # 而新版 RcisTarget(1.29+) 的 hg38/mm10 数据库用 "motifs" 列作索引，
-  # 不改的话 initializeScenic 会报 "Column `features` doesn't exist"。
-  # 这里在运行时替换该内部函数，保持其余逻辑不变。
+  # 兼容补丁：v1 数据库使用 features 索引，v2 使用 motifs 索引。
+  # checkAnnots() 原实现只认单一索引列，这里按每个数据库文件动态识别。
   # -------------------------------------------------------------------
-  local({
-    if (isTRUE(getOption("scc_scenic_patched"))) return(invisible(NULL))
-    patched <- function(object, motifAnnot) {
-      allFeaturesInAnnot <- unlist(motifAnnot[, 1])
-      featuresWithAnnot <- lapply(getDatabases(object), function(dbFile) {
-        rnktype <- "motifs"
-        nRnks <- getRanking(RcisTarget::importRankings(dbFile, columns = rnktype))
-        nRnks <- dplyr::pull(nRnks, rnktype)
-        length(intersect(allFeaturesInAnnot, nRnks)) /
-          length(unique(c(allFeaturesInAnnot, nRnks)))
-      })
-      featuresWithAnnot
-    }
-    environment(patched) <- asNamespace("SCENIC")
-    tryCatch({
-      assignInNamespace("checkAnnots", patched, ns = "SCENIC")
-      options(scc_scenic_patched = TRUE)
-      message("[SCENIC] checkAnnots patched for RcisTarget 'motifs' index")
-    }, error = function(e) message("[SCENIC] patch failed: ", e$message))
-  })
+  scenic_patch_check_annots()
 
   dir.create(outdir, recursive = TRUE, showWarnings = FALSE)
   int_dir <- file.path(outdir, "int")
@@ -221,12 +249,15 @@ RunScenic <- function(pro, outdir, ref = "hg38", nCores = 16,
   # -------------------------------------------------------------------
   exprMat_sub <- as.matrix(exprMat_sub)
   send_msg(10, "初始化 SCENIC 环境...")
-  mydbs <- list.files(dbDir, pattern = paste0("^", ref, ".*mc9nr.*[.]genes_vs_motifs[.]rankings[.]feather$"))
+  db_match <- find_scenic_dbs(dbDir, ref)
+  dbDir <- db_match$dbDir
+  mydbs <- db_match$dbs
   if (length(mydbs) == 0) {
     stop(paste0("未找到 ", ref, " 的 cisTarget 数据库文件（目录: ", dbDir,
                 "）。请先下载并挂载对应物种的数据库。"))
   }
   names(mydbs) <- sapply(strsplit(mydbs, "_|-|__"), function(x) paste(x[1:4], collapse = "_"))
+  db_index_col <- scenic_db_index_col(file.path(dbDir, mydbs[1]))
 
   if (ref %in% c("hg19", "hg38")) {
     myorg <- "hgnc"
@@ -241,12 +272,11 @@ RunScenic <- function(pro, outdir, ref = "hg38", nCores = 16,
     stop("未识别的参考基因组: ", ref, "。请使用 hg19, hg38, mm9 或 mm10")
   }
 
-  # dbIndexCol: 新版 RcisTarget 的 feather 以 "motifs" 列作索引，
-  # SCENIC 1.3.1 默认按 "features" 检查会判为"数据库无法加载"
+  # 按数据库版本传入正确的索引列（v1=features，v2=motifs）
   scenicOptions <- initializeScenic(org = myorg, nCores = nCores,
                                     dbDir = dbDir, dbs = mydbs,
                                     datasetTitle = ref,
-                                    dbIndexCol = "motifs")
+                                    dbIndexCol = db_index_col)
   saveRDS(scenicOptions, file.path(outdir, "scenicOptions.rds"))
   # SCENIC 内部若干函数（regulonSelections/getIntName 等）写死从全局环境取
   # 名为 "scenicOptions" 的对象，因此这里同步一份到 globalenv，否则 Step4 会报
@@ -302,8 +332,8 @@ RunScenic <- function(pro, outdir, ref = "hg38", nCores = 16,
   runSCENIC_1_coexNetwork2modules(scenicOptions)
 
   send_msg(65, "motif 验证，生成 regulon（依赖 cisTarget 数据库）...")
-  # dbIndexCol = "motifs"：同 initializeScenic，适配新版 RcisTarget 数据库索引列
-  runSCENIC_2_createRegulons(scenicOptions, dbIndexCol = "motifs")
+  # SCENIC 1.3.0 内部误用了未定义的 indexCol；运行时补丁同时修正索引列名。
+  scenic_patch_create_regulons()(scenicOptions, dbIndexCol = db_index_col)
 
   # -------------------------------------------------------------------
   # 8. Regulon 活性打分（全部细胞）+ 二值化
