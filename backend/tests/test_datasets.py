@@ -262,6 +262,59 @@ def test_create_project_rolls_back_when_copy_fails(dataset_api, monkeypatch):
     assert not project_dir.exists()
 
 
+def test_create_project_rollback_preserves_concurrent_quota(dataset_api, monkeypatch):
+    user = create_user(dataset_api.db, 1, "alice")
+    login_user(dataset_api, user)
+    write_dataset_file(dataset_api, "bcell", b"dataset-rds")
+
+    def fail_after_concurrent_create(*args, **kwargs):
+        other = models.SessionLocal()
+        try:
+            other.query(models.User).filter_by(id=user.id).update(
+                {models.User.projects_created: 2}
+            )
+            other.commit()
+        finally:
+            other.close()
+        raise OSError("disk full")
+
+    monkeypatch.setattr(datasets, "_copy_dataset_to_project", fail_after_concurrent_create)
+    with pytest.raises(OSError, match="disk full"):
+        dataset_api.client.post(
+            "/api/datasets/bcell/create-project",
+            json={"name": "concurrent"},
+        )
+
+    dataset_api.db.expire_all()
+    refreshed = dataset_api.db.query(models.User).filter_by(id=user.id).one()
+    assert refreshed.projects_created == 1
+    assert dataset_api.db.query(models.Project).count() == 0
+
+
+def test_import_dataset_removes_partial_file_on_copy_error(dataset_api, monkeypatch):
+    user = create_user(dataset_api.db, 1, "alice")
+    login_user(dataset_api, user)
+    write_dataset_file(dataset_api, "bcell", b"dataset-rds")
+    project = dataset_api.client.post(
+        "/api/datasets/bcell/create-project",
+        json={"name": "partial-import"},
+    ).json()["project"]
+    uploaded_dir = Path(project["storage_path"]) / "_uploaded"
+    before = {path.name for path in uploaded_dir.iterdir()}
+
+    def fail_copy(source, target):
+        target.write_bytes(b"partial")
+        raise OSError("disk full")
+
+    monkeypatch.setattr(datasets, "_clone_or_copy", fail_copy)
+    response = dataset_api.client.post(
+        "/api/datasets/bcell/import-to-project",
+        json={"project_id": project["id"]},
+    )
+    assert response.status_code == 500
+    assert {path.name for path in uploaded_dir.iterdir()} == before
+
+
 def test_import_dataset_to_project_copies_and_checks_ownership(dataset_api):
     alice = create_user(dataset_api.db, 1, "alice")
     bob = create_user(dataset_api.db, 2, "bob")

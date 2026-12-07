@@ -19,6 +19,7 @@ from pathlib import Path
 from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
+from sqlalchemy import func, update
 from sqlalchemy.orm import Session
 
 from app.auth.deps import get_current_user
@@ -156,6 +157,10 @@ def _copy_dataset_to_project(
         _clone_or_copy(source, target)
         os.chmod(target, 0o666)
     except OSError as exc:
+        try:
+            target.unlink(missing_ok=True)
+        except OSError:
+            pass
         raise HTTPException(status_code=500, detail=f"写入项目数据失败: {exc}") from exc
 
     cells = ds.get("cells_num")
@@ -322,8 +327,17 @@ async def create_project_from_dataset(
             shutil.rmtree(project.storage_path, ignore_errors=True)
             cleanup_empty_user_dir(project.storage_path, get_settings().projects_root)
         db.delete(project)
-        current_user.projects_created = max(0, (current_user.projects_created or 0) - 1)
+        # 用 SQL 原子递减，避免并发的成功创建被当前请求持有的旧计数覆盖。
+        db.execute(
+            update(User)
+            .where(
+                User.id == current_user.id,
+                func.coalesce(User.projects_created, 0) > 0,
+            )
+            .values(projects_created=func.coalesce(User.projects_created, 0) - 1)
+        )
         db.commit()
+        db.refresh(current_user)
         raise
     return {
         "status": "ready",
