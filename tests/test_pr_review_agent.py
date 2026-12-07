@@ -1084,18 +1084,19 @@ class PRReviewAgentTests(unittest.TestCase):
         self.assertEqual(len(real_inline), 1)
         self.assertTrue(has_blocking_findings(real_body))
 
-        # 4. Real security defect with empty suggested_code MUST NOT be suppressed.
+        # 4. Real security defect with empty suggested_code MUST NOT be suppressed,
+        #    even when the explanation also mentions protected paths and maintainer-approved.
         sec_body, _, sec_blocking = render_review_output(
             {
                 "language": "zh",
                 "overview": "发现容器提权风险。",
                 "findings": [
                     {
-                        "severity": "Blocker",
+                        "severity": "Major",
                         "title": "docker-compose.yml 放宽了容器特权选项",
                         "path": "docker-compose.yml",
                         "line": 128,
-                        "explanation": "添加了 privileged: true，破坏最小权限边界。",
+                        "explanation": "添加了 privileged: true，破坏最小权限边界；此外该受控路径改动也缺少 maintainer-approved 标签，需要维护者添加标签。",
                         "suggested_code": "",
                     }
                 ],
@@ -1105,8 +1106,31 @@ class PRReviewAgentTests(unittest.TestCase):
         )
         self.assertTrue(sec_blocking)
         self.assertTrue(has_blocking_findings(sec_body))
+        self.assertIn("放宽了容器特权选项", sec_body)
 
-        # 5. Prompts explicitly instruct the model not to emit missing-label findings.
+        # 5. Mixed title (real defect + label mention) with empty suggested_code MUST NOT be suppressed.
+        mixed_body, _, mixed_blocking = render_review_output(
+            {
+                "language": "zh",
+                "overview": "发现配置缺陷。",
+                "findings": [
+                    {
+                        "severity": "Major",
+                        "title": "硬编码宿主机路径且缺少 maintainer-approved 标签",
+                        "path": "docker-compose.yml",
+                        "line": 128,
+                        "explanation": "硬编码了作者机器绝对路径，且缺少 maintainer-approved 标签。",
+                        "suggested_code": "",
+                    }
+                ],
+            },
+            diff_index,
+            review_mode="initial",
+        )
+        self.assertTrue(mixed_blocking)
+        self.assertTrue(has_blocking_findings(mixed_body))
+
+        # 6. Prompts explicitly instruct the model not to emit missing-label findings.
         sys_prompt, user_prompt = build_pr_review_prompts(
             ROOT,
             {"number": 150, "title": "feat: demo", "user": {"login": "bob"}},

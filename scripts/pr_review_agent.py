@@ -461,6 +461,16 @@ _NO_CODE_FIX_RE = re.compile(
     r"添加\s*[`'\"]?maintainer-approved[`'\"]?\s*标签)",
     re.IGNORECASE,
 )
+_LABEL_ONLY_GATE_TITLE_RE = re.compile(
+    r"^(?:"
+    r"(?:受控路径门禁|protected[- ]paths[- ]gate)(?:仍|当前|目前)?(?:阻断|阻塞|拦截)(?:合入|合并|CI)?|"
+    r"(?:缺少|缺失|未添加)\s*[`'\"]?maintainer-approved[`'\"]?\s*(?:放行|审批)?标签|"
+    r"(?:需要|等待|请)维护者(?:审阅并)?添加\s*[`'\"]?maintainer-approved[`'\"]?\s*(?:放行|审批)?标签|"
+    r"protected[- ]paths[- ]gate\s+blocks?\s+merge(?:\s+without\s+(?:the\s+)?[`'\"]?maintainer-approved[`'\"]?\s+label)?|"
+    r"missing\s+[`'\"]?maintainer-approved[`'\"]?\s+label(?:\s+for\s+protected\s+paths)?"
+    r")[。.!]?$",
+    re.IGNORECASE,
+)
 _LABEL_ONLY_GATE_BODY_RE = re.compile(
     r"(?:缺少\s*[`'\"]?maintainer-approved[`'\"]?|"
     r"without\s+(?:the\s+)?[`'\"]?maintainer-approved[`'\"]?|"
@@ -474,8 +484,8 @@ _LABEL_ONLY_GATE_BODY_RE = re.compile(
 
 
 def _is_label_only_gate_finding(item: Mapping[str, Any]) -> bool:
-    """Return True when a finding only restates a missing maintainer-approved gate label (no code defect)."""
-    title = str(item.get("title") or "").strip()
+    """Return True only when the finding title itself explicitly reports a missing-label gate block."""
+    title = _strip_leading_decorations(str(item.get("title") or "").strip())
     explanation = _coerce_text_field(item.get("explanation") or item.get("reason")).strip()
     suggested_code = str(item.get("suggested_code") or "").strip()
     combined = f"{title}\n{explanation}\n{suggested_code}"
@@ -483,6 +493,10 @@ def _is_label_only_gate_finding(item: Mapping[str, Any]) -> bool:
         return False
     # Never suppress a finding that proposes a concrete code replacement.
     if suggested_code and not _NO_CODE_FIX_RE.search(suggested_code):
+        return False
+    # Require the title itself to be strictly a missing-label gate notice so a real
+    # code/security defect that merely mentions maintainer-approved in its body is never masked.
+    if not _LABEL_ONLY_GATE_TITLE_RE.fullmatch(title):
         return False
     return bool(_LABEL_ONLY_GATE_BODY_RE.search(f"{title}\n{explanation}"))
 
