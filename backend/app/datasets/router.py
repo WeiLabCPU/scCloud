@@ -220,7 +220,7 @@ async def scenic_references():
         if any(
             p.is_file() and p.stat().st_size > 0
             for db_dir in db_dirs
-            for p in db_dir.glob(f"{ref}*mc9nr*.feather")
+            for p in db_dir.glob(f"{ref}*mc9nr*genes_vs_motifs.rankings.feather")
         )
     ]
     return {"references": references}

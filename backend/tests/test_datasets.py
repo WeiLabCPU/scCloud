@@ -150,6 +150,9 @@ def test_scenic_references_ignore_partial_and_wrong_database(client, tmp_path):
         "hg38__test.mc9nr.genes_vs_motifs.rankings.feather",
         "mm10__test.mc9nr.genes_vs_motifs.rankings.feather.part",
         "hg19__test.mc_v10_clust.genes_vs_motifs.rankings.feather",
+        # motif 排名与 scores 文件不能被当作基因排名数据库加载
+        "mm9__test.mc9nr.motifs_vs_genes.rankings.feather",
+        "hg19__test.mc9nr.genes_vs_motifs.scores.feather",
     ):
         (directory / filename).write_bytes(b"test")
     (directory / "mm9__test.mc9nr.genes_vs_motifs.rankings.feather").touch()
