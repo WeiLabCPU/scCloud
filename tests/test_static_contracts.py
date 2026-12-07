@@ -386,9 +386,13 @@ def check_r_engine_layered_build(
         errors.append(
             ".github/workflows/docker-publish.yml must trigger on r-engine/** and publish sccloud-r-engine."
         )
-    if "tests/test_scenic_outputs.R" not in r_ci_wf_text:
+    if "tests/test_scenic_outputs.R" not in r_ci_wf_text or "tests/r/test_*.R" not in r_ci_wf_text:
         errors.append(
-            ".github/workflows/r-engine-ci.yml must run tests/test_scenic_outputs.R against the built image."
+            ".github/workflows/r-engine-ci.yml must run tests/test_scenic_outputs.R and discover tests/r/test_*.R."
+        )
+    if "/health" not in r_ci_wf_text or "BRPOP scc:heavyqueue" not in r_ci_wf_text:
+        errors.append(
+            ".github/workflows/r-engine-ci.yml must smoke-test Plumber /health and worker BRPOP scc:heavyqueue readiness."
         )
     return errors
 
@@ -517,7 +521,12 @@ class StaticContractsTest(unittest.TestCase):
         )
         good_r_ign = "data/cistarget/*\n!data/cistarget/README.md\nr-library/\n"
         good_pub = 'paths:\n  - "r-engine/**"\nimage: sccloud-r-engine\n'
-        good_rci = "Rscript tests/test_scenic_outputs.R\n"
+        good_rci = (
+            "Rscript tests/test_scenic_outputs.R\n"
+            "for f in tests/r/test_*.R; do echo $f; done\n"
+            "curl http://127.0.0.1:18787/health\n"
+            "grep -q 'BRPOP scc:heavyqueue'\n"
+        )
         self.assertEqual(
             check_r_engine_layered_build(good_r_df, good_r_ign, good_pub, good_rci), []
         )
