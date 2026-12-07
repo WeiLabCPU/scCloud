@@ -21,6 +21,7 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import func, update
 from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
 
 from app.auth.deps import get_current_user
 from app.config import get_settings
@@ -138,13 +139,13 @@ class DatasetImportToProjectRequest(BaseModel):
 
 
 def _copy_dataset_to_project(
-    project: Project,
+    storage_path: str,
     dataset_id: str,
     ds: dict,
     file_entry: dict,
     source: Path,
 ) -> dict:
-    dest_dir = Path(project.storage_path) / "_uploaded"
+    dest_dir = Path(storage_path) / "_uploaded"
     dest_dir.mkdir(parents=True, exist_ok=True)
     try:
         os.chmod(dest_dir, 0o777)
@@ -320,7 +321,14 @@ async def create_project_from_dataset(
         raise HTTPException(status_code=500, detail="项目存储目录创建失败")
 
     try:
-        uploaded_file = _copy_dataset_to_project(project, dataset_id, ds, file_entry, source)
+        uploaded_file = await run_in_threadpool(
+            _copy_dataset_to_project,
+            project.storage_path,
+            dataset_id,
+            ds,
+            file_entry,
+            source,
+        )
     except Exception:
         # 复制失败时回滚刚创建的项目，避免占用项目额度或留下空项目。
         if project.storage_path:
@@ -376,7 +384,14 @@ async def import_dataset_to_project(
         raise HTTPException(status_code=500, detail="项目存储目录不存在")
 
     file_entry, source = _dataset_rds(dataset_id, ds)
-    uploaded_file = _copy_dataset_to_project(project, dataset_id, ds, file_entry, source)
+    uploaded_file = await run_in_threadpool(
+        _copy_dataset_to_project,
+        project.storage_path,
+        dataset_id,
+        ds,
+        file_entry,
+        source,
+    )
     return {
         "status": "ready",
         "project_id": project.id,

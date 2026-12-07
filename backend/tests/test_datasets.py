@@ -239,6 +239,25 @@ def test_create_project_from_dataset_copies_rds(dataset_api):
     assert user.projects_created == 1
 
 
+def test_create_project_offloads_copy_to_threadpool(dataset_api, monkeypatch):
+    user = create_user(dataset_api.db, 1, "alice")
+    login_user(dataset_api, user)
+    write_dataset_file(dataset_api, "bcell", b"dataset-rds")
+    calls = []
+
+    async def fake_run_in_threadpool(func, *args, **kwargs):
+        calls.append(func)
+        return func(*args, **kwargs)
+
+    monkeypatch.setattr(datasets, "run_in_threadpool", fake_run_in_threadpool)
+    response = dataset_api.client.post(
+        "/api/datasets/bcell/create-project",
+        json={"name": "threadpool"},
+    )
+    assert response.status_code == 200, response.text
+    assert calls == [datasets._copy_dataset_to_project]
+
+
 def test_create_project_rolls_back_when_copy_fails(dataset_api, monkeypatch):
     user = create_user(dataset_api.db, 1, "alice")
     login_user(dataset_api, user)
