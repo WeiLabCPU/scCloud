@@ -25,6 +25,7 @@
 | **`Break it on purpose` 反证有效** | 任何修复缺陷或新增门禁的测试，合入前必须临时撤回核心修复（或构造最小违规样本），亲眼确认新测试**真实变红报错**后恢复，杜绝“永远绿灯”空壳断言。 |
 | **零真实外网请求** | 单元测试（含 Python `tests/`、`backend/tests/`、`tests/test_start_sh.sh`、`tests/test_scenic_outputs.R`）严禁发出真实外网 HTTP 请求，统一使用 `tempfile`、`fakeredis`、SQLite 内存库及 Mock PATH 桩。 |
 | **静态守卫须读取真实源码** | 静态契约测试必须直接扫描仓库真实源文件（如 `frontend/src/`、`backend/app/`、`.github/workflows/`），禁止仅测手写 mock 字符串自娱。 |
+| **行为测试须执行被测路径** | 对 Shell 分支、镜像构建/回退、隔离数据播种及跨阶段数据流等有条件分支的改动，除静态合同外须通过 mock 外部命令或隔离运行真实执行被测脚本，验证触发条件、关键副作用与回退结果；源码字符串包含断言不算行为覆盖。 |
 | **提交前跑全量测试** | 提交前在仓库根目录运行 `sh ./scripts/run-checks.sh`；修改了 `backend/`、`frontend/` 或 `r-engine/` 时，必须在对应运行时中完整执行各自套件，不可只挑单个测试文件跑过即算完成。 |
 | **`main` 变红立即修或建单** | 主干 CI 出现红色失败时优先排查修复或开单跟进，不带病继续堆叠新功能 PR。 |
 | **UI 交互变更验收** | 涉及前端交互与可视化布局变更时，按 [`.claude/skills/frontend-ui-test/SKILL.md`](../.claude/skills/frontend-ui-test/SKILL.md) 执行真实页面点击核验。 |
@@ -95,4 +96,5 @@
 | 后端目录归属、并发准入、任务取消与格式转换导入隔离 | Level 3 行为单测 | [`backend/tests/test_storage_paths.py`](../backend/tests/test_storage_paths.py)、`test_admission.py`、`test_finalize_cancel.py`、`test_convert_import.py` |
 | SCENIC 稀疏矩阵 `dgCMatrix` 保持、参数校验与输出归档契约 | Level 3 行为单测 | [`tests/test_scenic_outputs.R`](../tests/test_scenic_outputs.R) + `tests/r/test_*.R`（由 [`.github/workflows/r-engine-ci.yml`](../.github/workflows/r-engine-ci.yml) 自动执行） |
 | R 引擎固定 digest 底座分层构建、增量包校验与容器启动探活（`/health` + `BRPOP`） | Level 2 静态 + Level 3 容器冒烟 | [`tests/test_static_contracts.py`](../tests/test_static_contracts.py) (`test_r_engine_layered_build_contract`) + [`.github/workflows/r-engine-ci.yml`](../.github/workflows/r-engine-ci.yml) |
+| 行为修复和条件脚本分支必须由真实执行路径验证触发条件、关键副作用及回退边界，不能以源码字符串断言代替 | Level 3 行为单测 | [`tests/test_ui_preview_run_behavior.py`](../tests/test_ui_preview_run_behavior.py)；PR 验收还须记录 `Break it on purpose` 结果 |
 | 跨端 JSON/UI 语义完备性、Grep 盲区穿透与 `Break it on purpose` 自觉 | Level 4 文字规范 | PR 审查判断（二次违背时强制升级进 Level 2/3 测试套件） |
