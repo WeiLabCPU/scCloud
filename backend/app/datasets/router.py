@@ -78,7 +78,11 @@ def _resolve_local_file(dataset_id: str, filename: str) -> Path | None:
             resolved = candidate.resolve()
         except OSError:
             continue
-        if resolved.is_relative_to(real_root) and resolved.is_file():
+        if (
+            resolved.is_relative_to(real_root)
+            and resolved.is_file()
+            and resolved.stat().st_size > 0
+        ):
             return resolved
     return None
 

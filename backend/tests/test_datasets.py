@@ -104,6 +104,10 @@ def test_catalog_hides_local_datasets_without_rds(client, tmp_path):
     pbmc = dataset_dir / "pbmc3k" / "pbmc3k.rds"
     pbmc.parent.mkdir(parents=True, exist_ok=True)
     pbmc.write_bytes(b"RDS")
+    # 空文件不能被当作可分析数据集
+    empty = dataset_dir / "bcell" / "pan-cancer-b.rds"
+    empty.parent.mkdir(parents=True, exist_ok=True)
+    empty.write_bytes(b"")
 
     listed = {item["id"] for item in client.get("/api/datasets").json()["datasets"]}
     assert "pbmc3k" in listed
