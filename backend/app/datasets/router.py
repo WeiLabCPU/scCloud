@@ -236,9 +236,11 @@ async def scenic_references():
     references = [
         ref for ref in ("hg38", "hg19", "mm10", "mm9")
         if any(
-            p.is_file() and p.stat().st_size > 0
+            p.is_file()
+            and p.stat().st_size > 0
+            and p.name.endswith((".mc9nr.feather", "genes_vs_motifs.rankings.feather"))
             for db_dir in db_dirs
-            for p in db_dir.glob(f"{ref}*mc9nr*genes_vs_motifs.rankings.feather")
+            for p in db_dir.glob(f"{ref}*mc9nr*.feather")
         )
     ]
     return {"references": references}

@@ -27,7 +27,7 @@ split_genie3_targets <- function(genesLeft, nParts) {
 
 find_scenic_dbs <- function(dbDir, ref) {
   dirs <- unique(c(dbDir, file.path(dbDir, "old")))
-  pattern <- paste0("^", ref, ".*mc9nr.*genes_vs_motifs[.]rankings[.]feather$")
+  pattern <- paste0("^", ref, ".*mc9nr([.]feather|.*genes_vs_motifs[.]rankings[.]feather)$")
   for (dir in dirs) {
     if (!dir.exists(dir)) next
     dbs <- list.files(dir, pattern = pattern)

@@ -155,8 +155,9 @@ def test_scenic_references_ignore_partial_and_wrong_database(client, tmp_path):
         "hg19__test.mc9nr.genes_vs_motifs.scores.feather",
     ):
         (directory / filename).write_bytes(b"test")
-    (directory / "mm9__test.mc9nr.genes_vs_motifs.rankings.feather").touch()
-    assert client.get(url).json() == {"references": ["hg38"]}
+    # 旧版数据库使用 *.mc9nr.feather 命名，也必须能识别
+    (directory / "mm9__legacy.mc9nr.feather").write_bytes(b"test")
+    assert client.get(url).json() == {"references": ["hg38", "mm9"]}
 
 
 def test_bundled_catalog_entries_are_analyzable():
