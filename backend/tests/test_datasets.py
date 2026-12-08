@@ -239,6 +239,27 @@ def test_create_project_from_dataset_copies_rds(dataset_api):
     assert user.projects_created == 1
 
 
+@pytest.mark.parametrize(
+    ("dataset_id", "expected_species"),
+    [
+        ("bcell", "human"),
+        ("cortex-zeisel", "mouse"),
+        ("pancreas-baron", "human"),
+    ],
+)
+def test_create_project_uses_dataset_species(dataset_api, dataset_id, expected_species):
+    user = create_user(dataset_api.db, 1, "alice")
+    login_user(dataset_api, user)
+    write_dataset_file(dataset_api, dataset_id, b"dataset-rds")
+
+    response = dataset_api.client.post(
+        f"/api/datasets/{dataset_id}/create-project",
+        json={"name": f"species-{dataset_id}"},
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["project"]["species"] == expected_species
+
+
 def test_create_project_offloads_copy_to_threadpool(dataset_api, monkeypatch):
     user = create_user(dataset_api.db, 1, "alice")
     login_user(dataset_api, user)

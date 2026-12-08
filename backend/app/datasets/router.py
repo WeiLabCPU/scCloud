@@ -94,6 +94,16 @@ def _dataset_rds(dataset_id: str, ds: dict) -> tuple[dict, Path]:
     raise HTTPException(status_code=404, detail="数据集文件不存在")
 
 
+def _dataset_species(ds: dict) -> str:
+    """把目录中的 organism 映射为项目接口支持的 human/mouse。"""
+    organism = str(ds.get("organism") or "").strip().lower()
+    if organism.startswith(("h.", "human")) or "homo sapiens" in organism:
+        return "human"
+    if organism.startswith(("m.", "mouse")) or "mus musculus" in organism:
+        return "mouse"
+    return "human"
+
+
 def _local_dataset_available(dataset_id: str, ds: dict) -> bool:
     """内置数据集只有 RDS 实际存在时才对外展示，避免列表可点但导入 404。"""
     if ds.get("mode") != "local":
@@ -313,7 +323,11 @@ async def create_project_from_dataset(
         raise HTTPException(status_code=409, detail="无法生成唯一项目名称")
 
     project = await create_project(
-        ProjectCreate(name=project_name, description=f"由内置数据集 {ds['name']} 创建"),
+        ProjectCreate(
+            name=project_name,
+            description=f"由内置数据集 {ds['name']} 创建",
+            species=_dataset_species(ds),
+        ),
         current_user=current_user,
         db=db,
     )
