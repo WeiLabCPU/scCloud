@@ -1,7 +1,7 @@
 /**
  * scCloud v2 — 数据集目录列表页
  *
- *  - local    ：内置小样本，登录后站内下载；
+ *  - local    ：内置数据，可下载或直接创建项目分析；
  *  - external ：公开外链索引，跳转 GEO/GSA/论文/交互浏览器。
  * 搜索、疾病组与模式筛选均在前端完成。
  */
@@ -82,12 +82,12 @@ export default function DatasetsPage() {
           单细胞数据集目录
         </h1>
         <p className="mt-1 text-sm" style={{ color: "var(--clr-text-muted)" }}>
-          内置示例样本可直接下载跑通流程；公开研究数据集提供原始数据库与论文外链，需按对应协议申请使用。
+          所有内置数据集均已整理为 Seurat RDS，可直接创建项目进入全流程分析，无需下载和上传。
         </p>
         <div className="mt-4 flex flex-wrap gap-6">
           <Stat label="收录数据集" value={items.length} />
-          <Stat label="内置样本" value={localCount} />
-          <Stat label="公开外链" value={externalCount} />
+          <Stat label="可直接分析" value={localCount} />
+          <Stat label="外部索引" value={externalCount} />
         </div>
       </section>
 
@@ -105,8 +105,8 @@ export default function DatasetsPage() {
         />
         <div className="flex items-center gap-1.5">
           <ModeChip active={mode === "all"} onClick={() => setMode("all")}>全部</ModeChip>
-          <ModeChip active={mode === "local"} onClick={() => setMode("local")}>内置下载</ModeChip>
-          <ModeChip active={mode === "external"} onClick={() => setMode("external")}>公开外链</ModeChip>
+          <ModeChip active={mode === "local"} onClick={() => setMode("local")}>内置数据</ModeChip>
+          <ModeChip active={mode === "external"} onClick={() => setMode("external")}>外部索引</ModeChip>
         </div>
       </section>
 
@@ -199,7 +199,7 @@ function DatasetCard({ dataset: d }: { dataset: DatasetSummary }) {
               className="px-2 py-0.5 rounded text-[11px] font-medium"
               style={{ background: "var(--clr-gold-soft)", color: "var(--clr-amber-dark)" }}
             >
-              内置下载
+              内置 · 可直接分析
             </span>
           ) : (
             <span
@@ -231,7 +231,7 @@ function DatasetCard({ dataset: d }: { dataset: DatasetSummary }) {
         className="mt-3 pt-3 text-xs font-medium transition-colors"
         style={{ borderTop: "1px solid var(--clr-border)", color: "var(--clr-amber)" }}
       >
-        查看详情 →
+        查看详情 / 直接分析 →
       </div>
     </Link>
   );

@@ -1,6 +1,6 @@
 {
   "version": "1.0.0",
-  "note": "数据集目录。mode=local 的文件存放在挂载目录 datasets/<id>/ 下，由后端流式下载；mode=external 仅保留外链，跳转 GEO/GSA/论文/浏览器。编号与 DOI 已逐条核对公开数据库。",
+  "note": "数据集目录。mode=local 的文件存放在挂载目录 datasets/<id>/ 下，可站内下载，也可从详情页一键创建项目并直接分析。编号与 DOI 已逐条核对公开数据库。",
   "datasets": [
     {
       "id": "demo-test-subset",
@@ -9,6 +9,7 @@
       "en": "Built-in demo subset (test dataset)",
       "cells": "约 1,000 细胞",
       "cells_num": 1000,
+      "genes_num": 38606,
       "quality": true,
       "tissue": "外周血/免疫组织（示例）",
       "disease": "示例数据",
@@ -36,6 +37,7 @@
       "en": "10x 3k PBMC healthy donor (pbmc3k)",
       "cells": "2,638（QC 后）",
       "cells_num": 2638,
+      "genes_num": 13714,
       "quality": true,
       "tissue": "外周血",
       "disease": "健康对照",
@@ -60,12 +62,42 @@
       ]
     },
     {
+      "id": "PBMC4k",
+      "mode": "local",
+      "name": "内置经典：10x PBMC 4k（人外周血单个核细胞）",
+      "en": "10x PBMC 4k healthy donor",
+      "cells": "4,352",
+      "cells_num": 4352,
+      "genes_num": 33694,
+      "quality": true,
+      "tissue": "外周血",
+      "disease": "健康对照",
+      "disease_group": "健康对照",
+      "cell": "混合免疫细胞（T/B/NK/单核/DC）",
+      "organism": "H. sapiens",
+      "year": 2016,
+      "journal": "10x 公开数据",
+      "platform": "10x Genomics（scRNA-seq）",
+      "samples": "1 名健康供体",
+      "desc": "10x Genomics 公开的 PBMC 4k 数据，已整理为带 counts 与 Sample 元数据的 Seurat 对象，可直接创建项目并运行平台全流程分析。",
+      "paper": null,
+      "doi": null,
+      "acc": "10x 公开演示数据",
+      "files": [
+        { "name": "PBMC4k.rds", "kind": "rds", "desc": "Seurat 对象（含 counts 与 Sample 元数据）" }
+      ],
+      "links": [
+        { "t": "10x Genomics 数据集页", "u": "https://www.10xgenomics.com/datasets" }
+      ]
+    },
+    {
       "id": "bcell",
-      "mode": "external",
+      "mode": "local",
       "name": "泛癌 B 细胞单细胞图谱",
       "en": "Pan-cancer B cell atlas",
-      "cells": "511,847",
-      "cells_num": 511847,
+      "cells": "42,099（内置处理子集）",
+      "cells_num": 42099,
+      "genes_num": 18315,
       "quality": true,
       "tissue": "肿瘤 / 癌旁 / 外周血",
       "disease": "泛癌（19 种）",
@@ -80,47 +112,22 @@
       "paper": "Pan-cancer single-cell dissection reveals phenotypically distinct B cell subtypes",
       "doi": "10.1016/j.cell.2024.06.038",
       "acc": "GSE233236",
-      "files": [],
+      "files": [
+        { "name": "pan-cancer-b.rds", "kind": "rds", "desc": "Seurat 对象（泛癌 B 细胞内置分析子集）" }
+      ],
       "links": [
         { "t": "NCBI GEO · GSE233236", "u": "https://www.ncbi.nlm.nih.gov/geo/query/acc.cgi?acc=GSE233236" },
         { "t": "论文 · Cell 2024", "u": "https://doi.org/10.1016/j.cell.2024.06.038" }
       ]
     },
     {
-      "id": "liver-neutro",
-      "mode": "external",
-      "name": "肝癌免疫微环境亚型与中性粒细胞图谱",
-      "en": "Liver TME subtypes & neutrophil heterogeneity",
-      "cells": "100 万+",
-      "cells_num": 1000000,
-      "quality": true,
-      "tissue": "肝脏",
-      "disease": "肝细胞癌",
-      "disease_group": "肝癌",
-      "cell": "免疫微环境",
-      "organism": "H. sapiens",
-      "year": 2022,
-      "journal": "Nature",
-      "platform": "10x Genomics（scRNA-seq）",
-      "samples": "189 样本 / 124 例患者（另含 8 只小鼠）",
-      "desc": "对 124 例肝癌患者 189 个样本超过 100 万个细胞进行单细胞测序，首次在单细胞精度定义 5 种免疫微环境亚型（TIMELASER）；系统揭示肿瘤相关中性粒细胞（TAN）的异质性，验证 CCL4+ TAN 招募巨噬细胞、PD-L1+ TAN 抑制 T 细胞杀伤的促肿瘤机制。",
-      "paper": "Liver tumour immune microenvironment subtypes and neutrophil heterogeneity",
-      "doi": "10.1038/s41586-022-05400-x",
-      "acc": "GSA BioProject PRJCA007744",
-      "files": [],
-      "links": [
-        { "t": "GSA · PRJCA007744", "u": "https://ngdc.cncb.ac.cn/gsa/browse/PRJCA007744" },
-        { "t": "交互浏览器 · scPLC", "u": "http://meta-cancer.cn:3838/scPLC" },
-        { "t": "论文 · Nature 2022", "u": "https://doi.org/10.1038/s41586-022-05400-x" }
-      ]
-    },
-    {
       "id": "pancancer-t",
-      "mode": "external",
+      "mode": "local",
       "name": "泛癌 T 细胞单细胞图谱",
       "en": "Pan-cancer T cell atlas",
-      "cells": "397,810",
-      "cells_num": 397810,
+      "cells": "166,079（内置处理子集）",
+      "cells_num": 166079,
+      "genes_num": 24148,
       "quality": true,
       "tissue": "多组织（21 癌种）",
       "disease": "泛癌（21 种）",
@@ -135,7 +142,9 @@
       "paper": "Pan-cancer single-cell landscape of tumor-infiltrating T cells",
       "doi": "10.1126/science.abe6474",
       "acc": "GSE156728（原始数据 GSA PRJCA001702）",
-      "files": [],
+      "files": [
+        { "name": "pan-cancer-t.rds", "kind": "rds", "desc": "Seurat 对象（泛癌 T 细胞内置分析子集）" }
+      ],
       "links": [
         { "t": "NCBI GEO · GSE156728", "u": "https://www.ncbi.nlm.nih.gov/geo/query/acc.cgi?acc=GSE156728" },
         { "t": "交互浏览器 · PanC_T", "u": "http://cancer-pku.cn:3838/PanC_T" },
@@ -144,11 +153,12 @@
     },
     {
       "id": "pancancer-my",
-      "mode": "external",
+      "mode": "local",
       "name": "泛癌髓系细胞图谱",
       "en": "Pan-cancer myeloid atlas",
-      "cells": "≈14 万",
-      "cells_num": 140000,
+      "cells": "71,159（内置处理子集）",
+      "cells_num": 71159,
+      "genes_num": 11085,
       "quality": true,
       "tissue": "多组织（15 癌种）",
       "disease": "泛癌（15 种）",
@@ -163,7 +173,9 @@
       "paper": "A pan-cancer single-cell transcriptional atlas of tumor infiltrating myeloid cells",
       "doi": "10.1016/j.cell.2021.01.010",
       "acc": "GSE154763",
-      "files": [],
+      "files": [
+        { "name": "pan-cancer-myeloid.rds", "kind": "rds", "desc": "Seurat 对象（泛癌髓系细胞内置分析子集）" }
+      ],
       "links": [
         { "t": "NCBI GEO · GSE154763", "u": "https://www.ncbi.nlm.nih.gov/geo/query/acc.cgi?acc=GSE154763" },
         { "t": "论文 · Cell 2021", "u": "https://doi.org/10.1016/j.cell.2021.01.010" }
@@ -171,11 +183,12 @@
     },
     {
       "id": "hcc-immune",
-      "mode": "external",
+      "mode": "local",
       "name": "肝癌免疫细胞动态图谱",
       "en": "HCC immune landscape & dynamics",
-      "cells": "7.5 万+",
-      "cells_num": 75000,
+      "cells": "66,187（内置处理子集）",
+      "cells_num": 66187,
+      "genes_num": 54574,
       "quality": true,
       "tissue": "肝脏 / 血液 / 肝淋巴结 / 腹水",
       "disease": "肝细胞癌",
@@ -190,7 +203,9 @@
       "paper": "Landscape and dynamics of single immune cells in hepatocellular carcinoma",
       "doi": "10.1016/j.cell.2019.10.003",
       "acc": "GSE140228",
-      "files": [],
+      "files": [
+        { "name": "hcc-immune-dynamic.rds", "kind": "rds", "desc": "Seurat 对象（肝癌免疫细胞内置分析子集）" }
+      ],
       "links": [
         { "t": "NCBI GEO · GSE140228", "u": "https://www.ncbi.nlm.nih.gov/geo/query/acc.cgi?acc=GSE140228" },
         { "t": "交互网站 · HCC", "u": "http://cancer-pku.cn:3838/HCC/" },
@@ -199,11 +214,12 @@
     },
     {
       "id": "nsclc-pd1",
-      "mode": "external",
+      "mode": "local",
       "name": "抗 PD-1 非小细胞肺癌免疫图谱",
       "en": "anti-PD-1 NSCLC immune atlas",
-      "cells": "—",
-      "cells_num": null,
+      "cells": "1,254,749（内置处理子集）",
+      "cells_num": 1254749,
+      "genes_num": 31831,
       "quality": true,
       "tissue": "肺",
       "disease": "非小细胞肺癌",
@@ -218,7 +234,9 @@
       "paper": "A single-cell atlas reveals immune heterogeneity in anti-PD-1-treated non-small cell lung cancer",
       "doi": "10.1016/j.cell.2025.03.018",
       "acc": "GSE243013（原始数据 GSA-Human HRA005191）",
-      "files": [],
+      "files": [
+        { "name": "nsclc-pd1.rds", "kind": "rds", "desc": "Seurat 对象（抗 PD-1 NSCLC 内置分析子集）" }
+      ],
       "links": [
         { "t": "NCBI GEO · GSE243013", "u": "https://www.ncbi.nlm.nih.gov/geo/query/acc.cgi?acc=GSE243013" },
         { "t": "GSA-Human · HRA005191", "u": "https://ngdc.cncb.ac.cn/gsa-human/browse/HRA005191" },
@@ -227,11 +245,12 @@
     },
     {
       "id": "crc-tme",
-      "mode": "external",
+      "mode": "local",
       "name": "结直肠癌肿瘤微环境整合分型",
       "en": "CRC TME integrative stratification",
-      "cells": "60 万+（整合）",
-      "cells_num": 600000,
+      "cells": "671,192（内置整合子集）",
+      "cells_num": 671192,
+      "genes_num": 51971,
       "quality": true,
       "tissue": "结直肠",
       "disease": "结直肠癌",
@@ -246,7 +265,9 @@
       "paper": "Integrative single-cell analysis of human colorectal cancer reveals patient stratification with distinct immune evasion mechanisms",
       "doi": "10.1038/s43018-024-00809-x",
       "acc": "整合公开数据集（GEO / GSA 多来源）",
-      "files": [],
+      "files": [
+        { "name": "crc-integrated.rds", "kind": "rds", "desc": "Seurat 对象（CRC 肿瘤微环境内置整合子集）" }
+      ],
       "links": [
         { "t": "论文 · Nature Cancer 2024", "u": "https://doi.org/10.1038/s43018-024-00809-x" },
         { "t": "研究介绍 · 昌平实验室", "u": "http://cpl.ac.cn/scientific_research/research_news/4028c1f191904674019191a5ae9a0009.html" }
@@ -254,11 +275,12 @@
     },
     {
       "id": "ovarian",
-      "mode": "external",
+      "mode": "local",
       "name": "卵巢癌生态系统图谱",
       "en": "Ovarian cancer ecosystem atlas",
-      "cells": "—",
-      "cells_num": null,
+      "cells": "159,682（内置处理子集）",
+      "cells_num": 159682,
+      "genes_num": 27157,
       "quality": true,
       "tissue": "卵巢 / 腹水 / 大网膜 / 淋巴结 / 血液",
       "disease": "卵巢癌",
@@ -273,7 +295,9 @@
       "paper": "Single-cell analyses implicate ascites in remodeling the ecosystems of primary and metastatic tumors in ovarian cancer",
       "doi": "10.1038/s43018-023-00599-8",
       "acc": "见论文数据可用性声明（Mendeley Data 同步）",
-      "files": [],
+      "files": [
+        { "name": "ovarian-ecosystem.rds", "kind": "rds", "desc": "Seurat 对象（卵巢癌生态系统内置分析子集）" }
+      ],
       "links": [
         { "t": "论文 · Nature Cancer 2023", "u": "https://doi.org/10.1038/s43018-023-00599-8" },
         { "t": "Mendeley Data", "u": "https://data.mendeley.com/datasets/rc47y6m9mp/2" }
@@ -281,11 +305,12 @@
     },
     {
       "id": "crc-myeloid",
-      "mode": "external",
+      "mode": "local",
       "name": "结直肠癌髓系细胞图谱（免疫治疗机制）",
       "en": "CRC myeloid atlas & therapy mechanisms",
-      "cells": "—",
-      "cells_num": null,
+      "cells": "43,817（内置处理子集）",
+      "cells_num": 43817,
+      "genes_num": 13538,
       "quality": false,
       "tissue": "结直肠",
       "disease": "结直肠癌",
@@ -300,7 +325,9 @@
       "paper": "Single-cell analyses inform mechanisms of myeloid-targeted therapies in colon cancer",
       "doi": "10.1016/j.cell.2020.03.048",
       "acc": "GSE146771（原始数据 GSA-Human HRA000056）",
-      "files": [],
+      "files": [
+        { "name": "crc-myeloid.rds", "kind": "rds", "desc": "Seurat 对象（CRC 髓系细胞内置分析子集）" }
+      ],
       "links": [
         { "t": "NCBI GEO · GSE146771", "u": "https://www.ncbi.nlm.nih.gov/geo/query/acc.cgi?acc=GSE146771" },
         { "t": "GSA-Human · HRA000056", "u": "https://ngdc.cncb.ac.cn/gsa-human/browse/HRA000056" },
@@ -309,11 +336,12 @@
     },
     {
       "id": "crc-t",
-      "mode": "external",
+      "mode": "local",
       "name": "结直肠癌 T 细胞动态图谱",
       "en": "CRC T cell lineage tracking",
       "cells": "11,138",
       "cells_num": 11138,
+      "genes_num": 23459,
       "quality": false,
       "tissue": "结直肠 / 血液",
       "disease": "结直肠癌",
@@ -328,7 +356,9 @@
       "paper": "Lineage tracking reveals dynamic relationships of T cells in colorectal cancer",
       "doi": "10.1038/s41586-018-0694-x",
       "acc": "GSE108989",
-      "files": [],
+      "files": [
+        { "name": "crc-t-dynamic.rds", "kind": "rds", "desc": "Seurat 对象（CRC T 细胞动态内置分析子集）" }
+      ],
       "links": [
         { "t": "NCBI GEO · GSE108989", "u": "https://www.ncbi.nlm.nih.gov/geo/query/acc.cgi?acc=GSE108989" },
         { "t": "论文 · Nature 2018", "u": "https://doi.org/10.1038/s41586-018-0694-x" }
@@ -336,11 +366,12 @@
     },
     {
       "id": "nsclc-t",
-      "mode": "external",
+      "mode": "local",
       "name": "非小细胞肺癌 T 细胞图谱",
       "en": "NSCLC T cell atlas",
       "cells": "12,346",
       "cells_num": 12346,
+      "genes_num": 23459,
       "quality": false,
       "tissue": "肺 / 血液",
       "disease": "非小细胞肺癌",
@@ -355,7 +386,9 @@
       "paper": "Global characterization of T cells in non-small-cell lung cancer by single-cell sequencing",
       "doi": "10.1038/s41591-018-0045-3",
       "acc": "GSE99254（受控访问 EGA EGAS00001002430）",
-      "files": [],
+      "files": [
+        { "name": "nsclc-t-cells.rds", "kind": "rds", "desc": "Seurat 对象（NSCLC T 细胞内置分析子集）" }
+      ],
       "links": [
         { "t": "NCBI GEO · GSE99254", "u": "https://www.ncbi.nlm.nih.gov/geo/query/acc.cgi?acc=GSE99254" },
         { "t": "论文 · Nature Medicine 2018", "u": "https://doi.org/10.1038/s41591-018-0045-3" }
@@ -363,11 +396,12 @@
     },
     {
       "id": "hcc-t",
-      "mode": "external",
+      "mode": "local",
       "name": "肝癌浸润 T 细胞图谱",
       "en": "HCC infiltrating T cell atlas",
       "cells": "5,063",
       "cells_num": 5063,
+      "genes_num": 23459,
       "quality": false,
       "tissue": "肝脏 / 血液 / 癌旁",
       "disease": "肝细胞癌",
@@ -382,7 +416,9 @@
       "paper": "Landscape of infiltrating T cells in liver cancer revealed by single-cell sequencing",
       "doi": "10.1016/j.cell.2017.05.035",
       "acc": "GSE98638",
-      "files": [],
+      "files": [
+        { "name": "hcc-t-cells.rds", "kind": "rds", "desc": "Seurat 对象（肝癌浸润 T 细胞内置分析子集）" }
+      ],
       "links": [
         { "t": "NCBI GEO · GSE98638", "u": "https://www.ncbi.nlm.nih.gov/geo/query/acc.cgi?acc=GSE98638" },
         { "t": "论文 · Cell 2017", "u": "https://doi.org/10.1016/j.cell.2017.05.035" }
@@ -390,11 +426,12 @@
     },
     {
       "id": "pancreas-baron",
-      "mode": "external",
+      "mode": "local",
       "name": "人鼠胰腺胰岛单细胞图谱",
       "en": "Human & mouse pancreatic islet atlas (Baron)",
-      "cells": "12,000+",
-      "cells_num": 12000,
+      "cells": "10,455（内置处理子集）",
+      "cells_num": 10455,
+      "genes_num": 34994,
       "quality": true,
       "tissue": "胰腺 / 胰岛",
       "disease": "健康（含 2 型糖尿病相关比较）",
@@ -409,7 +446,9 @@
       "paper": "A Single-Cell Transcriptomic Map of the Human and Mouse Pancreas Reveals Inter- and Intra-cell Population Structure",
       "doi": "10.1016/j.cels.2016.08.011",
       "acc": "GSE84133",
-      "files": [],
+      "files": [
+        { "name": "pancreas-baron.rds", "kind": "rds", "desc": "Seurat 对象（人鼠胰腺胰岛内置分析子集）" }
+      ],
       "links": [
         { "t": "NCBI GEO · GSE84133", "u": "https://www.ncbi.nlm.nih.gov/geo/query/acc.cgi?acc=GSE84133" },
         { "t": "论文 · Cell Systems 2016", "u": "https://doi.org/10.1016/j.cels.2016.08.011" }
@@ -417,11 +456,12 @@
     },
     {
       "id": "pancreas-grun",
-      "mode": "external",
+      "mode": "local",
       "name": "人胰腺单细胞图谱（StemID 干细胞身份预测）",
       "en": "Human pancreas atlas (Grün, StemID / RaceID)",
-      "cells": "—",
-      "cells_num": null,
+      "cells": "1,728（内置处理子集）",
+      "cells_num": 1728,
+      "genes_num": 20148,
       "quality": false,
       "tissue": "胰腺 / 胰岛",
       "disease": "健康 + 2 型糖尿病",
@@ -436,7 +476,9 @@
       "paper": "De Novo Prediction of Stem Cell Identity using Single-Cell Transcriptome Data",
       "doi": "10.1016/j.stem.2016.05.010",
       "acc": "GSE81076",
-      "files": [],
+      "files": [
+        { "name": "pancreas-stemid.rds", "kind": "rds", "desc": "Seurat 对象（人胰腺 StemID 内置分析子集）" }
+      ],
       "links": [
         { "t": "NCBI GEO · GSE81076", "u": "https://www.ncbi.nlm.nih.gov/geo/query/acc.cgi?acc=GSE81076" },
         { "t": "论文 · Cell Stem Cell 2016", "u": "https://doi.org/10.1016/j.stem.2016.05.010" }
@@ -444,11 +486,12 @@
     },
     {
       "id": "cortex-zeisel",
-      "mode": "external",
+      "mode": "local",
       "name": "小鼠皮层与海马脑细胞类型图谱",
       "en": "Mouse cortex & hippocampus cell types (Zeisel)",
       "cells": "3,005",
       "cells_num": 3005,
+      "genes_num": 19972,
       "quality": true,
       "tissue": "大脑（体感皮层 + 海马 CA1）",
       "disease": "健康（幼年小鼠）",
@@ -463,7 +506,9 @@
       "paper": "Cell types in the mouse cortex and hippocampus revealed by single-cell RNA-seq",
       "doi": "10.1126/science.aaa1934",
       "acc": "GSE60361",
-      "files": [],
+      "files": [
+        { "name": "mouse-cortex.rds", "kind": "rds", "desc": "Seurat 对象（小鼠皮层与海马内置分析子集）" }
+      ],
       "links": [
         { "t": "NCBI GEO · GSE60361", "u": "https://www.ncbi.nlm.nih.gov/geo/query/acc.cgi?acc=GSE60361" },
         { "t": "交互浏览器 · Linnarsson Lab", "u": "http://linnarssonlab.org/cortex/" },

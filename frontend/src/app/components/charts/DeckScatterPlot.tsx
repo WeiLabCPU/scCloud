@@ -143,7 +143,7 @@ const LegendSidebar = memo(function LegendSidebar({
       const key = g.key as keyof typeof data;
       const arr = data[key];
       if (Array.isArray(arr)) {
-        const unique = Array.from(new Set(arr as string[]));
+        const unique = Array.from(new Set((arr as unknown[]).map((v) => (v === null || v === undefined ? "NA" : String(v)))));
         unique.sort((a, b) => {
           const numA = parseInt(a.replace(/\D/g, ""), 10);
           const numB = parseInt(b.replace(/\D/g, ""), 10);
@@ -164,8 +164,9 @@ const LegendSidebar = memo(function LegendSidebar({
       const arr = data[key];
       if (Array.isArray(arr)) {
         const counts: Record<string, number> = {};
-        for (const v of arr as string[]) {
-          counts[v] = (counts[v] || 0) + 1;
+        for (const v of arr as unknown[]) {
+          const key = v === null || v === undefined ? "NA" : String(v);
+          counts[key] = (counts[key] || 0) + 1;
         }
         result[g.key] = counts;
       }
@@ -442,8 +443,8 @@ function toPoints(data: ScatterData) {
     result.push({
       x: data.x[i],
       y: data.y[i],
-      cluster: data.cluster[i],
-      celltype: data.celltype?.[i] ?? data.cluster[i],
+      cluster: data.cluster[i] ?? "NA",
+      celltype: data.celltype?.[i] ?? data.cluster[i] ?? "NA",
       sample: data.sample?.[i] ?? "",
       group: data.group?.[i] ?? "",
       idx: i,
@@ -553,7 +554,10 @@ export default function DeckScatterPlot({
   const clusters = useMemo(() => {
     if (!data) return [];
     const key = colorBy as keyof typeof points[0];
-    const unique = Array.from(new Set(points.map(p => p[key] as string)));
+    const unique = Array.from(new Set(points.map(p => {
+      const value = p[key] as unknown;
+      return value === null || value === undefined ? "NA" : String(value);
+    })));
     unique.sort((a, b) => {
       const numA = parseInt(a.replace(/\D/g, ""), 10);
       const numB = parseInt(b.replace(/\D/g, ""), 10);
