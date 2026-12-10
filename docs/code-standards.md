@@ -25,9 +25,10 @@
 | **`Break it on purpose` 反证有效** | 任何修复缺陷或新增门禁的测试，合入前必须临时撤回核心修复（或构造最小违规样本），亲眼确认新测试**真实变红报错**后恢复，杜绝“永远绿灯”空壳断言。 |
 | **零真实外网请求** | 单元测试（含 Python `tests/`、`backend/tests/`、`tests/test_start_sh.sh`、`tests/test_scenic_outputs.R`）严禁发出真实外网 HTTP 请求，统一使用 `tempfile`、`fakeredis`、SQLite 内存库及 Mock PATH 桩。 |
 | **静态守卫须读取真实源码** | 静态契约测试必须直接扫描仓库真实源文件（如 `frontend/src/`、`backend/app/`、`.github/workflows/`），禁止仅测手写 mock 字符串自娱。 |
+| **行为测试须执行被测路径** | 对 Shell 分支、镜像构建/回退、隔离数据播种及跨阶段数据流等有条件分支的改动，除静态合同外须通过 mock 外部命令或隔离运行真实执行被测脚本，验证触发条件、关键副作用与回退结果；源码字符串包含断言不算行为覆盖。 |
 | **提交前跑全量测试** | 提交前在仓库根目录运行 `sh ./scripts/run-checks.sh`；修改了 `backend/`、`frontend/` 或 `r-engine/` 时，必须在对应运行时中完整执行各自套件，不可只挑单个测试文件跑过即算完成。 |
 | **`main` 变红立即修或建单** | 主干 CI 出现红色失败时优先排查修复或开单跟进，不带病继续堆叠新功能 PR。 |
-| **UI 交互变更验收** | 涉及前端交互与可视化布局变更时，按 [`.claude/skills/frontend-ui-test/SKILL.md`](../.claude/skills/frontend-ui-test/SKILL.md) 执行真实页面点击核验。 |
+| **UI 交互变更验收** | 涉及前端交互与可视化布局变更时，按 [`.claude/skills/frontend-ui-test/SKILL.md`](../.claude/skills/frontend-ui-test/SKILL.md) 执行真实页面点击核验；若环境不允许，须在 PR `Not run` 中说明具体未验证路径，并为状态序列化、返回导航、错误与重复提交等风险补充自动化行为覆盖。路由或服务端测试不等价于 UI 交互验证。 |
 
 ---
 
@@ -59,6 +60,7 @@
 2. **`128MB /tmp` tmpfs 红线**：后端运行容器 `/tmp` 容量受限于 `128MB tmpfs`。严禁在 `backend/app/` 中调用无显式 `dir=` 的 `tempfile.*`（或硬编码 `dir="/tmp"`），大临时文件统一写入 `get_settings().tmp_root` 下的专用子目录（`export_tmp_dir`、`upload_chunk_dir`、`inspect_tmp_dir`）。
 3. **长任务收尾防覆盖与连接失效**：重任务在 `scc:heavyqueue` 等待分钟级后 原 FastAPI 请求持有的 DB 连接可能已超时断开；收尾须使用短寿命新 Session 并传 `_finalize_task(..., skip_if_cancelled=True)`，避免把用户主动停止的 `cancelled` 覆盖回 `completed`/`failed`。
 4. **R 稀疏矩阵与子进程回收**：对 `dgCMatrix` 做对数变换时仅作用于 `@x` 非零元素（如 `scenic_logcounts`），避免转稠密触发 OOM 或 S4 派发失败；Worker 保持 `init: true` 与 `reap.so` 僵尸回收，避免在生产环境中绕过该保护。
+5. **新增 R 包与外部大数据库分析测试规范**：新增生信 R 包必须声明在 [`r-engine/extra_packages.R`](../r-engine/extra_packages.R) 中（由 `r-engine-ci.yml` 增量打包校验，禁止仅靠宿主机私有挂载目录兜底）；新增依赖 GB 级外部数据库的分析模块时，必须将大数据库目录加入 [`r-engine/.dockerignore`](../r-engine/.dockerignore) 防止误入镜像，并在 `tests/r/test_<module>.R` 中使用现场生成的迷你模拟数据库覆盖“缺库报错、非目标文件忽略、有库正常输出”三类边界（禁止联网下载真实大库）。
 
 ---
 
@@ -92,5 +94,8 @@
 | 后端禁止使用默认 `/tmp`（防撑爆 `128MB tmpfs`） | Level 2 静态 + Level 3 单测 | [`tests/test_static_contracts.py`](../tests/test_static_contracts.py) (`test_backend_tmp_storage_ast_guard`) + [`backend/tests/test_tmp_storage.py`](../backend/tests/test_tmp_storage.py) |
 | 一键部署 `start.sh` / `sccloud-ops.sh` POSIX 兼容与 Podman / 7 容器端到端冒烟验证 | Level 3 行为单测 + 冒烟 | [`tests/test_start_sh.sh`](../tests/test_start_sh.sh) (`U1`–`U28`, `.github/workflows/deploy-scripts-test.yml`) + [`scripts/smoke-test-stack.sh`](../scripts/smoke-test-stack.sh) |
 | 后端目录归属、并发准入、任务取消与格式转换导入隔离 | Level 3 行为单测 | [`backend/tests/test_storage_paths.py`](../backend/tests/test_storage_paths.py)、`test_admission.py`、`test_finalize_cancel.py`、`test_convert_import.py` |
-| SCENIC 稀疏矩阵 `dgCMatrix` 保持、参数校验与输出归档契约 | Level 3 行为单测 | [`tests/test_scenic_outputs.R`](../tests/test_scenic_outputs.R) |
+| SCENIC 稀疏矩阵 `dgCMatrix` 保持、参数校验与输出归档契约 | Level 3 行为单测 | [`tests/test_scenic_outputs.R`](../tests/test_scenic_outputs.R) + `tests/r/test_*.R`（由 [`.github/workflows/r-engine-ci.yml`](../.github/workflows/r-engine-ci.yml) 自动执行） |
+| R 引擎固定 digest 底座分层构建、增量包校验与容器启动探活（`/health` + `BRPOP`） | Level 2 静态 + Level 3 容器冒烟 | [`tests/test_static_contracts.py`](../tests/test_static_contracts.py) (`test_r_engine_layered_build_contract`) + [`.github/workflows/r-engine-ci.yml`](../.github/workflows/r-engine-ci.yml) |
+| 行为修复和条件脚本分支必须由真实执行路径验证触发条件、关键副作用及回退边界，不能以源码字符串断言代替 | Level 3 行为单测 | [`tests/test_ui_preview_run_behavior.py`](../tests/test_ui_preview_run_behavior.py)；PR 验收还须记录 `Break it on purpose` 结果 |
+| 跨端数据集/计算资源改动必须核验配置路径、真实资产、失败/并发边界与 UI 数据流，不得以占位资产或后端路由测试替代端到端验证 | Level 4 文字规范 | PR 审查判断；涉及可观测边界时补充行为测试，并记录 UI `Not run` 与 `Break it on purpose` 结果 |
 | 跨端 JSON/UI 语义完备性、Grep 盲区穿透与 `Break it on purpose` 自觉 | Level 4 文字规范 | PR 审查判断（二次违背时强制升级进 Level 2/3 测试套件） |

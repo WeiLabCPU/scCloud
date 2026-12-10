@@ -347,6 +347,100 @@ def check_promoted_lints_source(rel_path: str, py_source: str) -> list[str]:
     return errors
 
 
+def check_ci_workflow_split(ci_wf_text: str) -> list[str]:
+    """Ensure ci.yml runs protected_paths_gate and static-contracts in independent jobs."""
+    errors: list[str] = []
+    jobs_match = re.search(r"^jobs:\s*$", ci_wf_text, re.MULTILINE)
+    if not jobs_match:
+        return [".github/workflows/ci.yml missing top-level jobs: section."]
+    jobs_body = ci_wf_text[jobs_match.end() :]
+    job_blocks: dict[str, str] = {}
+    current_job: str | None = None
+    buf: list[str] = []
+    for line in jobs_body.splitlines():
+        m = re.match(r"^  ([A-Za-z0-9_-]+):\s*$", line)
+        if m:
+            if current_job is not None:
+                job_blocks[current_job] = "\n".join(buf)
+            current_job = m.group(1)
+            buf = []
+        elif current_job is not None:
+            buf.append(line)
+    if current_job is not None:
+        job_blocks[current_job] = "\n".join(buf)
+
+    gate_jobs = [name for name, body in job_blocks.items() if "protected_paths_gate.py" in body]
+    contract_jobs = [
+        name for name, body in job_blocks.items() if "unittest discover -s tests" in body
+    ]
+    if "governance" not in gate_jobs:
+        errors.append(".github/workflows/ci.yml must keep the 'governance' job running protected_paths_gate.py.")
+    if not contract_jobs:
+        errors.append(".github/workflows/ci.yml must run static-contracts unit tests.")
+    overlap = set(gate_jobs) & set(contract_jobs)
+    if overlap:
+        errors.append(
+            f".github/workflows/ci.yml couples protected_paths_gate.py and static-contracts tests in the same job ({sorted(overlap)}); "
+            "split them into independent parallel jobs so missing maintainer-approved never skips static contract checks."
+        )
+    for name in contract_jobs:
+        if re.search(r"^\s*needs:\s*.*governance\b", job_blocks[name], re.MULTILINE):
+            errors.append(
+                f".github/workflows/ci.yml job '{name}' must not depend on 'governance' via needs:."
+            )
+    return errors
+
+
+def check_r_engine_layered_build(
+    dockerfile_text: str,
+    dockerignore_text: str,
+    publish_wf_text: str,
+    r_ci_wf_text: str,
+) -> list[str]:
+    """Validate layered r-engine cloud build invariants against drift or layer accumulation."""
+    errors: list[str] = []
+    base_arg_re = re.compile(
+        r"^ARG\s+R_BASE_IMAGE=\S+@sha256:[0-9a-f]{64}\s*$", re.MULTILINE
+    )
+    if not base_arg_re.search(dockerfile_text):
+        errors.append(
+            "r-engine/Dockerfile must pin ARG R_BASE_IMAGE to an immutable @sha256:<64-hex> digest "
+            "(never float :latest as FROM base, which would stack layers on every publish)."
+        )
+    if re.search(r"^\s*FROM\s+\S*:latest\b", dockerfile_text, re.MULTILINE):
+        errors.append("r-engine/Dockerfile must not FROM a floating :latest tag.")
+    if re.search(r"^\s*COPY\b.*\br-library\b", dockerfile_text, re.MULTILINE):
+        errors.append(
+            "r-engine/Dockerfile must not COPY r-library/ (keep full rebuild recipe in r-engine/Dockerfile.base)."
+        )
+    if not re.search(r"^\s*USER\s+rengine\s*$", dockerfile_text, re.MULTILINE):
+        errors.append("r-engine/Dockerfile must drop privileges back to USER rengine.")
+    if re.search(r"rm\s+-rf\s+/app/data\b", dockerfile_text):
+        errors.append(
+            "r-engine/Dockerfile must not rm -rf /app/data (preserves prebuilt /app/data/ref inside base image)."
+        )
+
+    ignore_lines = {line.strip() for line in dockerignore_text.splitlines()}
+    if "data/cistarget/*" not in ignore_lines:
+        errors.append("r-engine/.dockerignore must exclude data/cistarget/*.")
+    if "r-library/" not in ignore_lines:
+        errors.append("r-engine/.dockerignore must exclude r-library/ from layered build context.")
+
+    if "r-engine/**" not in publish_wf_text or "sccloud-r-engine" not in publish_wf_text:
+        errors.append(
+            ".github/workflows/docker-publish.yml must trigger on r-engine/** and publish sccloud-r-engine."
+        )
+    if "tests/test_scenic_outputs.R" not in r_ci_wf_text or "tests/r/test_*.R" not in r_ci_wf_text:
+        errors.append(
+            ".github/workflows/r-engine-ci.yml must run tests/test_scenic_outputs.R and discover tests/r/test_*.R."
+        )
+    if "/health" not in r_ci_wf_text or "BRPOP scc:heavyqueue" not in r_ci_wf_text:
+        errors.append(
+            ".github/workflows/r-engine-ci.yml must smoke-test Plumber /health and worker BRPOP scc:heavyqueue readiness."
+        )
+    return errors
+
+
 class StaticContractsTest(unittest.TestCase):
     def test_governance_routing_and_links(self) -> None:
         claude_text = (REPO_ROOT / "CLAUDE.md").read_text(encoding="utf-8")
@@ -461,6 +555,79 @@ class StaticContractsTest(unittest.TestCase):
         self.assertEqual(
             check_promoted_lints_source("tests/test_promoted_lints.py", good_lint), []
         )
+
+        # 6. ci.yml job split positive & negative checks
+        coupled_ci = (
+            "jobs:\n"
+            "  governance:\n"
+            "    steps:\n"
+            "      - run: python3 tests/lib/protected_paths_gate.py\n"
+            "      - run: python3 -m unittest discover -s tests -p 'test_*.py' -v\n"
+        )
+        self.assertTrue(any("split them" in e for e in check_ci_workflow_split(coupled_ci)))
+
+        dependent_ci = (
+            "jobs:\n"
+            "  governance:\n"
+            "    steps:\n"
+            "      - run: python3 tests/lib/protected_paths_gate.py\n"
+            "  static-contracts:\n"
+            "    needs: governance\n"
+            "    steps:\n"
+            "      - run: python3 -m unittest discover -s tests -p 'test_*.py' -v\n"
+        )
+        self.assertTrue(any("must not depend" in e for e in check_ci_workflow_split(dependent_ci)))
+
+        good_ci = (
+            "jobs:\n"
+            "  governance:\n"
+            "    steps:\n"
+            "      - run: python3 tests/lib/protected_paths_gate.py\n"
+            "  static-contracts:\n"
+            "    steps:\n"
+            "      - run: python3 -m unittest discover -s tests -p 'test_*.py' -v\n"
+        )
+        self.assertEqual(check_ci_workflow_split(good_ci), [])
+
+        # 7. Layered r-engine build contract negative & positive checks
+        good_r_df = (
+            "ARG R_BASE_IMAGE=ghcr.io/weilabcpu/sccloud-r-engine@sha256:" + "a" * 64 + "\n"
+            "FROM ${R_BASE_IMAGE}\n"
+            "COPY --chown=rengine:rengine R/ /app/R/\n"
+            "USER rengine\n"
+        )
+        good_r_ign = "data/cistarget/*\n!data/cistarget/README.md\nr-library/\n"
+        good_pub = 'paths:\n  - "r-engine/**"\nimage: sccloud-r-engine\n'
+        good_rci = (
+            "Rscript tests/test_scenic_outputs.R\n"
+            "for f in tests/r/test_*.R; do echo $f; done\n"
+            "curl http://127.0.0.1:18787/health\n"
+            "grep -q 'BRPOP scc:heavyqueue'\n"
+        )
+        self.assertEqual(
+            check_r_engine_layered_build(good_r_df, good_r_ign, good_pub, good_rci), []
+        )
+        bad_r_df = "FROM ghcr.io/weilabcpu/sccloud-r-engine:latest\nCOPY r-library/ /lib/\nRUN rm -rf /app/data\n"
+        r_errs = check_r_engine_layered_build(bad_r_df, "", "", "")
+        self.assertTrue(any("@sha256" in e for e in r_errs))
+        self.assertTrue(any("r-library" in e for e in r_errs))
+        self.assertTrue(any("USER rengine" in e for e in r_errs))
+        self.assertTrue(any("/app/data" in e for e in r_errs))
+        self.assertTrue(any("docker-publish.yml" in e for e in r_errs))
+        self.assertTrue(any("r-engine-ci.yml" in e for e in r_errs))
+
+    def test_ci_workflow_separates_gate_and_static_contracts(self) -> None:
+        ci_text = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        self.assertEqual(check_ci_workflow_split(ci_text), [])
+
+    def test_r_engine_layered_build_contract(self) -> None:
+        errors = check_r_engine_layered_build(
+            dockerfile_text=(REPO_ROOT / "r-engine" / "Dockerfile").read_text(encoding="utf-8"),
+            dockerignore_text=(REPO_ROOT / "r-engine" / ".dockerignore").read_text(encoding="utf-8"),
+            publish_wf_text=(REPO_ROOT / ".github" / "workflows" / "docker-publish.yml").read_text(encoding="utf-8"),
+            r_ci_wf_text=(REPO_ROOT / ".github" / "workflows" / "r-engine-ci.yml").read_text(encoding="utf-8"),
+        )
+        self.assertEqual(errors, [], "\n".join(errors))
 
     def test_promoted_lints_module_integrity(self) -> None:
         lint_path = REPO_ROOT / "tests" / "test_promoted_lints.py"

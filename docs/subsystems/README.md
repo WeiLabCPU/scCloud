@@ -42,15 +42,15 @@
 - **真值源码**：
   - API 与队列执行器：[`r-engine/plumber.R`](../../r-engine/plumber.R)、[`r-engine/worker.R`](../../r-engine/worker.R)、[`r-engine/run_job.R`](../../r-engine/run_job.R)、[`r-engine/reap.c`](../../r-engine/reap.c)
   - 核心算法模块：[`r-engine/R/scenic.R`](../../r-engine/R/scenic.R)、[`r-engine/R/data_summary.R`](../../r-engine/R/data_summary.R)、[`r-engine/R/data_plot.R`](../../r-engine/R/data_plot.R)、[`r-engine/R/utils.R`](../../r-engine/R/utils.R)
-  - 镜像构建定义：[`r-engine/Dockerfile`](../../r-engine/Dockerfile)、[`r-engine/install_packages.R`](../../r-engine/install_packages.R)
-- **关键约束**：`docker-compose.yml` 默认将 `plumber.R` 与 `R/` bind-mount 至运行中容器，而新 R 包依赖只存在于镜像中，合并 R 改动后须同步构建验证并推送 `ghcr.io/weilabcpu/sccloud-r-engine`。
+  - 镜像构建定义：[`r-engine/Dockerfile`](../../r-engine/Dockerfile)（digest 底座分层构建）、[`r-engine/extra_packages.R`](../../r-engine/extra_packages.R)（增量 R 包声明与校验）、[`r-engine/Dockerfile.base`](../../r-engine/Dockerfile.base)（全量底座重建）、[`r-engine/install_packages.R`](../../r-engine/install_packages.R)
+- **关键约束**：`docker-compose.yml` 默认将 `plumber.R` 与 `R/` bind-mount 至运行中容器，而新 R 包依赖只存在于镜像中；新增 R 包须写入 `r-engine/extra_packages.R`，由 `r-engine-ci.yml` 在 PR 阶段构建实测并由 `docker-publish.yml` 在合入 `main` 后自动发布 `ghcr.io/weilabcpu/sccloud-r-engine`。
 
 ### 子系统 F：一键部署、容器编排与 CI/CD 流水线
 - **职责**：Rootless Docker / Podman 兼容引导、交互/非交互代理诊断同步、旧部署目录无损迁移、GHCR 镜像构建发布与工程防呆门禁。
 - **真值源码**：
   - 启动与运维脚本：[`start.sh`](../../start.sh)、[`scripts/setup-wizard.sh`](../../scripts/setup-wizard.sh)、[`scripts/sccloud-ops.sh`](../../scripts/sccloud-ops.sh)、[`scripts/publish-r-engine-version.sh`](../../scripts/publish-r-engine-version.sh)、[`scripts/smoke-test-stack.sh`](../../scripts/smoke-test-stack.sh)、[`scripts/run-checks.sh`](../../scripts/run-checks.sh)
   - 容器与反代配置：[`docker-compose.yml`](../../docker-compose.yml)、[`docker-compose.rootless.yml`](../../docker-compose.rootless.yml)、[`docker-compose.server.yml`](../../docker-compose.server.yml)、[`nginx/nginx.bridge.conf`](../../nginx/nginx.bridge.conf)
-  - CI 与治理守卫：[`tests/lib/protected_paths_gate.py`](../../tests/lib/protected_paths_gate.py)、[`tests/test_static_contracts.py`](../../tests/test_static_contracts.py)、[`tests/test_promoted_lints.py`](../../tests/test_promoted_lints.py)、[`scripts/nightly_lessons_agent.py`](../../scripts/nightly_lessons_agent.py)、[`scripts/pr_review_agent.py`](../../scripts/pr_review_agent.py)、[`.github/workflows/pr-review.yml`](../../.github/workflows/pr-review.yml)、[`.github/workflows/ui-preview.yml`](../../.github/workflows/ui-preview.yml)、[`.github/ui-preview/README.md`](../../.github/ui-preview/README.md)、[`tests/test_ui_preview.py`](../../tests/test_ui_preview.py)、[`docs/MAINTAINERS.md`](../MAINTAINERS.md)
+  - CI 与治理守卫：[`tests/lib/protected_paths_gate.py`](../../tests/lib/protected_paths_gate.py)、[`tests/test_static_contracts.py`](../../tests/test_static_contracts.py)、[`tests/test_promoted_lints.py`](../../tests/test_promoted_lints.py)、[`scripts/nightly_lessons_agent.py`](../../scripts/nightly_lessons_agent.py)、[`scripts/pr_review_agent.py`](../../scripts/pr_review_agent.py)、[`.github/workflows/r-engine-ci.yml`](../../.github/workflows/r-engine-ci.yml)、[`.github/workflows/docker-publish.yml`](../../.github/workflows/docker-publish.yml)、[`.github/workflows/pr-review.yml`](../../.github/workflows/pr-review.yml)、[`.github/workflows/ui-preview.yml`](../../.github/workflows/ui-preview.yml)、[`.github/ui-preview/README.md`](../../.github/ui-preview/README.md)、[`tests/test_ui_preview.py`](../../tests/test_ui_preview.py)、[`docs/MAINTAINERS.md`](../MAINTAINERS.md)
 
 ---
 

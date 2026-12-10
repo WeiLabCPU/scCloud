@@ -8,11 +8,13 @@
 
 import { useEffect, useState } from "react";
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import AuthModal from "../../../components/AuthModal";
 import { isGuest } from "../../../lib/api";
 import {
   getDataset,
   downloadDatasetFile,
+  createProjectFromDataset,
   saveBlob,
   hasLoginToken,
   DatasetAuthError,
@@ -33,13 +35,16 @@ export default function DatasetDetailPage({
 }: {
   params: Promise<{ id: string }>;
 }) {
+  const router = useRouter();
   const [authOpen, setAuthOpen] = useState(false);
   const [downloadError, setDownloadError] = useState<string | null>(null);
+  const [startError, setStartError] = useState<string | null>(null);
   const [id, setId] = useState("");
   const [ds, setDs] = useState<DatasetDetail | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [downloading, setDownloading] = useState<string | null>(null);
+  const [starting, setStarting] = useState(false);
 
   useEffect(() => {
     let alive = true;
@@ -71,6 +76,32 @@ export default function DatasetDetailPage({
       }
     } finally {
       setDownloading(null);
+    }
+  };
+
+  const handleStartAnalysis = async () => {
+    if (!hasLoginToken() || isGuest()) {
+      setAuthOpen(true);
+      return;
+    }
+    setStartError(null);
+    setStarting(true);
+    try {
+      const result = await createProjectFromDataset(id);
+      sessionStorage.setItem(
+        "sccloud_analysis_state",
+        JSON.stringify({
+          project: result.project,
+          uploadedFiles: [result.uploaded_file],
+          uploadedFile: result.uploaded_file,
+          sampleGroups: {},
+          activePipelineId: null,
+        })
+      );
+      router.push(`/dashboard/analysis?project=${result.project.id}`);
+    } catch (e) {
+      setStartError(e instanceof Error ? e.message : "创建分析项目失败");
+      setStarting(false);
     }
   };
 
@@ -112,7 +143,7 @@ export default function DatasetDetailPage({
           </span>
           {ds.mode === "local" ? (
             <span className="px-2.5 py-0.5 rounded text-xs font-medium" style={{ background: "var(--clr-gold-soft)", color: "var(--clr-amber-dark)" }}>
-              内置样本 · 站内下载
+              内置数据 · 可直接分析
             </span>
           ) : (
             <span className="px-2.5 py-0.5 rounded text-xs font-medium" style={{ background: "var(--clr-bg-alt)", color: "var(--clr-text-muted)" }}>
@@ -140,12 +171,31 @@ export default function DatasetDetailPage({
           <Field label="样本" value={ds.samples || "—"} />
           <Field label="编号" value={ds.acc || "—"} />
         </div>
+
+        {ds.mode === "local" && ds.files.some((f) => f.kind === "rds") && (
+          <div className="mt-6 flex flex-wrap items-center gap-3">
+            <button
+              onClick={handleStartAnalysis}
+              disabled={starting}
+              className="px-5 py-2.5 rounded-lg text-sm font-semibold text-white transition-opacity disabled:opacity-60"
+              style={{ background: "linear-gradient(135deg, var(--clr-amber-dark), var(--clr-amber))" }}
+            >
+              {starting ? "正在创建项目…" : "直接分析 →"}
+            </button>
+            <span className="text-xs" style={{ color: "var(--clr-text-faint)" }}>
+              自动创建项目并载入该数据集，无需下载和上传
+            </span>
+          </div>
+        )}
+        {startError && (
+          <p role="alert" className="mt-3 text-sm" style={{ color: "var(--clr-danger)" }}>{startError}</p>
+        )}
       </section>
 
       {/* 内置文件下载 */}
       {ds.files && ds.files.length > 0 && (
         <section className="mt-6">
-          <h2 className="mb-3 text-base font-semibold" style={{ color: "var(--clr-text)" }}>可下载文件</h2>
+          <h2 className="mb-3 text-base font-semibold" style={{ color: "var(--clr-text)" }}>内置数据文件</h2>
           <div
             className="rounded-[var(--radius)] overflow-hidden"
             style={{ background: "var(--clr-bg-card)", border: "1px solid var(--clr-border)" }}
@@ -172,7 +222,7 @@ export default function DatasetDetailPage({
             ))}
           </div>
           <p className="mt-2 text-xs" style={{ color: "var(--clr-text-faint)" }}>
-            内置文件需登录后下载；下载的 RDS 可在新建项目时作为上传数据直接分析。
+            内置文件可登录后下载；也可直接点击上方「直接分析」，由平台自动创建项目并载入。
           </p>
         </section>
       )}

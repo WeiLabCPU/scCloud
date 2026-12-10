@@ -64,12 +64,15 @@ function safeScatter(raw: unknown): ScatterData | undefined {
   const r = raw as Record<string, unknown>;
   const x = (r.x ?? r.X) as number[] | undefined;
   const y = (r.y ?? r.Y) as number[] | undefined;
-  const cluster = (r.cluster ?? r.Cluster ?? r.label) as string[] | undefined;
+  const cluster = safeLabels(r.cluster ?? r.Cluster ?? r.label);
   if (!Array.isArray(x) || !Array.isArray(y)) return undefined;
-  const result: ScatterData = { x, y, cluster: Array.isArray(cluster) ? cluster : x.map(() => "0") };
-  if (Array.isArray(r.celltype)) result.celltype = r.celltype as string[];
-  if (Array.isArray(r.sample)) result.sample = r.sample as string[];
-  if (Array.isArray(r.group)) result.group = r.group as string[];
+  const result: ScatterData = { x, y, cluster: cluster ?? x.map(() => "0") };
+  const celltype = safeLabels(r.celltype);
+  const sample = safeLabels(r.sample);
+  const group = safeLabels(r.group);
+  if (celltype) result.celltype = celltype;
+  if (sample) result.sample = sample;
+  if (group) result.group = group;
   return result;
 }
 
@@ -81,6 +84,12 @@ function safeString(val: unknown): string | undefined {
   if (typeof val === "string") return val;
   if (Array.isArray(val) && typeof val[0] === "string") return val[0] as string;
   return undefined;
+}
+
+/** 分类标签统一转字符串；R 结果里的 null/NA 统一成 "NA"，避免图表排序时对 null 调 replace。 */
+function safeLabels(val: unknown): string[] | undefined {
+  if (!Array.isArray(val)) return undefined;
+  return val.map((v) => (v === null || v === undefined ? "NA" : String(v)));
 }
 
 /** RFC 4180 CSV 单元格转义 */

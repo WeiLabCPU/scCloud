@@ -134,11 +134,138 @@ export function extractJsonFromText(text) {
   }
 }
 
-export async function parseChatCompletionResponse(res) {
+export function normalizeTokenUsage(rawUsage) {
+  if (!rawUsage || typeof rawUsage !== "object" || !Object.keys(rawUsage).length) {
+    return null;
+  }
+  const toInt = (v) => {
+    const n = Number(v);
+    return Number.isFinite(n) && n > 0 ? Math.trunc(n) : 0;
+  };
+  const promptDetails =
+    rawUsage.prompt_tokens_details && typeof rawUsage.prompt_tokens_details === "object"
+      ? rawUsage.prompt_tokens_details
+      : {};
+  const compDetails =
+    rawUsage.completion_tokens_details && typeof rawUsage.completion_tokens_details === "object"
+      ? rawUsage.completion_tokens_details
+      : {};
+  const promptTokens = toInt(rawUsage.prompt_tokens ?? rawUsage.input_tokens);
+  const cachedTokens =
+    toInt(promptDetails.cached_tokens) ||
+    toInt(rawUsage.prompt_cache_hit_tokens) ||
+    toInt(rawUsage.cache_read_input_tokens);
+  const completionTokens = toInt(rawUsage.completion_tokens ?? rawUsage.output_tokens);
+  const reasoningTokens = toInt(compDetails.reasoning_tokens);
+  const totalTokens = toInt(rawUsage.total_tokens) || promptTokens + completionTokens;
+  return {
+    prompt_tokens: promptTokens,
+    cached_tokens: cachedTokens,
+    completion_tokens: completionTokens,
+    reasoning_tokens: reasoningTokens,
+    total_tokens: totalTokens,
+  };
+}
+
+export function formatTokenUsageMarkdown(tokenUsage) {
+  if (!tokenUsage || typeof tokenUsage !== "object") return "";
+  const calls = Number(tokenUsage.calls || 0);
+  const reported = Number(tokenUsage.reported_calls || 0);
+  const fmt = (n) => Number(n || 0).toLocaleString("en-US");
+  if (calls === 0) return "- No LLM requests executed.";
+  if (reported === 0) {
+    return `- **LLM Calls**: \`${calls}\` *(gateway did not return \`usage\` token counts)*`;
+  }
+  const partial = reported < calls ? ` *(${reported}/${calls} calls reported)*` : "";
+  const lines = [
+    "| Calls | Input (Prompt) | Cache Read | Output (Completion) | Reasoning | Total Tokens |",
+    "|---:|---:|---:|---:|---:|---:|",
+    `| ${calls}${partial} | ${fmt(tokenUsage.prompt_tokens)} | ${fmt(tokenUsage.cached_tokens)} | ${fmt(tokenUsage.completion_tokens)} | ${fmt(tokenUsage.reasoning_tokens)} | ${fmt(tokenUsage.total_tokens)} |`,
+  ];
+  const turns = Array.isArray(tokenUsage.turns) ? tokenUsage.turns : [];
+  if (turns.length) {
+    lines.push(
+      "",
+      `<details><summary>Per-call breakdown (${turns.length})</summary>`,
+      "",
+      "| Call | Model | Input | Cache Read | Output | Reasoning | Total |",
+      "|---|---|---:|---:|---:|---:|---:|"
+    );
+    for (const t of turns) {
+      const lbl = String(t.label || "").replace(/\|/g, "/");
+      const mdl = String(t.model || "").replace(/\|/g, "/");
+      if (t.has_usage) {
+        lines.push(
+          `| \`${lbl}\` | \`${mdl}\` | ${fmt(t.prompt_tokens)} | ${fmt(t.cached_tokens)} | ${fmt(t.completion_tokens)} | ${fmt(t.reasoning_tokens)} | ${fmt(t.total_tokens)} |`
+        );
+      } else {
+        lines.push(`| \`${lbl}\` | \`${mdl}\` | n/a | n/a | n/a | n/a | n/a |`);
+      }
+    }
+    lines.push("", "</details>");
+  }
+  return lines.join("\n");
+}
+
+export function createTokenUsageTracker() {
+  const state = {
+    calls: 0,
+    reported_calls: 0,
+    prompt_tokens: 0,
+    cached_tokens: 0,
+    completion_tokens: 0,
+    reasoning_tokens: 0,
+    total_tokens: 0,
+    turns: [],
+  };
+  return {
+    record({ model = "", label = "llm", usage = null } = {}) {
+      state.calls += 1;
+      const norm = normalizeTokenUsage(usage);
+      if (norm) {
+        state.reported_calls += 1;
+        state.prompt_tokens += norm.prompt_tokens;
+        state.cached_tokens += norm.cached_tokens;
+        state.completion_tokens += norm.completion_tokens;
+        state.reasoning_tokens += norm.reasoning_tokens;
+        state.total_tokens += norm.total_tokens;
+        const entry = { label: String(label), model: String(model), ...norm, has_usage: true };
+        state.turns.push(entry);
+        log(
+          `llm-usage label=${entry.label} model=${entry.model} prompt=${norm.prompt_tokens} ` +
+            `cached=${norm.cached_tokens} completion=${norm.completion_tokens} ` +
+            `reasoning=${norm.reasoning_tokens} total=${norm.total_tokens}`
+        );
+        return entry;
+      }
+      const entry = {
+        label: String(label),
+        model: String(model),
+        prompt_tokens: 0,
+        cached_tokens: 0,
+        completion_tokens: 0,
+        reasoning_tokens: 0,
+        total_tokens: 0,
+        has_usage: false,
+      };
+      state.turns.push(entry);
+      return entry;
+    },
+    summary() {
+      return { ...state, turns: state.turns.map((t) => ({ ...t })) };
+    },
+    formatMarkdown() {
+      return formatTokenUsageMarkdown(state);
+    },
+  };
+}
+
+export async function parseChatCompletionResponse(res, onUsage) {
   const contentType = (res.headers.get("content-type") || "").toLowerCase();
   if (contentType.includes("text/event-stream")) {
     const raw = await res.text();
     let combined = "";
+    let latestUsage = null;
     for (const line of raw.split(/\r?\n/)) {
       const trimmed = line.trim();
       if (!trimmed.startsWith("data:")) continue;
@@ -146,6 +273,9 @@ export async function parseChatCompletionResponse(res) {
       if (!payload || payload === "[DONE]") continue;
       try {
         const evt = JSON.parse(payload);
+        if (evt?.usage && typeof evt.usage === "object") {
+          latestUsage = evt.usage;
+        }
         const choice = evt.choices?.[0];
         if (choice?.delta?.content) combined += choice.delta.content;
         else if (choice?.message?.content) combined += choice.message.content;
@@ -153,9 +283,15 @@ export async function parseChatCompletionResponse(res) {
         // Skip partial/heartbeat SSE lines.
       }
     }
+    if (latestUsage && typeof onUsage === "function") {
+      onUsage(latestUsage);
+    }
     return combined;
   }
   const j = await res.json();
+  if (j?.usage && typeof j.usage === "object" && typeof onUsage === "function") {
+    onUsage(j.usage);
+  }
   return j.choices?.[0]?.message?.content ?? "";
 }
 
@@ -195,6 +331,7 @@ export async function callLlmJson(messages, options = {}) {
     (await discoverModel({ baseUrl: config.baseUrl, headers, fetchImpl }));
 
   let useJsonMode = config.baseUrl.includes("api.deepseek.com");
+  let useStreamUsage = true;
   let lastErr;
   for (let attempt = 0; attempt < 3; attempt++) {
     try {
@@ -204,6 +341,9 @@ export async function callLlmJson(messages, options = {}) {
         stream: true,
         max_tokens: 8000,
       };
+      if (useStreamUsage) {
+        payload.stream_options = { include_usage: true };
+      }
       if (useJsonMode) {
         payload.response_format = { type: "json_object" };
       }
@@ -215,12 +355,22 @@ export async function callLlmJson(messages, options = {}) {
       });
       if (!res.ok) {
         const body = (await res.text()).slice(0, 300);
-        if (res.status === 400 && useJsonMode) {
+        if ((res.status === 400 || res.status === 422) && useStreamUsage && /stream_options|include_usage|unknown|unrecognized|extra/i.test(body)) {
+          useStreamUsage = false;
+        } else if (res.status === 400 && useJsonMode) {
           useJsonMode = false;
         }
         throw new Error(`LLM HTTP ${res.status}: ${body}`);
       }
-      const content = await parseChatCompletionResponse(res);
+      let callUsage = null;
+      const content = await parseChatCompletionResponse(res, (u) => {
+        callUsage = u;
+      });
+      options.usageTracker?.record({
+        model,
+        label: options.label || "llm",
+        usage: callUsage,
+      });
       return extractJsonFromText(content);
     } catch (err) {
       lastErr = err;
@@ -862,6 +1012,22 @@ export function buildRetryPlanPrompt(previousErrors = []) {
   );
 }
 
+export function formatPreviewDbContext(seedState) {
+  const dbs = Array.isArray(seedState?.previewDbs) ? seedState.previewDbs : [];
+  if (!dbs.length) return "";
+  const lines = dbs.slice(0, 12).map((d) => {
+    const mod = String(d.module || "unknown");
+    const genome = d.genome ? ` (${d.genome})` : "";
+    const rel = String(d.path || "");
+    const note = d.note ? ` — ${String(d.note)}` : "";
+    return `- [${mod}${genome}] ${rel}${note}`;
+  });
+  return (
+    "=== seeded mini preview databases (for UI parameter/selector visibility; NOT full GB-scale computation) ===\n" +
+    lines.join("\n")
+  );
+}
+
 export function shouldFailRecording(manifest) {
   if (!manifest || manifest.leak) return true;
   if (Array.isArray(manifest.errors) && manifest.errors.length > 0) return true;
@@ -947,11 +1113,13 @@ export async function recordMain() {
     webp: null,
     poster: null,
     durationSec: 0,
+    tokenUsage: null,
     repaired: [],
     errors: [],
     leak: false,
     skipped: null,
   };
+  const usageTracker = createTokenUsageTracker();
 
   await fs.mkdir(OUT, { recursive: true });
   if (seedState?.pipelineError) {
@@ -1346,6 +1514,7 @@ export async function recordMain() {
 
   // Phase 2 & 3: plan walkthrough scenes + record PR ("after") walkthrough with retry on failure.
   const srcCtx = await extractCodeContext(diff, process.env.SRC_DIR);
+  const previewDbCtx = formatPreviewDbContext(seedState);
   const ask = [
     { role: "system", content: GUIDE },
     {
@@ -1357,6 +1526,7 @@ export async function recordMain() {
         Object.entries(outlines)
           .map(([k, v]) => `=== outline: ${k} ===\n${v}`)
           .join("\n\n") +
+        (previewDbCtx ? `\n\n${previewDbCtx}` : "") +
         (srcCtx ? `\n\n=== changed frontend source ===\n${srcCtx}` : ""),
     },
   ];
@@ -1389,7 +1559,7 @@ export async function recordMain() {
     try {
       plan = process.env.PLAN_FILE
         ? JSON.parse(await fs.readFile(process.env.PLAN_FILE, "utf8"))
-        : await callLlmJson(messages);
+        : await callLlmJson(messages, { usageTracker, label: `plan-attempt-${attempt}` });
     } catch (err) {
       attemptErrors.push(`plan: ${err.message}`);
       plan = null;
@@ -1494,7 +1664,10 @@ export async function recordMain() {
                         currentOutline,
                       }),
                     },
-                  ]);
+                  ], {
+                    usageTracker,
+                    label: `repair-attempt-${attempt}-s${sceneIdx + 1}-r${sceneRepairs}`,
+                  });
                   if (Array.isArray(fix.steps) && fix.steps.length > 0) {
                     steps = mergeRepairedSteps(steps.slice(0, i + 1), steps.slice(i + 1), fix.steps);
                     attemptRepaired.push(errLabel);
@@ -1555,6 +1728,20 @@ export async function recordMain() {
   manifest.errors = finalAttempt.errors;
   manifest.leak = Boolean(finalAttempt.leak);
 
+  const writeRecordingOutputs = async () => {
+    manifest.tokenUsage = usageTracker.summary();
+    await fs.writeFile(path.join(OUT, "manifest.json"), JSON.stringify(manifest, null, 2), "utf8");
+    if (process.env.GITHUB_STEP_SUMMARY) {
+      await fs
+        .appendFile(
+          process.env.GITHUB_STEP_SUMMARY,
+          `### UI Preview Recorder Token Usage\n\n${usageTracker.formatMarkdown()}\n`,
+          "utf8"
+        )
+        .catch(() => {});
+    }
+  };
+
   if (shouldFailRecording(manifest)) {
     await cleanOutArtifacts();
     manifest.comparison = false;
@@ -1564,7 +1751,7 @@ export async function recordMain() {
     manifest.poster = null;
     manifest.durationSec = 0;
     await browser.close();
-    await fs.writeFile(path.join(OUT, "manifest.json"), JSON.stringify(manifest, null, 2), "utf8");
+    await writeRecordingOutputs();
     log("done:", JSON.stringify({ comparison: false, shots: 0, video: null, leak: manifest.leak, errors: manifest.errors.length }));
     throw new Error(`UI preview failed: ${manifest.leak ? "secret leak detected" : manifest.errors.join("; ")}`);
   }
@@ -1648,7 +1835,7 @@ export async function recordMain() {
       manifest.poster = null;
       manifest.durationSec = 0;
       await browser.close();
-      await fs.writeFile(path.join(OUT, "manifest.json"), JSON.stringify(manifest, null, 2), "utf8");
+      await writeRecordingOutputs();
       log("done:", JSON.stringify({ comparison: false, shots: 0, video: null, leak: manifest.leak, errors: manifest.errors.length }));
       throw new Error(`UI preview failed: ${manifest.leak ? "secret leak detected" : manifest.errors.join("; ")}`);
     }
@@ -1756,7 +1943,7 @@ export async function recordMain() {
   }
 
   await browser.close();
-  await fs.writeFile(path.join(OUT, "manifest.json"), JSON.stringify(manifest, null, 2), "utf8");
+  await writeRecordingOutputs();
   log("done:", JSON.stringify({ comparison: manifest.comparison, shots: manifest.scenes.reduce((n, s) => n + s.shots.length, 0), video: manifest.video, leak: manifest.leak, errors: manifest.errors.length }));
 }
 

@@ -1,10 +1,10 @@
 name: Build and Publish Docker Images
 
 # main 推送（仅相关 paths）/ GitHub Release 发布 / 手动触发：
-#   构建 frontend + backend 并推 GHCR。
-# r-engine 依赖 gitignore 的 r-library，本仓库 CI 不构建；在 GPU 本机构建后：
-#   docker tag <local> ghcr.io/weilabcpu/sccloud-r-engine:latest
-#   docker push ghcr.io/weilabcpu/sccloud-r-engine:latest
+#   构建 frontend + backend + r-engine 并推 GHCR。
+# r-engine 采用基于不可变底座 digest 的分层 Dockerfile（r-engine/Dockerfile），
+# 无需宿主机 r-library，可直接由本 workflow 自动构建并发布；
+# 仅在升级 R 主版本或重建预编译基线库时，才在带 r-library 的机器上使用 r-engine/Dockerfile.base。
 #
 # 平台：
 #   - frontend: linux/amd64 only
@@ -12,6 +12,7 @@ name: Build and Publish Docker Images
 #     (qemu: Illegal instruction). GPU deploy targets are amd64; do not re-enable
 #     arm64 for frontend until native ARM runners are used.
 #   - backend: linux/amd64 + linux/arm64（纯 Python 镜像，QEMU 可过）
+#   - r-engine: linux/amd64 only（基于 amd64 预编译生信底座镜像）
 #
 # 镜像标签：
 #   - 日常 main：latest + git 短 SHA
@@ -19,9 +20,9 @@ name: Build and Publish Docker Images
 #     注意：release-please 的 GITHUB_TOKEN 创建的 Release 通常不会触发本 workflow，
 #     发版后需 Actions → 本 workflow → Run workflow，填 version
 #
-# paths：改 README / compose / 文档等不触发；仅 frontend/**、backend/** 或本 workflow 变更才跑。
-# 组件级：只改 frontend 时不重建 backend（反之亦然）；
-# workflow_dispatch / 改本文件 / release 事件则两者都建。
+# paths：改 README / compose / 文档等不触发；仅 frontend/**、backend/**、r-engine/** 或本 workflow 变更才跑。
+# 组件级：只改某一组件时仅重建该组件；
+# workflow_dispatch / 改本文件 / release 事件则三者都建。
 #
 # 阿里云 ACR（可选）：
 #   Variables: ALIYUN_ACR_REGISTRY, ALIYUN_ACR_NAMESPACE
@@ -34,12 +35,13 @@ on:
     paths:
       - "frontend/**"
       - "backend/**"
+      - "r-engine/**"
       - ".github/workflows/docker-publish.yml"
   release:
     types: [published]
   # release-please uses GITHUB_TOKEN; that does NOT chain-trigger other workflows on
   # release/tag. After a Release PR merge, run this manually with version=X.Y.Z
-  # (or set a PAT on release-please later). workflow_dispatch still builds FE+BE.
+  # (or set a PAT on release-please later). workflow_dispatch builds FE+BE+R.
   workflow_dispatch:
     inputs:
       version:
@@ -63,6 +65,7 @@ jobs:
     outputs:
       frontend: ${{ steps.result.outputs.frontend }}
       backend: ${{ steps.result.outputs.backend }}
+      r_engine: ${{ steps.result.outputs.r_engine }}
       workflow: ${{ steps.result.outputs.workflow }}
       version: ${{ steps.result.outputs.version }}
     steps:
@@ -80,6 +83,8 @@ jobs:
               - 'frontend/**'
             backend:
               - 'backend/**'
+            r_engine:
+              - 'r-engine/**'
             workflow:
               - '.github/workflows/docker-publish.yml'
 
@@ -87,14 +92,16 @@ jobs:
         id: result
         run: |
           set -e
-          # 发版 / 手动：两边都建
+          # 发版 / 手动：三者都建
           if [ "${{ github.event_name }}" = "workflow_dispatch" ] || [ "${{ github.event_name }}" = "release" ]; then
             echo "frontend=true" >> "$GITHUB_OUTPUT"
             echo "backend=true" >> "$GITHUB_OUTPUT"
+            echo "r_engine=true" >> "$GITHUB_OUTPUT"
             echo "workflow=true" >> "$GITHUB_OUTPUT"
           else
             echo "frontend=${{ steps.filter.outputs.frontend }}" >> "$GITHUB_OUTPUT"
             echo "backend=${{ steps.filter.outputs.backend }}" >> "$GITHUB_OUTPUT"
+            echo "r_engine=${{ steps.filter.outputs.r_engine }}" >> "$GITHUB_OUTPUT"
             echo "workflow=${{ steps.filter.outputs.workflow }}" >> "$GITHUB_OUTPUT"
           fi
 
@@ -116,6 +123,7 @@ jobs:
       always() && !cancelled() && (
         needs.changes.outputs.frontend == 'true' ||
         needs.changes.outputs.backend == 'true' ||
+        needs.changes.outputs.r_engine == 'true' ||
         needs.changes.outputs.workflow == 'true'
       )
     runs-on: ubuntu-latest
@@ -132,11 +140,19 @@ jobs:
             platforms: linux/amd64
             build-args: |
               BACKEND_URL=http://backend:8000
+            use_gha_cache: true
           - component: backend
             context: ./backend
             image: sccloud-backend
             platforms: linux/amd64,linux/arm64
             build-args: ""
+            use_gha_cache: true
+          - component: r-engine
+            context: ./r-engine
+            image: sccloud-r-engine
+            platforms: linux/amd64
+            build-args: ""
+            use_gha_cache: false
     steps:
       - name: Decide whether to build
         id: skip
@@ -156,15 +172,23 @@ jobs:
             echo "run=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
+          if [ "$comp" = "r-engine" ] && [ "${{ needs.changes.outputs.r_engine }}" = "true" ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           echo "run=false" >> "$GITHUB_OUTPUT"
           echo "Skip $comp (no relevant path changes)"
+
+      - name: Free unused runner SDK disk space for r-engine
+        if: steps.skip.outputs.run == 'true' && matrix.component == 'r-engine'
+        run: sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android
 
       - name: Checkout
         if: steps.skip.outputs.run == 'true'
         uses: actions/checkout@v4
 
       - name: Set up QEMU
-        # Only needed for multi-arch (backend). Frontend is amd64-native on ubuntu-latest.
+        # Only needed for multi-arch (backend). Frontend and r-engine are amd64-native on ubuntu-latest.
         if: steps.skip.outputs.run == 'true' && contains(matrix.platforms, 'arm64')
         uses: docker/setup-qemu-action@v3
 
@@ -231,8 +255,8 @@ jobs:
           tags: ${{ steps.tags.outputs.list }}
           labels: |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
-          cache-from: type=gha,scope=${{ matrix.component }}
-          cache-to: type=gha,mode=max,scope=${{ matrix.component }}
+          cache-from: ${{ matrix.use_gha_cache && format('type=gha,scope={0}', matrix.component) || '' }}
+          cache-to: ${{ matrix.use_gha_cache && format('type=gha,mode=max,scope={0}', matrix.component) || '' }}
           provenance: false
 
       - name: Mirror to Aliyun ACR

@@ -34,6 +34,23 @@ stopifnot(
   identical(sort(unlist(oversplit, use.names = FALSE)), genes[1:3])
 )
 
+# cisTarget v9 databases may live in dbDir/old and use the legacy *.mc9nr.feather
+# naming (without ".genes_vs_motifs.rankings").
+db_root <- tempfile("scenic-dbs-")
+dir.create(file.path(db_root, "old"), recursive = TRUE)
+writeLines("", file.path(db_root, "hg19-500bp-upstream-7species.mc9nr.feather"))
+writeLines("", file.path(db_root, "old", "hg38__refseq-r80__10kb_up_and_down_tss.mc9nr.feather"))
+found_old <- find_scenic_dbs(db_root, "hg38")
+stopifnot(
+  identical(found_old$dbDir, file.path(db_root, "old")),
+  identical(found_old$dbs, "hg38__refseq-r80__10kb_up_and_down_tss.mc9nr.feather")
+)
+writeLines("", file.path(db_root, "hg38-root.mc9nr.feather"))
+found_root <- find_scenic_dbs(db_root, "hg38")
+stopifnot(identical(found_root$dbDir, db_root),
+          identical(found_root$dbs, "hg38-root.mc9nr.feather"))
+unlink(db_root, recursive = TRUE)
+
 set.seed(123)
 rankings <- AUCell::AUCell_buildRankings(logcounts, plotStats = FALSE,
                                        splitByBlocks = FALSE, verbose = FALSE)

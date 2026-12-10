@@ -117,6 +117,7 @@ upsert_env WORKER_MEM_CAP_GB 6
 FRONTEND_CHANGED=0
 BACKEND_CHANGED=0
 NGINX_CHANGED=0
+R_IMAGE_CHANGED=0
 if [ -n "$DIFF_FILE" ] && [ -s "$DIFF_FILE" ]; then
   if grep -qE '^(\+\+\+|---) [ab]/frontend/' "$DIFF_FILE"; then
     FRONTEND_CHANGED=1
@@ -127,6 +128,18 @@ if [ -n "$DIFF_FILE" ] && [ -s "$DIFF_FILE" ]; then
   if grep -qE '^(\+\+\+|---) [ab]/nginx/' "$DIFF_FILE"; then
     NGINX_CHANGED=1
   fi
+  if grep -qE '^(\+\+\+|---) [ab]/r-engine/(Dockerfile|extra_packages\.R|reap\.c)$' "$DIFF_FILE"; then
+    R_IMAGE_CHANGED=1
+  fi
+fi
+
+BUILD_PR_R_IMAGE=0
+if [ "$R_IMAGE_CHANGED" = "1" ] && [ -f "$WORK_DIR/r-engine/Dockerfile" ]; then
+  if grep -qE '^[[:space:]]*COPY[[:space:]].*r-library' "$WORK_DIR/r-engine/Dockerfile"; then
+    echo "• Notice: PR r-engine/Dockerfile still requires local r-library/; falling back to published r-engine image."
+  else
+    BUILD_PR_R_IMAGE=1
+  fi
 fi
 
 START_BEFORE_STACK=0
@@ -136,8 +149,18 @@ if [ -n "$BASE_SRC_DIR" ] && [ -d "$BASE_SRC_DIR/frontend" ] && [ -f "$BASE_SRC_
   fi
 fi
 
-echo "• Preparing container images (frontend_changed=${FRONTEND_CHANGED}, backend_changed=${BACKEND_CHANGED}, nginx_changed=${NGINX_CHANGED}, before_stack=${START_BEFORE_STACK}) ..."
-COMPOSE_PROJECT_NAME="$PREVIEW_PROJECT" docker compose --env-file .env pull web db redis r-engine r-engine-worker
+echo "• Preparing container images (frontend_changed=${FRONTEND_CHANGED}, backend_changed=${BACKEND_CHANGED}, nginx_changed=${NGINX_CHANGED}, r_image_build=${BUILD_PR_R_IMAGE}, before_stack=${START_BEFORE_STACK}) ..."
+if [ "$BUILD_PR_R_IMAGE" = "1" ]; then
+  COMPOSE_PROJECT_NAME="$PREVIEW_PROJECT" docker compose --env-file .env pull web db redis
+  echo "• Building PR layered r-engine image (sccloud-pr-r-engine:local) ..."
+  docker build --network=host -t sccloud-pr-r-engine:local ./r-engine
+  upsert_env R_ENGINE_IMAGE sccloud-pr-r-engine:local
+  ACTIVE_R_IMAGE="sccloud-pr-r-engine:local"
+else
+  COMPOSE_PROJECT_NAME="$PREVIEW_PROJECT" docker compose --env-file .env pull web db redis r-engine r-engine-worker
+  ACTIVE_R_IMAGE=$(awk -F= '/^R_ENGINE_IMAGE=/{sub(/^[^=]*=/, ""); print; exit}' .env 2>/dev/null || true)
+  ACTIVE_R_IMAGE="${ACTIVE_R_IMAGE:-ghcr.io/weilabcpu/sccloud-r-engine:latest}"
+fi
 
 BASE_FRONTEND_IMAGE="ghcr.io/weilabcpu/sccloud-frontend:latest"
 if [ "$FRONTEND_CHANGED" = "1" ]; then
@@ -159,6 +182,40 @@ if [ "$BACKEND_CHANGED" = "1" ]; then
   upsert_env BACKEND_IMAGE sccloud-pr-backend:local
 else
   COMPOSE_PROJECT_NAME="$PREVIEW_PROJECT" docker compose --env-file .env pull backend
+fi
+
+# Seed synthetic mini preview databases inside a network-isolated, unprivileged
+# r-engine container before booting the stack (PR may provide tests/r/seed_preview_dbs.R
+# to override the default fixture generator).
+PREVIEW_DB_SCRIPT=""
+if [ -f "$WORK_DIR/tests/r/seed_preview_dbs.R" ]; then
+  PREVIEW_DB_SCRIPT="$WORK_DIR/tests/r/seed_preview_dbs.R"
+elif [ -f "$HARNESS_DIR/seed_preview_dbs.R" ]; then
+  PREVIEW_DB_SCRIPT="$HARNESS_DIR/seed_preview_dbs.R"
+fi
+if [ -n "$PREVIEW_DB_SCRIPT" ] && [ -d "$WORK_DIR/r-engine/data" ]; then
+  echo "• Seeding mini preview databases via ${PREVIEW_DB_SCRIPT} (network=none, non-root) ..."
+  mkdir -p "$WORK_DIR/r-engine/data/cistarget"
+  chmod a+rwx "$WORK_DIR/r-engine/data" "$WORK_DIR/r-engine/data/cistarget" 2>/dev/null || true
+  docker run --rm \
+    --network=none \
+    --cap-drop=ALL \
+    --security-opt no-new-privileges:true \
+    --pids-limit=256 \
+    --memory=1g \
+    -v "$WORK_DIR/r-engine/data:/preview-data:rw" \
+    -v "$PREVIEW_DB_SCRIPT:/seed_preview_dbs.R:ro" \
+    -e OMP_NUM_THREADS=2 \
+    -e OPENBLAS_NUM_THREADS=2 \
+    -e PREVIEW_DATA_DIR=/preview-data \
+    -e PREVIEW_MANIFEST_OUT=/preview-data/.preview-dbs.json \
+    --entrypoint Rscript \
+    "$ACTIVE_R_IMAGE" \
+    /seed_preview_dbs.R
+  if [ -f "$WORK_DIR/r-engine/data/.preview-dbs.json" ]; then
+    mv "$WORK_DIR/r-engine/data/.preview-dbs.json" "$WORK_DIR/preview-dbs.json"
+  fi
+  chmod -R a+rX,go-w "$WORK_DIR/r-engine/data" 2>/dev/null || true
 fi
 
 echo "• Starting 7-container scCloud preview stack on ${BASE_URL} (project=${PREVIEW_PROJECT}) ..."

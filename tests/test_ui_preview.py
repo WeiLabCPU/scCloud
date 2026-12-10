@@ -141,10 +141,16 @@ class UiPreviewNodeHelpersTest(unittest.TestCase):
     def test_publish_helpers_detect_and_xss_escape(self) -> None:
         script = f"""
 import assert from "node:assert/strict";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import {{
   BEGIN_MARKER,
   END_MARKER,
   buildGitAuthEnv,
+  detectCmd,
+  extractReferencedPreviewShas,
+  formatTokenUsageSummaryMd,
   isPreviewableFile,
   replacePreviewBlock,
   renderPlayerHtml,
@@ -153,7 +159,8 @@ import {{
 
 assert.equal(isPreviewableFile("frontend/src/app/dashboard/analysis/page.tsx"), true);
 assert.equal(isPreviewableFile("nginx/nginx.bridge.conf"), true);
-assert.equal(isPreviewableFile(".github/ui-preview/record.mjs"), true);
+assert.equal(isPreviewableFile(".github/ui-preview/record.mjs"), false);
+assert.equal(isPreviewableFile(".github/workflows/ui-preview.yml"), false);
 assert.equal(isPreviewableFile("frontend/src/app/lib/foo.test.ts"), false);
 assert.equal(isPreviewableFile("docs/code-standards.md"), false);
 assert.equal(isPreviewableFile("backend/app/main.py"), false);
@@ -308,12 +315,399 @@ assert.equal(gitEnv.GIT_CONFIG_COUNT, "1");
 assert.equal(gitEnv.GIT_CONFIG_KEY_0, "http.https://github.com/.extraheader");
 assert.ok(gitEnv.GIT_CONFIG_VALUE_0.startsWith("AUTHORIZATION: basic "));
 assert.ok(!gitEnv.GIT_CONFIG_VALUE_0.includes("ghs_secret_tok"));
+
+const usageMd = formatTokenUsageSummaryMd({{
+  calls: 2,
+  reported_calls: 2,
+  prompt_tokens: 1200,
+  cached_tokens: 300,
+  completion_tokens: 150,
+  reasoning_tokens: 40,
+  total_tokens: 1350,
+  turns: [
+    {{ label: "plan-attempt-1", model: "gpt-6-luna", prompt_tokens: 1000, cached_tokens: 200, completion_tokens: 120, reasoning_tokens: 30, total_tokens: 1120, has_usage: true }},
+    {{ label: "repair-attempt-1", model: "gpt-6-luna", prompt_tokens: 200, cached_tokens: 100, completion_tokens: 30, reasoning_tokens: 10, total_tokens: 230, has_usage: true }},
+  ],
+}});
+assert.ok(usageMd.includes("| Calls | Input (Prompt) |"));
+assert.ok(usageMd.includes("1,200"));
+assert.ok(usageMd.includes("1,350"));
+assert.ok(usageMd.includes("plan-attempt-1"));
+assert.equal(formatTokenUsageSummaryMd(null), "");
+const refs112 = extractReferencedPreviewShas(mdPages, 112);
+assert.deepEqual([...refs112], ["abcdef1"]);
+const refsOther = extractReferencedPreviewShas("other pr-99/1234567/poster.png", 112);
+assert.equal(refsOther.size, 0);
+
+const tmpDetectDir = await fs.mkdtemp(path.join(os.tmpdir(), "ui-preview-detect-"));
+try {{
+  let mockPr = {{
+    number: 151,
+    state: "open",
+    title: "chore: tweak ui-preview harness",
+    body: "original body",
+    labels: [],
+    head: {{ sha: "1234567890abcdef" }},
+  }};
+  let mockFiles = [".github/ui-preview/record.mjs", ".github/workflows/ui-preview.yml"];
+  const patchCalls = [];
+  const rawCalls = [];
+  const mockApi = async (_repo, _token, apiPath, init = {{}}) => {{
+    if (apiPath === "/repos/WeiLabCPU/scCloud/pulls/151" && (init.method || "GET") === "GET") {{
+      return mockPr;
+    }}
+    if (apiPath.startsWith("/repos/WeiLabCPU/scCloud/pulls/151/files")) {{
+      return mockFiles.map((filename) => ({{ filename }}));
+    }}
+    if (apiPath === "/repos/WeiLabCPU/scCloud/pulls/151" && init.method === "PATCH") {{
+      const payload = JSON.parse(init.body);
+      patchCalls.push(payload);
+      mockPr = {{ ...mockPr, body: payload.body }};
+      return mockPr;
+    }}
+    throw new Error(`unexpected detect api call: ${{init.method || "GET"}} ${{apiPath}}`);
+  }};
+  const mockRaw = async (_repo, _token, apiPath) => {{
+    rawCalls.push(apiPath);
+    return "diff --git a/x b/x\\n";
+  }};
+
+  const out1 = path.join(tmpDetectDir, "out-skip");
+  const ghOut1 = path.join(tmpDetectDir, "gh-out-1.txt");
+  const res1 = await detectCmd({{
+    env: {{
+      REPO: "WeiLabCPU/scCloud",
+      GH_TOKEN: "tok",
+      PR_NUMBER: "151",
+      EVENT_NAME: "pull_request_target",
+      EVENT_ACTION: "opened",
+      OUT_DIR: out1,
+      GITHUB_OUTPUT: ghOut1,
+    }},
+    ghApiImpl: mockApi,
+    ghRawImpl: mockRaw,
+  }});
+  assert.equal(res1.run, false);
+  assert.equal(rawCalls.length, 0);
+  assert.equal(patchCalls.length, 0);
+  assert.ok((await fs.readFile(ghOut1, "utf8")).includes("run=false\\n"));
+
+  mockPr = {{ ...mockPr, labels: [{{ name: "ui-preview" }}] }};
+  const out2 = path.join(tmpDetectDir, "out-labeled");
+  const ghOut2 = path.join(tmpDetectDir, "gh-out-2.txt");
+  const res2 = await detectCmd({{
+    env: {{
+      REPO: "WeiLabCPU/scCloud",
+      GH_TOKEN: "tok",
+      PR_NUMBER: "151",
+      EVENT_NAME: "pull_request_target",
+      EVENT_ACTION: "labeled",
+      EVENT_LABEL: "ui-preview",
+      OUT_DIR: out2,
+      GITHUB_OUTPUT: ghOut2,
+    }},
+    ghApiImpl: mockApi,
+    ghRawImpl: mockRaw,
+  }});
+  assert.equal(res2.run, true);
+  assert.equal(rawCalls.length, 1);
+  assert.equal(patchCalls.length, 1);
+  assert.ok((await fs.readFile(ghOut2, "utf8")).includes("run=true\\n"));
+  assert.ok((await fs.readFile(path.join(out2, "pr.diff"), "utf8")).includes("diff --git"));
+
+  mockPr = {{ ...mockPr, labels: [], body: "frontend body" }};
+  mockFiles = ["frontend/src/app/page.tsx"];
+  const out3 = path.join(tmpDetectDir, "out-frontend");
+  const ghOut3 = path.join(tmpDetectDir, "gh-out-3.txt");
+  const res3 = await detectCmd({{
+    env: {{
+      REPO: "WeiLabCPU/scCloud",
+      GH_TOKEN: "tok",
+      PR_NUMBER: "151",
+      EVENT_NAME: "pull_request_target",
+      EVENT_ACTION: "opened",
+      OUT_DIR: out3,
+      GITHUB_OUTPUT: ghOut3,
+    }},
+    ghApiImpl: mockApi,
+    ghRawImpl: mockRaw,
+  }});
+  assert.equal(res3.run, true);
+  assert.ok((await fs.readFile(ghOut3, "utf8")).includes("run=true\\n"));
+}} finally {{
+  await fs.rm(tmpDetectDir, {{ recursive: true, force: true }});
+}}
 console.log("OK");
 """
         proc = _run_node(script)
-        self.assertEqual(proc.stdout.strip(), "OK")
+        self.assertTrue(proc.stdout.strip().splitlines()[-1] == "OK")
         publish_src = PUBLISH_MJS.read_text(encoding="utf-8")
         self.assertNotIn("https://x-access-token:", publish_src)
+
+    def test_push_media_orphan_retains_merged_prs_and_prunes_unmerged(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ui-preview-orphan-") as tmp:
+            root = Path(tmp)
+            bare_repo = root / "bare.git"
+            subprocess.run(["git", "init", "--bare", str(bare_repo)], check=True, capture_output=True)
+            media_dir = root / "media"
+            media_dir.mkdir(parents=True)
+            (media_dir / "manifest.json").write_text(
+                json.dumps(
+                    {
+                        "summary": "ok",
+                        "video": "preview.mp4",
+                        "poster": "poster.png",
+                        "scenes": [{"title": "S", "shots": [{"file": "01.png", "caption": "cap"}]}],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            for name in ("poster.png", "01.png", "preview.mp4"):
+                (media_dir / name).write_bytes(b"fake-media-bytes")
+
+            script = f"""
+import assert from "node:assert/strict";
+import {{ execFileSync }} from "node:child_process";
+import {{ pushMediaOrphan }} from {json.dumps(PUBLISH_MJS.resolve().as_uri())};
+
+const bareRepo = {json.dumps(str(bare_repo))};
+const inDir = {json.dumps(str(media_dir))};
+const prState = new Map([
+  [130, {{ number: 130, state: "open", merged_at: null, body: "" }}],
+  [141, {{ number: 141, state: "open", merged_at: null, body: "" }}],
+  [142, {{ number: 142, state: "open", merged_at: null, body: "" }}],
+]);
+const forbidQueries = new Set();
+let throwTransient146 = false;
+
+const mockGhApi = async (_repo, _token, apiPath) => {{
+  if (apiPath.startsWith("/repos/") && apiPath.includes("/pulls?state=open")) {{
+    if (apiPath.includes("page=2")) return [];
+    return [...prState.values()].filter((p) => p.state === "open");
+  }}
+  const m = /\\/pulls\\/(\\d+)$/.exec(apiPath);
+  if (m) {{
+    const num = Number(m[1]);
+    if (forbidQueries.has(num)) {{
+      throw new Error(`unexpected duplicate query for cached PR #${{num}}`);
+    }}
+    if (num === 146 && throwTransient146) {{
+      throw new Error("GET /pulls/146: 500 internal error");
+    }}
+    return prState.get(num) || null;
+  }}
+  throw new Error(`unexpected api call: ${{apiPath}}`);
+}};
+
+const lsTree = () =>
+  execFileSync("git", ["--git-dir", bareRepo, "ls-tree", "-r", "--name-only", "ui-previews"], {{
+    encoding: "utf8",
+  }})
+    .trim()
+    .split(/\\r?\\n/)
+    .filter(Boolean);
+
+// Phase 1: publish initial open PRs #130, #141, #142
+for (const [num, sha] of [
+  [130, "aaa1111000"],
+  [141, "c043aed000"],
+  [142, "deadbee000"],
+]) {{
+  await pushMediaOrphan({{
+    repo: "WeiLabCPU/scCloud",
+    token: "",
+    pr: num,
+    sha,
+    inDir,
+    remoteUrl: bareRepo,
+    ghApiImpl: mockGhApi,
+    maxMergedPrs: 2,
+  }});
+}}
+
+// Phase 2: merge #130 & #141, close #142 unmerged, push 3 commits on open #146
+prState.set(130, {{
+  number: 130,
+  state: "closed",
+  merged_at: "2026-12-01T00:00:00Z",
+  body: "![](https://github.com/WeiLabCPU/scCloud/blob/ui-previews/pr-130/aaa1111/poster.png?raw=true)",
+}});
+prState.set(141, {{
+  number: 141,
+  state: "closed",
+  merged_at: "2026-12-03T10:37:45Z",
+  body: "![](https://github.com/WeiLabCPU/scCloud/blob/ui-previews/pr-141/c043aed/poster.png?raw=true)",
+}});
+prState.set(142, {{ number: 142, state: "closed", merged_at: null, body: "" }});
+
+prState.set(146, {{ number: 146, state: "open", merged_at: null, body: "" }});
+await pushMediaOrphan({{
+  repo: "WeiLabCPU/scCloud",
+  token: "",
+  pr: 146,
+  sha: "b1d3641000",
+  inDir,
+  currentPrBody: "",
+  remoteUrl: bareRepo,
+  ghApiImpl: mockGhApi,
+  maxMergedPrs: 2,
+}});
+await pushMediaOrphan({{
+  repo: "WeiLabCPU/scCloud",
+  token: "",
+  pr: 146,
+  sha: "e8e66f4000",
+  inDir,
+  currentPrBody: "pr-146/b1d3641/poster.png",
+  remoteUrl: bareRepo,
+  ghApiImpl: mockGhApi,
+  maxMergedPrs: 2,
+}});
+await pushMediaOrphan({{
+  repo: "WeiLabCPU/scCloud",
+  token: "",
+  pr: 146,
+  sha: "f999999000",
+  inDir,
+  currentPrBody: "pr-146/e8e66f4/poster.png",
+  remoteUrl: bareRepo,
+  ghApiImpl: mockGhApi,
+  maxMergedPrs: 2,
+}});
+
+const treeMid = new Set(lsTree());
+assert.ok(treeMid.has("pr-141/c043aed/poster.png"));
+assert.ok(treeMid.has("pr-141/.merged"));
+assert.ok(treeMid.has("pr-130/aaa1111/poster.png"));
+assert.ok(treeMid.has("pr-130/.merged"));
+assert.ok(![...treeMid].some((f) => f.startsWith("pr-142/")));
+assert.ok(![...treeMid].some((f) => f.startsWith("pr-146/b1d3641/")));
+assert.ok(treeMid.has("pr-146/e8e66f4/poster.png"));
+assert.ok(treeMid.has("pr-146/f999999/poster.png"));
+
+// Phase 3: simulate transient 500 on /pulls/146; fail fast instead of deleting closed PRs
+prState.set(146, {{
+  number: 146,
+  state: "closed",
+  merged_at: "2026-12-04T00:00:00Z",
+  body: "![](https://github.com/WeiLabCPU/scCloud/blob/ui-previews/pr-146/f999999/poster.png?raw=true)",
+}});
+prState.set(148, {{ number: 148, state: "open", merged_at: null, body: "" }});
+throwTransient146 = true;
+await assert.rejects(
+  pushMediaOrphan({{
+    repo: "WeiLabCPU/scCloud",
+    token: "",
+    pr: 148,
+    sha: "1480000000",
+    inDir,
+    remoteUrl: bareRepo,
+    ghApiImpl: mockGhApi,
+    maxMergedPrs: 2,
+  }}),
+  /500 internal error/
+);
+throwTransient146 = false;
+assert.ok(lsTree().includes("pr-146/f999999/poster.png"));
+
+// Phase 4: merge #146, forbid re-querying #130/#141 (.merged cache + cap), publish open #148
+forbidQueries.add(130);
+forbidQueries.add(141);
+await pushMediaOrphan({{
+  repo: "WeiLabCPU/scCloud",
+  token: "",
+  pr: 148,
+  sha: "1480000000",
+  inDir,
+  remoteUrl: bareRepo,
+  ghApiImpl: mockGhApi,
+  maxMergedPrs: 2,
+}});
+
+const treeEnd = new Set(lsTree());
+assert.ok(treeEnd.has("pr-146/f999999/poster.png"));
+assert.ok(treeEnd.has("pr-146/.merged"));
+assert.ok(![...treeEnd].some((f) => f.startsWith("pr-146/e8e66f4/")));
+assert.ok(treeEnd.has("pr-141/c043aed/poster.png"));
+assert.ok(![...treeEnd].some((f) => f.startsWith("pr-130/")));
+assert.ok(treeEnd.has("pr-148/1480000/poster.png"));
+
+// Phase 5: merged PR with zero referenced preview URLs removes stale dir & spares quota
+prState.set(147, {{ number: 147, state: "open", merged_at: null, body: "" }});
+await pushMediaOrphan({{
+  repo: "WeiLabCPU/scCloud",
+  token: "",
+  pr: 147,
+  sha: "1470000000",
+  inDir,
+  remoteUrl: bareRepo,
+  ghApiImpl: mockGhApi,
+  maxMergedPrs: 2,
+}});
+prState.set(147, {{ number: 147, state: "closed", merged_at: "2026-12-04T01:00:00Z", body: "preview removed" }});
+prState.set(149, {{ number: 149, state: "open", merged_at: null, body: "" }});
+forbidQueries.add(146);
+await pushMediaOrphan({{
+  repo: "WeiLabCPU/scCloud",
+  token: "",
+  pr: 149,
+  sha: "1490000000",
+  inDir,
+  remoteUrl: bareRepo,
+  ghApiImpl: mockGhApi,
+  maxMergedPrs: 2,
+}});
+const treeAfterEmptyMerged = new Set(lsTree());
+assert.ok(![...treeAfterEmptyMerged].some((f) => f.startsWith("pr-147/")));
+assert.ok(treeAfterEmptyMerged.has("pr-146/f999999/poster.png"));
+assert.ok(treeAfterEmptyMerged.has("pr-141/c043aed/poster.png"));
+assert.ok(treeAfterEmptyMerged.has("pr-149/1490000/poster.png"));
+
+// Phase 6: out-of-order merge timestamps rank by merged_at, not PR number (#96 < #141 but merged newer)
+prState.set(96, {{ number: 96, state: "open", merged_at: null, body: "" }});
+await pushMediaOrphan({{
+  repo: "WeiLabCPU/scCloud",
+  token: "",
+  pr: 96,
+  sha: "0960000000",
+  inDir,
+  remoteUrl: bareRepo,
+  ghApiImpl: mockGhApi,
+  maxMergedPrs: 2,
+}});
+prState.set(96, {{
+  number: 96,
+  state: "closed",
+  merged_at: "2026-12-05T00:00:00Z",
+  body: "![](https://github.com/WeiLabCPU/scCloud/blob/ui-previews/pr-96/0960000/poster.png?raw=true)",
+}});
+prState.set(149, {{ number: 149, state: "closed", merged_at: null, body: "" }});
+prState.set(150, {{ number: 150, state: "open", merged_at: null, body: "" }});
+await pushMediaOrphan({{
+  repo: "WeiLabCPU/scCloud",
+  token: "",
+  pr: 150,
+  sha: "1500000000",
+  inDir,
+  remoteUrl: bareRepo,
+  ghApiImpl: mockGhApi,
+  maxMergedPrs: 2,
+}});
+const treeOutOfOrder = new Set(lsTree());
+assert.ok(treeOutOfOrder.has("pr-96/0960000/poster.png"));
+assert.ok(treeOutOfOrder.has("pr-96/.merged"));
+assert.equal(
+  JSON.parse(execFileSync("git", ["--git-dir", bareRepo, "show", "ui-previews:pr-96/.merged"], {{ encoding: "utf8" }})).merged_at,
+  "2026-12-05T00:00:00Z"
+);
+assert.ok(treeOutOfOrder.has("pr-146/f999999/poster.png"));
+assert.ok(![...treeOutOfOrder].some((f) => f.startsWith("pr-141/")));
+assert.ok(![...treeOutOfOrder].some((f) => f.startsWith("pr-149/")));
+assert.ok(treeOutOfOrder.has("pr-150/1500000/poster.png"));
+console.log("OK");
+"""
+            proc = _run_node(script)
+            self.assertEqual(proc.stdout.strip(), "OK")
 
     def test_seed_default_params_and_group_selection(self) -> None:
         script = f"""
@@ -353,6 +747,12 @@ console.log("OK");
                 length = int(self.headers.get("Content-Length", "0"))
                 body = json.loads(self.rfile.read(length).decode("utf-8"))
                 captured.append({"method": "POST", "path": self.path, "headers": dict(self.headers), "body": body})
+                if self.path.startswith("/strict/") and "stream_options" in body:
+                    self.send_response(400)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(b'{"error":{"message":"Unknown parameter: stream_options"}}')
+                    return
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
                 self.end_headers()
@@ -360,6 +760,7 @@ console.log("OK");
                     'data: {"choices":[{"delta":{"reasoning_content":"thinking..."}}]}\n\n',
                     'data: {"choices":[{"delta":{"content":"```json\\n{\\"ui_change\\":true,"}}]}\n\n',
                     'data: {"choices":[{"delta":{"content":"\\"summary\\":\\"验证完成\\",\\"scenes\\":[]}\\n```"}}]}\n\n',
+                    'data: {"choices":[],"usage":{"prompt_tokens":320,"completion_tokens":45,"total_tokens":365,"prompt_tokens_details":{"cached_tokens":80},"completion_tokens_details":{"reasoning_tokens":15}}}\n\n',
                     "data: [DONE]\n\n",
                 ]
                 for chunk in chunks:
@@ -373,6 +774,7 @@ console.log("OK");
         thread.start()
         try:
             base_url = f"http://127.0.0.1:{server.server_port}/zen/go/v1"
+            strict_base_url = f"http://127.0.0.1:{server.server_port}/strict"
             secret = "sk-test-secret-9876543210-zyx"
             b64_secret = base64.b64encode(secret.encode("utf-8")).decode("utf-8")
             script = f"""
@@ -380,6 +782,8 @@ import assert from "node:assert/strict";
 import {{
   callLlmJson,
   buildSecretNeedles,
+  createTokenUsageTracker,
+  formatTokenUsageMarkdown,
   isAllowedBrowserUrl,
   scanTextForSecrets,
   resolveLlmConfig,
@@ -395,9 +799,48 @@ assert.equal(isAllowedBrowserUrl("https://fonts.googleapis.com/css2"), false);
 const cfg = resolveLlmConfig({{ LLM_API_KEY: {json.dumps(secret)}, LLM_BASE_URL: {json.dumps(base_url)} }});
 assert.equal(cfg.baseUrl, {json.dumps(base_url)});
 
-const result = await callLlmJson([{{ role: "user", content: "plan" }}], {{ config: cfg, sessionId: "sess-uuid-001" }});
+const usageTracker = createTokenUsageTracker();
+const result = await callLlmJson([{{ role: "user", content: "plan" }}], {{
+  config: cfg,
+  sessionId: "sess-uuid-001",
+  usageTracker,
+  label: "plan-attempt-1",
+}});
 assert.equal(result.ui_change, true);
 assert.equal(result.summary, "验证完成");
+
+const snap1 = usageTracker.summary();
+assert.equal(snap1.calls, 1);
+assert.equal(snap1.reported_calls, 1);
+assert.equal(snap1.prompt_tokens, 320);
+assert.equal(snap1.cached_tokens, 80);
+assert.equal(snap1.completion_tokens, 45);
+assert.equal(snap1.reasoning_tokens, 15);
+assert.equal(snap1.total_tokens, 365);
+
+const strictCfg = resolveLlmConfig({{ LLM_API_KEY: {json.dumps(secret)}, LLM_BASE_URL: {json.dumps(strict_base_url)} }});
+const strictRes = await callLlmJson([{{ role: "user", content: "repair" }}], {{
+  config: strictCfg,
+  sessionId: "sess-uuid-001",
+  usageTracker,
+  label: "repair-attempt-1",
+}});
+assert.equal(strictRes.ui_change, true);
+
+const snap2 = usageTracker.summary();
+assert.equal(snap2.calls, 2);
+assert.equal(snap2.reported_calls, 2);
+assert.equal(snap2.prompt_tokens, 640);
+assert.equal(snap2.cached_tokens, 160);
+assert.equal(snap2.completion_tokens, 90);
+assert.equal(snap2.reasoning_tokens, 30);
+assert.equal(snap2.total_tokens, 730);
+const renderedUsageMd = formatTokenUsageMarkdown(snap2);
+assert.ok(renderedUsageMd.includes("Per-call breakdown (2)"));
+assert.ok(renderedUsageMd.includes("plan-attempt-1"));
+assert.ok(renderedUsageMd.includes("repair-attempt-1"));
+assert.ok(renderedUsageMd.includes("640"));
+assert.ok(renderedUsageMd.includes("730"));
 
 const needles = buildSecretNeedles({{
   secretsEnv: JSON.stringify({{ LLM_API_KEY: {json.dumps(secret)}, SHORT: "abc" }}),
@@ -411,13 +854,22 @@ assert.ok(scanTextForSecrets("leaked jwt: eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9",
 console.log("OK");
 """
             proc = _run_node(script)
-            self.assertEqual(proc.stdout.strip(), "OK")
+            stdout_lines = proc.stdout.strip().splitlines()
+            self.assertEqual(stdout_lines[-1], "OK")
+            self.assertIn(
+                "[ui-preview:record] llm-usage label=plan-attempt-1 model=gpt-6-luna prompt=320 cached=80 completion=45 reasoning=15 total=365",
+                proc.stdout,
+            )
+            self.assertIn(
+                "[ui-preview:record] llm-usage label=repair-attempt-1 model=gpt-6-luna prompt=320 cached=80 completion=45 reasoning=15 total=365",
+                proc.stdout,
+            )
         finally:
             server.shutdown()
             server.server_close()
 
         posts = [c for c in captured if c["method"] == "POST"]
-        self.assertEqual(len(posts), 1)
+        self.assertEqual(len(posts), 3)
         post = posts[0]
         lower_headers = {k.lower(): v for k, v in post["headers"].items()}
         self.assertEqual(lower_headers.get("x-opencode-session"), "sess-uuid-001")
@@ -425,7 +877,12 @@ console.log("OK");
         self.assertEqual(lower_headers.get("authorization"), "Bearer sk-test-secret-9876543210-zyx")
         self.assertEqual(post["body"].get("model"), "gpt-6-luna")
         self.assertIs(post["body"].get("stream"), True)
+        self.assertEqual(post["body"].get("stream_options"), {"include_usage": True})
         self.assertNotIn("temperature", post["body"])
+        self.assertEqual(posts[1]["path"], "/strict/chat/completions")
+        self.assertEqual(posts[1]["body"].get("stream_options"), {"include_usage": True})
+        self.assertEqual(posts[2]["path"], "/strict/chat/completions")
+        self.assertNotIn("stream_options", posts[2]["body"])
 
     def test_extract_code_context_hunks_and_component_imports(self) -> None:
         with tempfile.TemporaryDirectory(prefix="ui-preview-ctx-") as tmp:
@@ -1344,6 +1801,55 @@ console.log("OK");
         proc = _run_node(script)
         self.assertEqual(proc.stdout.strip(), "OK")
 
+    def test_preview_db_manifest_reader_and_prompt_context(self) -> None:
+        script = f"""
+import assert from "node:assert/strict";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import {{ readPreviewDbManifest }} from {json.dumps(SEED_MJS.resolve().as_uri())};
+import {{ formatPreviewDbContext }} from {json.dumps(RECORD_MJS.resolve().as_uri())};
+
+const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "ui-preview-dbs-"));
+try {{
+  // Missing manifest returns empty array cleanly
+  assert.deepEqual(await readPreviewDbManifest(tmp), []);
+  assert.equal(formatPreviewDbContext({{ previewDbs: [] }}), "");
+
+  // Corrupt JSON fails gracefully without crashing seed
+  await fs.writeFile(path.join(tmp, "preview-dbs.json"), "{{broken", "utf8");
+  assert.deepEqual(await readPreviewDbManifest(tmp), []);
+
+  // Valid manifest is read and formatted for the planner prompt
+  await fs.writeFile(
+    path.join(tmp, "preview-dbs.json"),
+    JSON.stringify({{
+      databases: [
+        {{
+          module: "scenic",
+          genome: "hg38",
+          path: "cistarget/hg38__refseq-r80__10kb_up_and_down_tss.mc9nr.genes_vs_motifs.rankings.feather",
+          bytes: 2048,
+          note: "synthetic mini fixture",
+        }},
+        {{ bad: true }},
+      ],
+    }}),
+    "utf8"
+  );
+  const dbs = await readPreviewDbManifest(tmp);
+  assert.equal(dbs.length, 1);
+  assert.equal(dbs[0].module, "scenic");
+  const ctx = formatPreviewDbContext({{ previewDbs: dbs }});
+  assert.match(ctx, /seeded mini preview databases/);
+  assert.match(ctx, /\\[scenic \\(hg38\\)\\]/);
+  assert.match(ctx, /NOT full GB-scale computation/);
+}} finally {{
+  await fs.rm(tmp, {{ recursive: true, force: true }});
+}}
+"""
+        _run_node(script)
+
 
 class UiPreviewRunScriptTest(unittest.TestCase):
     def test_run_sh_syntax_and_shared_host_refusal(self) -> None:
@@ -1369,6 +1875,24 @@ class UiPreviewRunScriptTest(unittest.TestCase):
             proc = subprocess.run(["sh", str(RUN_SH)], env=env, capture_output=True, text=True)
             self.assertNotEqual(proc.returncode, 0)
             self.assertIn("sccloud-*", proc.stderr)
+
+    def test_run_sh_r_image_build_and_network_isolated_mini_db_seed(self) -> None:
+        run_src = RUN_SH.read_text(encoding="utf-8")
+        self.assertIn("R_IMAGE_CHANGED", run_src)
+        self.assertIn("sccloud-pr-r-engine:local", run_src)
+        self.assertIn("r-library", run_src)
+        self.assertIn("tests/r/seed_preview_dbs.R", run_src)
+        self.assertIn("seed_preview_dbs.R", run_src)
+        self.assertIn("--network=none", run_src)
+        self.assertIn("--cap-drop=ALL", run_src)
+        self.assertIn("no-new-privileges:true", run_src)
+        self.assertIn("preview-dbs.json", run_src)
+
+        seed_r = UI_PREVIEW_DIR / "seed_preview_dbs.R"
+        self.assertTrue(seed_r.is_file(), "default .github/ui-preview/seed_preview_dbs.R must exist")
+        seed_r_src = seed_r.read_text(encoding="utf-8")
+        self.assertIn("arrow::write_ipc_file", seed_r_src)
+        self.assertIn("PREVIEW_MANIFEST_OUT", seed_r_src)
 
 
 if __name__ == "__main__":

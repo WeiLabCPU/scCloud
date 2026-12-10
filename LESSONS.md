@@ -1,9 +1,9 @@
-<!-- reviewed-through: 4a6c200 (2026-12-02 21:15 +0800) -->
+<!-- reviewed-through: 09fab65 (2026-12-10 13:55 +0800) -->
 # 经验教训与防复发记录（Lessons Learned）
 
 每次改动代码或审核 PR 前请先阅读本文件；同时每晚由定时复盘 Agent 基于首行 `reviewed-through` 游标增量审查当日新增提交与 PR 评审记录，排查**二次返工**、**带病合入**与**验证过薄**问题。
 
-- **`Seen N×` 计数规则**：按**不同自然日**累计复盘或审核命中该模式的次数（如 `- Seen 1× (YYYY-MM-DD)`）。
+- **`Seen N×` 计数规则**：按**不同自然日**累计复盘或审核命中该模式的次数（如 `- Seen 1× (YYYY-MM-DD)`).
 - **满 3 次晋升规范**：当某条活跃教训在 3 个不同自然日累计达到 **`Seen 3×`** 时，按四级硬化阶梯补充静态/单测守卫，将其核心约束写入 [docs/code-standards.md](docs/code-standards.md)（同步更新末尾「规则与机器守卫映射表」），原条目移入本文件底部的「已晋升至代码标准」归档区。
 
 ---
@@ -40,11 +40,13 @@
    - 约束：仅当模型给出的目标行确实存在于对应文件、对应 side 的 diff hunk 行映射中，才允许创建行内锚点；不得将无效坐标吸附到邻近行，应回退为展开评论。行为测试须覆盖“紧邻 hunk 但不在 hunk 中”的坐标，断言不生成错误锚点。
    - Seen 1× (2026-12-02)
 
+7. **跨端数据集与计算资源改动在评审中逐轮暴露部署和失败语义遗漏**
+   - 现象：PR #150 的多个评审轮次依次发现 cisTarget 使用作者机器绝对路径、目录登记的数据集缺少真实非空 RDS、SCENIC 数据库匹配过宽、复制失败后的项目/额度及半文件清理、并发额度回滚、事件循环阻塞和物种映射错误；这些问题主要在后续提交中逐项补齐，显示跨端预检和首轮验证不足，造成同一 PR 多轮返工。
+   - 约束：涉及数据目录、容器挂载、后端导入和 R 消费端的功能，在送审前须全仓核对所有消费者使用同一可配置路径，并以真实部署资产而非占位文件验证可用性；同时覆盖成功导入、缺失/空资产、复制失败清理、并发额度更新、异步大文件复制及物种传递等声明边界。前端新增直接分析/追加数据集交互须另行核验 UI 状态传递；若无法运行，明确列入 `Not run`，不得以路由测试替代。
+   - Seen 1× (2026-12-10)
+
 ---
 
 ## 已晋升至代码标准（Moved to the code standards）
 
-- **`pull_request_target` 工作流严禁检出未信任 PR 代码**：审计发现原 `.github/workflows/mimo-pr-review.yml` 在带写权限的 `pull_request_target` 下直接 checkout `refs/pull/<num>/merge`，存在任意 PR 执行高权限代码风险；已修复为仅检出受信任 `base.sha` 并收口环境变量传参，由 [tests/test_static_contracts.py](tests/test_static_contracts.py) 强制守卫。
-- **前端双层鉴权存储与 API 封装唯一收口**：游客 `sessionStorage` 与正式用户 `localStorage` 键读写、401 刷新锁统一收口于 [frontend/src/app/lib/api.ts](frontend/src/app/lib/api.ts)，由 [tests/test_static_contracts.py](tests/test_static_contracts.py) 扫描拦截组件层越界直读与新增裸 `/api/` 请求。
-- **后端大临时文件严禁写入 `128MB /tmp` tmpfs**：所有上传分片、导出 ZIP 与格式转换临时目录必须落在 `get_settings().tmp_root`（`/data/projects/_tmp`），由 [tests/test_static_contracts.py](tests/test_static_contracts.py) AST 静态检查与 [backend/tests/test_tmp_storage.py](backend/tests/test_tmp_storage.py) 双重拦截。
-- **Podman 兼容健康检查 `CMD` 禁含空白字符**：`docker-compose*.yml` 健康检查参数禁止出现空格以免被 `podman.socket` 二次切分破坏，由 [tests/test_start_sh.sh](tests/test_start_sh.sh) `U26` 持续守卫。
+- **行为修复的验证必须覆盖关键语义边界，不能以构建、源码字符串断言或狭窄测试代替**：PR #112 的首次不展示历史结果、按当前页面会话恢复结果等交互变更缺少对应行为测试；PR #141 解决大样本图例滚动与长名称溢出，但预览只有两个样本；PR #121 的 GENIE3 分片参数虽有目标集合切分测试和真实端到端冒烟，但缺少实际分片执行的行为测试；PR #123 的原子 JSON 写入经容器/NFS 手工验证，仍缺少自动化覆盖目标替换与并发写入；PR #147 未端到端验证 record 写入 manifest、publish 读取并追加摘要的生命周期；PR #148 经评审才补边界与生命周期断言。PR #153 的评审指出 UI-preview `run.sh` 新增分支仅有源码字符串断言，未实际覆盖 R 镜像构建与回退行为，仍带着该验证缺口合入；虽随后补充了 `tests/test_ui_preview_run_behavior.py` 对真实 shell runner 的 mock 命令行为验证，覆盖命中 R 镜像变更时构建并选择新镜像，以及旧 Dockerfile 回退到发布镜像，仍需按具体改动边界做反证。PR #150 的评审又明确指出前端直接分析/数据集导入交互缺少可重复行为验证；后端路由测试虽覆盖鉴权、归属、复制内容和多种失败边界，未证明 UI 到分析页的会话状态传递，PR 验收正文也未列出 `Break it on purpose` 或 `Not run` 边界，最终仍合入。约束：测试必须对应修复声明的触发条件和关键边界，按风险采用行为测试、真实交互核验或隔离集成测试；构建成功、狭窄测试和手工实测不能替代可重复回归保护。已晋升规则见 [docs/code-standards.md](docs/code-standards.md) 第 2、3 节与第 8 节映射表。

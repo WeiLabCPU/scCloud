@@ -9,7 +9,7 @@
  * 由前端弹窗/跳转登录。
  */
 
-import { apiFetch, authedFetch, getAuthToken, tryRefresh } from "./api";
+import { apiFetch, authedFetch, getAuthToken, tryRefresh, type Project } from "./api";
 
 export interface DatasetFile {
   name: string;
@@ -68,6 +68,25 @@ export interface DatasetDetail {
   links: DatasetLink[];
 }
 
+export interface DatasetUploadedFile {
+  dataset_id: string;
+  name: string;
+  path: string;
+  n_cells: number | null;
+  n_genes: number | null;
+  n_rows: number | null;
+  n_cols: number | null;
+  file_size_mb: number;
+  metadata_columns: string[];
+  samples: { name: string; cell_count: number }[];
+}
+
+export interface DatasetCreateProjectResult {
+  status: string;
+  project: Project;
+  uploaded_file: DatasetUploadedFile;
+}
+
 interface DatasetList {
   total: number;
   datasets: DatasetSummary[];
@@ -87,6 +106,35 @@ export async function listDatasets(): Promise<DatasetList> {
 
 export async function getDataset(id: string): Promise<DatasetDetail> {
   return apiFetch<DatasetDetail>(`/api/datasets/${encodeURIComponent(id)}`);
+}
+
+/** 使用内置数据集创建项目，并把 RDS 放入项目输入目录。 */
+export async function createProjectFromDataset(
+  id: string,
+  name?: string
+): Promise<DatasetCreateProjectResult> {
+  return apiFetch<DatasetCreateProjectResult>(
+    `/api/datasets/${encodeURIComponent(id)}/create-project`,
+    {
+      method: "POST",
+      body: JSON.stringify(name ? { name } : {}),
+    }
+  );
+}
+
+/** 把内置数据集追加到当前项目，返回可直接加入分析表格的文件信息。 */
+export async function addDatasetToProject(
+  id: string,
+  projectId: number
+): Promise<DatasetUploadedFile> {
+  const result = await apiFetch<{ status: string; project_id: number; uploaded_file: DatasetUploadedFile }>(
+    `/api/datasets/${encodeURIComponent(id)}/import-to-project`,
+    {
+      method: "POST",
+      body: JSON.stringify({ project_id: projectId }),
+    }
+  );
+  return result.uploaded_file;
 }
 
 /**
