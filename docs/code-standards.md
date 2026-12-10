@@ -28,7 +28,7 @@
 | **行为测试须执行被测路径** | 对 Shell 分支、镜像构建/回退、隔离数据播种及跨阶段数据流等有条件分支的改动，除静态合同外须通过 mock 外部命令或隔离运行真实执行被测脚本，验证触发条件、关键副作用与回退结果；源码字符串包含断言不算行为覆盖。 |
 | **提交前跑全量测试** | 提交前在仓库根目录运行 `sh ./scripts/run-checks.sh`；修改了 `backend/`、`frontend/` 或 `r-engine/` 时，必须在对应运行时中完整执行各自套件，不可只挑单个测试文件跑过即算完成。 |
 | **`main` 变红立即修或建单** | 主干 CI 出现红色失败时优先排查修复或开单跟进，不带病继续堆叠新功能 PR。 |
-| **UI 交互变更验收** | 涉及前端交互与可视化布局变更时，按 [`.claude/skills/frontend-ui-test/SKILL.md`](../.claude/skills/frontend-ui-test/SKILL.md) 执行真实页面点击核验。 |
+| **UI 交互变更验收** | 涉及前端交互与可视化布局变更时，按 [`.claude/skills/frontend-ui-test/SKILL.md`](../.claude/skills/frontend-ui-test/SKILL.md) 执行真实页面点击核验；若环境不允许，须在 PR `Not run` 中说明具体未验证路径，并为状态序列化、返回导航、错误与重复提交等风险补充自动化行为覆盖。路由或服务端测试不等价于 UI 交互验证。 |
 
 ---
 
@@ -97,4 +97,5 @@
 | SCENIC 稀疏矩阵 `dgCMatrix` 保持、参数校验与输出归档契约 | Level 3 行为单测 | [`tests/test_scenic_outputs.R`](../tests/test_scenic_outputs.R) + `tests/r/test_*.R`（由 [`.github/workflows/r-engine-ci.yml`](../.github/workflows/r-engine-ci.yml) 自动执行） |
 | R 引擎固定 digest 底座分层构建、增量包校验与容器启动探活（`/health` + `BRPOP`） | Level 2 静态 + Level 3 容器冒烟 | [`tests/test_static_contracts.py`](../tests/test_static_contracts.py) (`test_r_engine_layered_build_contract`) + [`.github/workflows/r-engine-ci.yml`](../.github/workflows/r-engine-ci.yml) |
 | 行为修复和条件脚本分支必须由真实执行路径验证触发条件、关键副作用及回退边界，不能以源码字符串断言代替 | Level 3 行为单测 | [`tests/test_ui_preview_run_behavior.py`](../tests/test_ui_preview_run_behavior.py)；PR 验收还须记录 `Break it on purpose` 结果 |
+| 跨端数据集/计算资源改动必须核验配置路径、真实资产、失败/并发边界与 UI 数据流，不得以占位资产或后端路由测试替代端到端验证 | Level 4 文字规范 | PR 审查判断；涉及可观测边界时补充行为测试，并记录 UI `Not run` 与 `Break it on purpose` 结果 |
 | 跨端 JSON/UI 语义完备性、Grep 盲区穿透与 `Break it on purpose` 自觉 | Level 4 文字规范 | PR 审查判断（二次违背时强制升级进 Level 2/3 测试套件） |
