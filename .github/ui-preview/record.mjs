@@ -403,8 +403,10 @@ export function outlineInPage() {
     if (lines.length >= MAX || e.hasAttribute?.("data-ui-preview")) return;
     const tag = e.tagName.toLowerCase();
     if (["script", "style", "svg", "link", "meta", "noscript", "template"].includes(tag) || !shown(e)) return;
-    const cls = [...e.classList]
-      .filter((c) => !c.includes(":") && !c.includes("[") && c.length < 32)
+    const PRIORITY_CLASSES = new Set(["cursor-pointer", "card"]);
+    const safeClasses = [...e.classList].filter((c) => /^[A-Za-z_-][A-Za-z0-9_-]*$/.test(c) && c.length < 32);
+    safeClasses.sort((a, b) => (PRIORITY_CLASSES.has(a) ? 0 : 1) - (PRIORITY_CLASSES.has(b) ? 0 : 1));
+    const cls = safeClasses
       .slice(0, 4)
       .map((c) => "." + c)
       .join("");
@@ -788,8 +790,9 @@ export function isDisabledControlMeta({
   pointerEvents = "",
   inlineCursor = "",
   inlineOpacity = "",
+  ancestorDisabled = false,
 } = {}) {
-  if (disabled || ariaDisabled === "true" || pointerEvents === "none") {
+  if (ancestorDisabled || disabled || ariaDisabled === "true" || pointerEvents === "none") {
     return true;
   }
   if (
@@ -803,6 +806,201 @@ export function isDisabledControlMeta({
     return true;
   }
   return false;
+}
+
+const PLAYWRIGHT_ENGINE_RE = /^(?:text|role|label|placeholder|alt|title|test-id|data-testid|xpath)=/i;
+
+/** Escape Tailwind `.` and `/` class tokens (e.g. `py-2.5`, `w-1/2`) inside CSS selectors. */
+export function normalizeCssSelector(rawSelector) {
+  const s = String(rawSelector || "").trim();
+  if (!s || PLAYWRIGHT_ENGINE_RE.test(s)) return s;
+  let out = "";
+  let quote = "";
+  let attrDepth = 0;
+  let inClass = false;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    const next = s[i + 1] || "";
+    if (quote) {
+      if (ch === "\\" && i + 1 < s.length) {
+        out += ch + next;
+        i++;
+      } else {
+        if (ch === quote) quote = "";
+        out += ch;
+      }
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      inClass = false;
+      quote = ch;
+      out += ch;
+      continue;
+    }
+    if (ch === "[") {
+      inClass = false;
+      attrDepth++;
+      out += ch;
+      continue;
+    }
+    if (ch === "]" && attrDepth > 0) {
+      attrDepth--;
+      out += ch;
+      continue;
+    }
+    if (attrDepth > 0) {
+      out += ch;
+      continue;
+    }
+    if (inClass) {
+      if (ch === "\\" && i + 1 < s.length) {
+        out += ch + next;
+        i++;
+        continue;
+      }
+      if (/[A-Za-z0-9_-]/.test(ch)) {
+        out += ch;
+        continue;
+      }
+      if (ch === "." && /[0-9]/.test(next)) {
+        out += "\\.";
+        continue;
+      }
+      if (ch === "/" && /[0-9A-Za-z_-]/.test(next)) {
+        out += "\\/";
+        continue;
+      }
+      if (ch === "." && /[A-Za-z_-]/.test(next)) {
+        out += ".";
+        continue;
+      }
+      inClass = false;
+      out += ch;
+      continue;
+    }
+    if (ch === "." && /[A-Za-z_-]/.test(next)) {
+      inClass = true;
+    }
+    out += ch;
+  }
+  return out;
+}
+
+/** Extract visible-text query from `step.text` or `:has-text(...)` inside `target`. */
+export function extractSelectorTextQuery(target = "", stepText = "") {
+  const direct = String(stepText || "").replace(/\s+/g, " ").trim();
+  if (direct) return direct;
+  const m = /:has-text\(\s*(?:"((?:\\.|[^"\\])*)"|'((?:\\.|[^'\\])*)'|([^)]+?))\s*\)/i.exec(String(target || ""));
+  if (!m) return "";
+  const raw = m[1] ?? m[2] ?? m[3] ?? "";
+  return raw.replace(/\\(.)/g, "$1").replace(/\s+/g, " ").trim();
+}
+
+/** Pick the innermost (non-ancestor) clickable candidate when filtering by text. */
+export function pickBestCandidateIndex(candidates = [], { queryText = "", preferClickable = false } = {}) {
+  if (!Array.isArray(candidates) || candidates.length === 0) return -1;
+  const normQuery = String(queryText || "").replace(/\s+/g, " ").trim();
+  if (!normQuery) return candidates[0].index;
+
+  const activeSet = new Set(candidates.map((c) => c.index));
+  const filtered = candidates.filter((c) => !(c.ancestorOf || []).some((j) => j !== c.index && activeSet.has(j)));
+  const leaves = filtered.length > 0 ? filtered : candidates;
+
+  const ranked = [...leaves].sort((a, b) => {
+    if (preferClickable) {
+      const clickDiff = (a.isClickable ? 0 : 1) - (b.isClickable ? 0 : 1);
+      if (clickDiff !== 0) return clickDiff;
+    }
+    const ta = String(a.text || "").replace(/\s+/g, " ").trim();
+    const tb = String(b.text || "").replace(/\s+/g, " ").trim();
+    const rankText = (t) => (t === normQuery ? 0 : t.startsWith(normQuery) ? 1 : t.includes(normQuery) ? 2 : 3);
+    const exactDiff = rankText(ta) - rankText(tb);
+    if (exactDiff !== 0) return exactDiff;
+    const lenDiff = ta.length - tb.length;
+    if (lenDiff !== 0) return lenDiff;
+    return a.index - b.index;
+  });
+  return ranked[0].index;
+}
+
+const FALLBACK_BODY_TEXT_SELECTOR = "body *:not(script):not(style):not(noscript):not(template)";
+
+/** Collect visibility, disabled state, parent-chain ancestry, and clickability for matched nodes. */
+export function inspectMatchedElementsInPage(els = []) {
+  const list = Array.isArray(els) ? els : [];
+  const ancestorOfByIndex = list.map(() => []);
+  const indexByElement = new Map(list.map((node, index) => [node, index]));
+  list.forEach((node, childIndex) => {
+    for (let parent = node?.parentElement; parent; parent = parent.parentElement) {
+      const parentIndex = indexByElement.get(parent);
+      if (parentIndex !== undefined) ancestorOfByIndex[parentIndex].push(childIndex);
+    }
+  });
+  const isGreyButton = (btn) => {
+    if (!btn || btn.tagName?.toLowerCase() !== "button") return false;
+    const op = btn.style?.opacity ?? "";
+    return btn.style?.cursor === "default" && op !== "" && Number.isFinite(Number(op)) && Number(op) <= 0.5;
+  };
+  const isElemDisabled = (el, s) => {
+    if (Boolean(el.disabled) || el.getAttribute?.("aria-disabled") === "true" || s.pointerEvents === "none" || isGreyButton(el)) {
+      return true;
+    }
+    const ancBtn = el.closest?.("button");
+    if (ancBtn && (Boolean(ancBtn.disabled) || ancBtn.getAttribute?.("aria-disabled") === "true" || isGreyButton(ancBtn))) {
+      return true;
+    }
+    return Boolean(el.closest?.("fieldset[disabled], [aria-disabled='true']"));
+  };
+  return list.map((el, idx) => {
+    const r = el.getBoundingClientRect();
+    const s = window.getComputedStyle(el);
+    const shown = r.width > 0 && r.height > 0 && s.visibility !== "hidden" && s.display !== "none" && Number(s.opacity) !== 0;
+    const isClickable =
+      s.cursor === "pointer" ||
+      Boolean(
+        el.closest?.(
+          "button, a, label, summary, .cursor-pointer, [role='button'], [role='tab'], [role='switch'], [role='menuitem'], [role='option'], [role='checkbox'], [role='radio']"
+        )
+      );
+    return {
+      shown,
+      disabled: isElemDisabled(el, s),
+      ancestorOf: ancestorOfByIndex[idx],
+      isClickable,
+      text: (el.innerText || el.textContent || "").replace(/\s+/g, " ").trim(),
+    };
+  });
+}
+
+/** Resolve whether a `scroll` step targets a viewport edge, DOM element, or wheel delta. */
+export function resolveScrollTargetMode(step = {}) {
+  const toVal = String(step?.to || "").trim();
+  const targetVal = String(step?.target || "").trim();
+  const textVal = String(step?.text || "").trim();
+  const hasDy = step?.dy !== undefined && step?.dy !== null && step?.dy !== "";
+  if (/^(top|bottom)$/i.test(toVal)) {
+    return { mode: "edge", edge: toVal.toLowerCase() };
+  }
+  if (!toVal && !textVal && !hasDy && /^(top|bottom)$/i.test(targetVal)) {
+    return { mode: "edge", edge: targetVal.toLowerCase() };
+  }
+  if (toVal) {
+    return {
+      mode: "into-view",
+      selector: toVal,
+      text: textVal,
+      fallbackText: textVal ? "" : toVal,
+    };
+  }
+  if (textVal && !hasDy) {
+    return {
+      mode: "into-view",
+      selector: targetVal || FALLBACK_BODY_TEXT_SELECTOR,
+      text: textVal,
+      fallbackText: "",
+    };
+  }
+  return { mode: "wheel" };
 }
 
 export function buildRetryPlanPrompt(previousErrors = []) {
@@ -871,7 +1069,7 @@ Rules:
 1. Plan ONLY from the PR diff and live DOM outlines. If the PR title/body claims UI changes not present in the diff, note that in "mismatch".
 2. Use CSS selectors matching the live outlines (or elements revealed after clicking a step/tab/button). Custom dropdowns (MultiSelectDropdown) render a trigger <button> and <button> option items when opened (never <input type="checkbox">). Never click anything matching /退出|登出|删除|清空|注销/.
 3. Keep it focused: 1-3 scenes, <= 12 steps per scene. Take "shot" at key states before and after interactions; consecutive scenes with the same "start" stay in the live SPA page without reloading so in-memory React/session state persists.
-4. For PipelineView changes: completed steps (1-4: 数据预处理与标准化, 降维与聚类, 细胞注释, 差异基因) can be clicked directly in the left sidebar. NEVER click inactive/greyed sidebar steps marked [disabled] (steps 5-10 when unexecuted). To inspect or configure Phase2ParamPage (enrich, cellchat, wgcna, monocle, infercnv, scenic), start at "analysis", click the top button "重新配置后续分析", and then click the target module card header (e.g. "转录因子调控分析") to expand its parameter inputs.
+4. For PipelineView changes: completed steps (1-4: 数据预处理与标准化, 降维与聚类, 细胞注释, 差异基因) can be clicked directly in the left sidebar. NEVER click inactive/greyed sidebar steps marked [disabled] (steps 5-10 when unexecuted). To inspect or configure Phase2ParamPage (enrich, cellchat, wgcna, monocle, infercnv, scenic), start at "analysis", click the top button "重新配置后续分析", and then click the module card header div.cursor-pointer matching the target label (not <button>), e.g. { "do": "click", "target": "div.cursor-pointer", "text": "转录因子调控分析" }. After expanding a module near the bottom of the page, scroll down slightly (e.g. { "do": "scroll", "dy": 260 }) before taking the shot so expanded parameter inputs are clearly visible.
 5. Captions and scene titles say only what action is being taken or what area to look at (e.g. "首次打开「单簇特征分布图」标签页", "点击「生成表达特征图」后的结果区"), never what the result is or should be — the reviewer judges correctness from the picture, and the sandbox may differ from what you expect; never name anything the diff does not add.
 6. Reply with JSON only:
 {
@@ -888,7 +1086,7 @@ Rules:
         { "do": "hover", "target": "...", "caption": "..." },
         { "do": "type", "target": "...", "value": "...", "caption": "..." },
         { "do": "select", "target": "select", "value": "...", "caption": "..." },
-        { "do": "scroll", "to": "...", "caption": "..." },
+        { "do": "scroll", "to": "bottom", "caption": "... (or dy: 320, or CSS selector / visible text)" },
         { "do": "wait", "ms": 800 },
         { "do": "shot", "name": "kebab-case-name", "caption": "Chinese: what action was taken or what area to look at (never claim the expected outcome)", "target": "optional css selector" }
       ]
@@ -1062,38 +1260,47 @@ export async function recordMain() {
 
   async function locate(page, step) {
     if (!step.target) throw new Error(`${step.do} needs a target`);
-    let loc = page.locator(step.target);
+    const selector = normalizeCssSelector(step.target);
+    let loc = page.locator(selector);
     if (step.text) loc = loc.filter({ hasText: step.text });
     const n = await loc.count();
+    if (n === 0) {
+      throw new Error(`nothing visible matches ${step.target}${step.text ? ` with "${step.text}"` : ""} (0 total)`);
+    }
     const checkDisabled = ["click", "type", "select"].includes(step.do);
+    const domMeta = await loc.evaluateAll(inspectMatchedElementsInPage).catch(() => null);
+
     let sawDisabled = false;
-    for (let i = 0; i < n; i++) {
-      const one = loc.nth(i);
-      if (!(await one.isVisible())) continue;
-      if (checkDisabled) {
-        const disabled = await one
-          .evaluate((el) => {
-            const tag = el.tagName.toLowerCase();
-            const s = window.getComputedStyle(el);
-            const inOp = el.style?.opacity ?? "";
-            return (
-              Boolean(el.disabled) ||
-              el.getAttribute("aria-disabled") === "true" ||
-              s.pointerEvents === "none" ||
-              (tag === "button" &&
-                el.style?.cursor === "default" &&
-                inOp !== "" &&
-                Number.isFinite(Number(inOp)) &&
-                Number(inOp) <= 0.5)
-            );
-          })
-          .catch(() => false);
-        if (disabled) {
+    if (Array.isArray(domMeta) && domMeta.length > 0) {
+      const candidates = [];
+      for (let i = 0; i < Math.min(n, domMeta.length); i++) {
+        const meta = domMeta[i];
+        if (!meta?.shown) continue;
+        if (checkDisabled && meta.disabled) {
           sawDisabled = true;
           continue;
         }
+        candidates.push({ index: i, ...meta });
       }
-      return one;
+      const queryText = extractSelectorTextQuery(step.target, step.text);
+      const remaining = [...candidates];
+      while (remaining.length > 0) {
+        const chosenIdx = pickBestCandidateIndex(remaining, { queryText, preferClickable: step.do === "click" });
+        const one = loc.nth(chosenIdx);
+        if (await one.isVisible().catch(() => false)) {
+          return one;
+        }
+        const pos = remaining.findIndex((c) => c.index === chosenIdx);
+        if (pos === -1) break;
+        remaining.splice(pos, 1);
+      }
+    } else {
+      for (let i = 0; i < n; i++) {
+        const one = loc.nth(i);
+        if (await one.isVisible().catch(() => false)) {
+          return one;
+        }
+      }
     }
     if (sawDisabled) {
       throw new Error(
@@ -1165,8 +1372,29 @@ export async function recordMain() {
         break;
       }
       case "scroll": {
-        if (step.to) {
-          const loc = await locate(page, { ...step, target: step.to });
+        const scrollPlan = resolveScrollTargetMode(step);
+        if (scrollPlan.mode === "edge") {
+          await page.evaluate((edge) => {
+            const toBottom = edge === "bottom";
+            window.scrollTo({ top: toBottom ? document.documentElement.scrollHeight : 0, behavior: "instant" });
+            for (const el of document.querySelectorAll("main, div, section")) {
+              const s = window.getComputedStyle(el);
+              if (/auto|scroll|overlay/.test(s.overflowY) && el.scrollHeight > el.clientHeight + 1) {
+                el.scrollTop = toBottom ? el.scrollHeight : 0;
+              }
+            }
+          }, scrollPlan.edge);
+          await sleep(500);
+          break;
+        }
+        if (scrollPlan.mode === "into-view") {
+          let loc;
+          try {
+            loc = await locate(page, { ...step, do: "scroll", target: scrollPlan.selector, text: scrollPlan.text });
+          } catch (err) {
+            if (!scrollPlan.fallbackText) throw err;
+            loc = await locate(page, { do: "scroll", target: FALLBACK_BODY_TEXT_SELECTOR, text: scrollPlan.fallbackText });
+          }
           await loc.scrollIntoViewIfNeeded().catch(() => {});
           await sleep(450);
           break;
