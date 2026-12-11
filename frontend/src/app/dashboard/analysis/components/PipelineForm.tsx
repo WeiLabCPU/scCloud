@@ -535,12 +535,12 @@ export default function PipelineForm({ projectId, projectSpecies, token, onSubmi
                 <div>
                   <label className="flex items-center gap-1 text-xs font-medium mb-1.5" style={{ color: "var(--clr-text-muted)" }}>
                     <span>降维方法</span>
-                    <Tooltip content="变量: method\n\nUMAP / t-SNE 注重局部近邻结构的非线性拓扑保留，适合可视化；PCA 则是寻找全局方差最大的线性组合。">
+                    <Tooltip content="变量: method\n\nUMAP / t-SNE 注重局部近邻结构的非线性拓扑保留，适合可视化。">
                       <IconQuestion size={14} className="text-stone-400 hover:text-[#C86019] transition-colors" />
                     </Tooltip>
                   </label>
                   <select value={params.reduce.method as string} onChange={(e) => updateStepParam("reduce", "method", e.target.value)} className={selectCls} style={selectStyle}>
-                    <option value="umap">UMAP</option><option value="tsne">t-SNE</option><option value="pca">PCA</option>
+                    <option value="umap">UMAP</option><option value="tsne">t-SNE</option>
                   </select>
                 </div>
                 <div>

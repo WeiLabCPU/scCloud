@@ -1001,39 +1001,58 @@ function(req) {
   }
   rm(umap_p)
 
-  sankey_p <- my_distPlot4(pro@meta.data)
+  sankey_df <- pro@meta.data
+  n_sankey_samples <- length(unique(as.character(sankey_df$Sample)))
+  sankey_w <- max(1200, min(2600, 900 + n_sankey_samples * 16))
+  sankey_p <- my_distPlot4(sankey_df, show_legend = FALSE)
+  sankey_p_download <- my_distPlot4(sankey_df, show_legend = TRUE)
+  sankey_download_w <- max(1500, sankey_w + 520)
   sankey_preview_archive <- make_output_name(project_path, "4", "cluster", "sankey", "png")
   plot_path2 <- file.path(project_path, sankey_preview_archive)
-  open_plot_device(plot_path2, 1200, 1000, "png", units = "px")
+  open_plot_device(plot_path2, sankey_w, 1000, "png", units = "px")
   print(sankey_p)
   dev.off()
   if (plot_format != "png") {
     sankey_download_archive <- make_output_name(project_path, "4", "cluster", "sankey", plot_format)
     plot_download_path2 <- file.path(project_path, sankey_download_archive)
-    open_plot_device(plot_download_path2, 1200, 1000, plot_format, units = "px")
-    print(sankey_p)
+    open_plot_device(plot_download_path2, sankey_download_w, 1000, plot_format, units = "px")
+    print(sankey_p_download)
     dev.off()
   } else {
-    plot_download_path2 <- plot_path2
+    sankey_download_archive <- make_output_name(project_path, "4", "cluster", "sankey_legend", "png")
+    plot_download_path2 <- file.path(project_path, sankey_download_archive)
+    open_plot_device(plot_download_path2, sankey_download_w, 1000, "png", units = "px")
+    print(sankey_p_download)
+    dev.off()
   }
-  rm(sankey_p)
+  rm(sankey_p, sankey_p_download)
 
-  group_p <- my_distPlot6(pro, group_by)
+  group_values <- pro@meta.data[[group_by]]
+  group_levels_plot <- if (is.factor(group_values)) levels(droplevels(group_values)) else levels(factor(as.character(group_values)))
+  group_colors_plot <- nature_cols(length(group_levels_plot))
+  group_dims <- my_group_plot_size(length(group_levels_plot))
+  group_p <- my_distPlot6(pro, group_by, show_legend = FALSE)
+  group_p_download <- my_distPlot6(pro, group_by, show_legend = TRUE)
+  group_download_w <- group_dims$width + 900
   group_preview_archive <- make_output_name(project_path, "4", "cluster", "group_umap", "png")
   plot_path3 <- file.path(project_path, group_preview_archive)
-  open_plot_device(plot_path3, 1400, 1200, "png", units = "px")
+  open_plot_device(plot_path3, group_dims$width, group_dims$height, "png", units = "px")
   print(group_p)
   dev.off()
   if (plot_format != "png") {
     group_download_archive <- make_output_name(project_path, "4", "cluster", "group_umap", plot_format)
     plot_download_path3 <- file.path(project_path, group_download_archive)
-    open_plot_device(plot_download_path3, 1400, 1200, plot_format, units = "px")
-    print(group_p)
+    open_plot_device(plot_download_path3, group_download_w, group_dims$height, plot_format, units = "px")
+    print(group_p_download)
     dev.off()
   } else {
-    plot_download_path3 <- plot_path3
+    group_download_archive <- make_output_name(project_path, "4", "cluster", "group_umap_legend", "png")
+    plot_download_path3 <- file.path(project_path, group_download_archive)
+    open_plot_device(plot_download_path3, group_download_w, group_dims$height, "png", units = "px")
+    print(group_p_download)
+    dev.off()
   }
-  rm(group_p)
+  rm(group_p, group_p_download)
 
   report(85, "保存数据...")
 
@@ -1092,7 +1111,10 @@ function(req) {
     stats = list(
       cells = ncol(pro),
       clusters = length(levels(Idents(pro))),
-      cluster_levels = levels(Idents(pro))
+      cluster_levels = levels(Idents(pro)),
+      group_by = group_by,
+      group_levels = group_levels_plot,
+      group_colors = group_colors_plot
     ),
     cluster_num  = cluster_num,
     freq_table   = freq_table,
