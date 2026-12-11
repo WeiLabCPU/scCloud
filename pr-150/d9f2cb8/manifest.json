@@ -1,0 +1,118 @@
+{
+  "summary": "数据集目录支持展示可解析的内置 RDS，并新增从详情页直接创建分析项目及在分析表单中追加内置数据集的入口。散点图分类标签统一将缺失值处理为“NA”，同时后端与 R 引擎增强了 SCENIC 数据库发现及索引列兼容。",
+  "mismatch": "SCENIC 兼容性主要位于后端与 R 引擎，diff 中没有对应的独立前端页面；当前实时目录仅展示已部署且可解析的内置数据集。",
+  "unseen": "SCENIC 数据库兼容逻辑、RDS 文件复制过程及缺失分类标签的内部处理无法仅通过当前可见界面完整确认。",
+  "comparison": true,
+  "scenes": [
+    {
+      "title": "数据集目录与详情页",
+      "shots": [
+        {
+          "file": "01-dataset-catalog-after.png",
+          "caption": "查看单细胞数据集目录与内置数据筛选区",
+          "width": 2560,
+          "beforeFile": "01-dataset-catalog-before.png"
+        },
+        {
+          "file": "02-dataset-detail-after.png",
+          "caption": "查看内置数据集详情与分析入口",
+          "width": 2560,
+          "beforeFile": "02-dataset-detail-before.png"
+        },
+        {
+          "file": "03-dataset-analysis-entry-after.png",
+          "caption": "查看直接分析后的项目页面",
+          "width": 2560,
+          "beforeFile": "03-dataset-analysis-entry-before.png"
+        }
+      ]
+    },
+    {
+      "title": "分析表单添加内置数据",
+      "shots": [
+        {
+          "file": "04-analysis-form-before-picker-after.png",
+          "caption": "查看分析表单中的样本表与数据集入口",
+          "width": 2560,
+          "beforeFile": "04-analysis-form-before-picker-before.png"
+        },
+        {
+          "file": "05-builtin-dataset-picker-after.png",
+          "caption": "查看内置数据集选择面板",
+          "width": 1200,
+          "beforeFile": "05-builtin-dataset-picker-before.png"
+        },
+        {
+          "file": "06-builtin-dataset-added-after.png",
+          "caption": "查看添加数据集后的样本表",
+          "width": 2560,
+          "beforeFile": "06-builtin-dataset-added-before.png"
+        }
+      ]
+    },
+    {
+      "title": "分析结果步骤与散点图区域",
+      "shots": [
+        {
+          "file": "07-completed-analysis-diff-after.png",
+          "caption": "查看已完成分析中的差异基因步骤",
+          "width": 2560,
+          "beforeFile": "07-completed-analysis-diff-before.png"
+        },
+        {
+          "file": "08-reduction-clustering-result-after.png",
+          "caption": "查看降维与聚类结果区域",
+          "width": 2560,
+          "beforeFile": "08-reduction-clustering-result-before.png"
+        },
+        {
+          "file": "09-single-cluster-feature-distribution-after.png",
+          "caption": "查看单簇特征分布图区域",
+          "width": 2560,
+          "beforeFile": "09-single-cluster-feature-distribution-before.png"
+        }
+      ]
+    }
+  ],
+  "video": "preview.mp4",
+  "webp": "preview.webp",
+  "poster": "poster.png",
+  "durationSec": 33,
+  "tokenUsage": {
+    "calls": 2,
+    "reported_calls": 2,
+    "prompt_tokens": 82646,
+    "cached_tokens": 39827,
+    "completion_tokens": 2116,
+    "reasoning_tokens": 948,
+    "total_tokens": 84762,
+    "turns": [
+      {
+        "label": "plan-attempt-1",
+        "model": "gpt-5.6-luna",
+        "prompt_tokens": 39830,
+        "cached_tokens": 0,
+        "completion_tokens": 1860,
+        "reasoning_tokens": 811,
+        "total_tokens": 41690,
+        "has_usage": true
+      },
+      {
+        "label": "repair-attempt-1-s3-r1",
+        "model": "gpt-5.6-luna",
+        "prompt_tokens": 42816,
+        "cached_tokens": 39827,
+        "completion_tokens": 256,
+        "reasoning_tokens": 137,
+        "total_tokens": 43072,
+        "has_usage": true
+      }
+    ]
+  },
+  "repaired": [
+    "分析结果步骤与散点图区域 · click button: nothing visible matches button with \"单簇特征分布图\" (0 total)"
+  ],
+  "errors": [],
+  "leak": false,
+  "skipped": null
+}

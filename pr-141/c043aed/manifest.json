@@ -1,0 +1,40 @@
+{
+  "summary": "本次修改调整数据预处理结果中的样本相关性图例布局，增加宽高限制、独立滚动区域、长样本名换行以及键盘聚焦支持。两张样本相关性散点图共用该布局组件。",
+  "mismatch": "",
+  "unseen": "演示数据仅包含 2 个样本，未覆盖大量样本或超长样本名下的滚动与换行场景。",
+  "scenes": [
+    {
+      "title": "数据预处理中的样本相关性",
+      "shots": [
+        {
+          "file": "01-analysis-markers-before-qc.png",
+          "caption": "查看已完成分析流程中的当前结果区",
+          "width": 2560
+        },
+        {
+          "file": "02-qc-result-step.png",
+          "caption": "查看数据预处理结果区域",
+          "width": 2560
+        },
+        {
+          "file": "03-sample-correlation-initial.png",
+          "caption": "首次打开「样本相关性」标签页",
+          "width": 2560
+        },
+        {
+          "file": "04-sample-correlation-legend-scroll.png",
+          "caption": "查看样本相关性图例的滚动区域",
+          "width": 1200
+        }
+      ]
+    }
+  ],
+  "video": "preview.mp4",
+  "webp": "preview.webp",
+  "poster": "poster.png",
+  "durationSec": 10,
+  "repaired": [],
+  "errors": [],
+  "leak": false,
+  "skipped": null
+}

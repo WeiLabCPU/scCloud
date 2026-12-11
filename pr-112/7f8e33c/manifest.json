@@ -1,0 +1,70 @@
+{
+  "summary": "差异基因分析的「单簇特征分布图」和「双簇对比表」改为首次进入时不自动恢复历史结果，需主动选择聚类并生成。用户在本页面会话中生成过的对应结果仍可在切换步骤后返回查看。",
+  "mismatch": "",
+  "unseen": "",
+  "comparison": true,
+  "scenes": [
+    {
+      "title": "单簇特征分布图的选择与生成",
+      "shots": [
+        {
+          "file": "01-single-cluster-first-open-after.png",
+          "caption": "查看首次打开「单簇特征分布图」标签页的选择区",
+          "width": 2560,
+          "beforeFile": "01-single-cluster-first-open-before.png"
+        },
+        {
+          "file": "02-single-cluster-generated-after.png",
+          "caption": "查看点击「生成表达特征图」后的结果区",
+          "width": 2560,
+          "beforeFile": "02-single-cluster-generated-before.png"
+        }
+      ]
+    },
+    {
+      "title": "双簇对比表的选择与生成",
+      "shots": [
+        {
+          "file": "03-pairwise-first-open-after.png",
+          "caption": "查看首次打开「双簇对比表」标签页的选择区",
+          "width": 2560,
+          "beforeFile": "03-pairwise-first-open-before.png"
+        },
+        {
+          "file": "04-pairwise-generated-after.png",
+          "caption": "查看点击「进行分组差异分析」后的结果区",
+          "width": 2560,
+          "beforeFile": "04-pairwise-generated-before.png"
+        }
+      ]
+    },
+    {
+      "title": "切换步骤后返回差异基因",
+      "shots": [
+        {
+          "file": "05-single-cluster-return-after.png",
+          "caption": "查看返回后的单簇特征分布图区域",
+          "width": 2560,
+          "beforeFile": "05-single-cluster-return-before.png"
+        },
+        {
+          "file": "06-pairwise-return-after.png",
+          "caption": "查看返回后的双簇对比表区域",
+          "width": 2560,
+          "beforeFile": "06-pairwise-return-before.png"
+        }
+      ]
+    }
+  ],
+  "video": "preview.mp4",
+  "webp": "preview.webp",
+  "poster": "poster.png",
+  "durationSec": 50,
+  "repaired": [
+    "单簇特征分布图的选择与生成 · click button: nothing visible matches button with \"点击选择聚类…\" (0 total)",
+    "双簇对比表的选择与生成 · click button: nothing visible matches button with \"选择组一聚类…\" (0 total)"
+  ],
+  "errors": [],
+  "leak": false,
+  "skipped": null
+}

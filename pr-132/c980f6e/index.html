@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>#132 scCloud 界面预览 · c980f6e</title>
+<style>
+  :root{color-scheme:light dark;--bg:#faf7f2;--fg:#1f1c18;--muted:#6b6257;--card:#fff;--line:#e4ddd3;--accent:#c86019}
+  @media(prefers-color-scheme:dark){:root{--bg:#15120f;--fg:#f4efe8;--muted:#a99f93;--card:#211c17;--line:#362e26;--accent:#e07828}}
+  body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.6 -apple-system,"Segoe UI","PingFang SC","Noto Sans CJK SC",sans-serif}
+  main{max-width:1040px;margin:0 auto;padding:28px 18px 64px}
+  h1{font-size:22px;margin:0 0 6px}
+  .meta{color:var(--muted);font-size:13px;margin:0 0 22px}
+  a{color:var(--accent)}
+  figure{margin:0 0 28px;background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px;box-shadow:0 4px 16px rgba(0,0,0,.06)}
+  video,img{display:block;width:100%;height:auto;border-radius:8px;background:#000}
+  figcaption{color:var(--muted);font-size:13px;margin-top:10px;text-align:center}
+  .warn{border-left:4px solid var(--accent);padding:10px 14px;background:var(--card);border-radius:8px;margin-bottom:20px;font-size:13px}
+</style>
+<main>
+  <h1>#132 界面与端到端流程预览</h1>
+  <p class="meta">commit c980f6e · <a href="https://github.com/WeiLabCPU/scCloud/pull/132">返回 PR</a></p>
+  <div class="warn"><strong>录制/实跑告警：</strong><ul><li>查看差异基因结果与稳定步骤定位 · click button: nothing visible matches button with &quot;4 . 差异基因&quot; (0 total)</li></ul></div>
+  <figure><video src="preview.mp4" controls autoplay muted playsinline poster="poster.png"></video></figure>
+  <figure><img src="01-completed-pipeline-before-switch.png" alt="展示已完成的 PBMC 全流程分析及当前差异基因结果区域"><figcaption>查看差异基因结果与稳定步骤定位 · 展示已完成的 PBMC 全流程分析及当前差异基因结果区域</figcaption></figure>
+  <figure><img src="02-completed-pipeline-before-switch.png" alt="展示已完成的 PBMC 全流程分析及当前差异基因结果区域"><figcaption>查看差异基因结果与稳定步骤定位 · 展示已完成的 PBMC 全流程分析及当前差异基因结果区域</figcaption></figure>
+  <figure><img src="03-differential-markers-table.png" alt="展示真实计算得到的差异基因表、2837 个差异基因统计和已完成状态"><figcaption>查看差异基因结果与稳定步骤定位 · 展示真实计算得到的差异基因表、2837 个差异基因统计和已完成状态</figcaption></figure>
+  <figure><img src="04-filtered-differential-marker.png" alt="展示搜索 CCL5 后的差异基因预览结果"><figcaption>查看差异基因结果与稳定步骤定位 · 展示搜索 CCL5 后的差异基因预览结果</figcaption></figure>
+</main>
+</html>
