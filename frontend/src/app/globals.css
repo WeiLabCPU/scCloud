@@ -279,6 +279,19 @@ body {
   margin: 8px 0;
 }
 
+.qc-scroll-table {
+  max-height: 420px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+}
+
+.qc-scroll-table thead th {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+}
+
 .table-wrap table {
   width: 100%;
   border-collapse: collapse;

@@ -148,11 +148,25 @@ groupCols <- c("#ef6a32", "#ed0345", "#a12a5e", "#710162", "#3B9AB2", "#2a7185",
                "#F2AD00", "#F98400", "#5BBCD6")
 
 
-my_distPlot1 <- function(exp){
-  n <- length(unique(as.character(Idents(exp))))
-  plot1 <- FeatureScatter(exp, feature1 = "nCount_RNA", feature2 = "percent.mt", cols = nature_cols(n))
-  plot2 <- FeatureScatter(exp, feature1 = "nCount_RNA", feature2 = "nFeature_RNA", cols = nature_cols(n))
-  return((plot1 + plot2) & nature_dim())
+my_distPlot1 <- function(exp, group_by = "Sample"){
+  group_values <- exp@meta.data[[group_by]]
+  n <- length(unique(as.character(group_values)))
+  sample_cols <- if (n <= length(sampleCols)) sampleCols[seq_len(n)] else colorRampPalette(sampleCols)(n)
+  legend_cols <- if (n > 30) 3 else if (n > 12) 2 else 1
+  plot1 <- FeatureScatter(exp, feature1 = "nCount_RNA", feature2 = "percent.mt", group.by = group_by, cols = sample_cols)
+  plot2 <- FeatureScatter(exp, feature1 = "nCount_RNA", feature2 = "nFeature_RNA", group.by = group_by, cols = sample_cols)
+  common_legend <- guides(color = guide_legend(
+    title = "Identity", ncol = legend_cols,
+    keywidth = unit(0.24, "cm"), keyheight = unit(0.24, "cm"),
+    override.aes = list(size = 2)
+  ))
+  compact_legend <- theme(
+    legend.text = element_text(size = 5.5),
+    legend.title = element_text(size = 7),
+    legend.spacing.y = unit(0.01, "cm"),
+    legend.key.size = unit(0.24, "cm")
+  )
+  return((plot1 + plot2) & nature_dim() & common_legend & compact_legend)
 }
 
 my_distPlot2 <- function(exp,pro){
@@ -160,7 +174,10 @@ my_distPlot2 <- function(exp,pro){
   plot1 <- VlnPlot(exp, features = c("nCount_RNA", "nFeature_RNA", "percent.mt"), ncol = 3, pt.size = 0, cols = nature_cols(n))+ NoLegend()
   plot2 <- VlnPlot(pro, features = c("nCount_RNA", "nFeature_RNA", "percent.mt"), ncol = 3, pt.size = 0, cols = nature_cols(n))+ NoLegend()
   # nature_dim() 含完整 theme_classic，会重置 legend，故末尾再 NoLegend() 压掉(x 轴已标样本名)
-  return((plot1/plot2) & nature_dim() & NoLegend())
+  # 细胞类型名称较长，三列并排时水平标签会相互重叠；统一斜排并右对齐。
+  return((plot1/plot2) & nature_dim() & NoLegend() &
+           theme(axis.text.x = element_text(angle = 45, hjust = 1, vjust = 1),
+                 axis.title.x = element_blank()))
 }
 
 my_distPlot3 <- function(sctpro,redu,group,nPCA){
@@ -196,12 +213,40 @@ my_distPlot3 <- function(sctpro,redu,group,nPCA){
   }
 }
 
-my_distPlot4 <- function(df){
+my_distPlot4 <- function(df, show_legend = TRUE){
   cluster_num <- as.matrix(table(df$Cluster,df$Sample))
   freqTable <- as.data.frame(prop.table(x = cluster_num, margin = 2))
   colnames(freqTable)<- c("Cluster","Sample","Freq")
   freqTable$Cluster <- as.factor(freqTable$Cluster)
   freqTable$Sample <- as.factor(freqTable$Sample)
+
+  n_samples <- nlevels(freqTable$Sample)
+  n_clusters <- nlevels(freqTable$Cluster)
+  x_breaks <- levels(freqTable$Sample)
+  x_angle <- if (n_samples <= 8) 0 else 90
+  x_axis_theme <- theme(
+    axis.text.x = element_text(
+      angle = x_angle,
+      hjust = if (x_angle == 0) 0.5 else 1,
+      vjust = if (x_angle == 0) 0.5 else 1,
+      size = if (n_samples > 60) 6 else if (n_samples > 30) 7 else 8
+    )
+  )
+  legend_theme <- if (show_legend) {
+    theme(
+      legend.position = "right",
+      legend.spacing.x = unit(0.12, "cm"),
+      legend.spacing.y = unit(0.08, "cm"),
+      legend.text = element_text(size = 8),
+      legend.title = element_text(size = 10),
+      legend.key.size = unit(0.45, "cm"),
+      legend.key.width = unit(0.45, "cm"),
+      legend.key.height = unit(0.45, "cm")
+    )
+  } else {
+    theme(legend.position = "none")
+  }
+  legend_cols <- if (n_clusters > 24) 3 else 2
   
   # Fraction of cell populations(%) Sankey Diagram
   plot1 <- ggplot(freqTable, aes(x = Sample, y = 100 * Freq, fill = Cluster, colour = Cluster,
@@ -211,13 +256,12 @@ my_distPlot4 <- function(df){
   # facet_wrap(~group, scales = 'free_x', ncol = 2) +  #分面图
   scale_fill_manual(values = clusterCols) +
   scale_color_manual(values = clusterCols) +
+  scale_x_discrete(breaks = x_breaks) +
   labs(x = '', y = 'Fraction of cell populations(%)') +
-  guides(fill = guide_legend(ncol = 2, override.aes = list(linewidth = 2))) +
+  guides(fill = guide_legend(ncol = legend_cols, override.aes = list(linewidth = 1.5))) +
   nature_theme(base_size = 9) +
-  theme(legend.position = 'right',
-        legend.spacing.x = unit(0.2, 'cm'),
-        axis.text.x = element_text(angle = 30, vjust = 0.5, hjust = 0.9),
-        axis.title.y = element_text(size = 10))
+  x_axis_theme + legend_theme +
+  theme(axis.title.y = element_text(size = 10))
 
   # Fraction of cell populations(%)
   plot2 <- ggbarplot(freqTable, x = "Sample", y = "Freq",
@@ -231,17 +275,16 @@ my_distPlot4 <- function(df){
                lab.vjust = 0.5, # y value vertical justification of labels.
                # top = 5,
                palette = clusterCols) +
+  scale_x_discrete(breaks = x_breaks) +
   nature_theme(base_size = 9) +
   labs(x = '', y = 'Fraction of cell populations') +
-  guides(color = guide_legend(ncol = 2,
+  guides(color = guide_legend(ncol = legend_cols,
                               # keywidth = 2,
                               # keyheight = 2,
                               # default.unit = "inch",
-                              override.aes = list(linewidth = 2))) +
-  theme(legend.position = 'right',
-        legend.spacing.x = unit(0.2, 'cm'),
-        axis.text.x = element_text(angle = 30, vjust = 0.5, hjust = 0.88),
-        axis.title.y = element_text(size = 10))
+                              override.aes = list(linewidth = 1.5))) +
+  x_axis_theme + legend_theme +
+  theme(axis.title.y = element_text(size = 10))
 
   plot1/plot2
 }
@@ -252,12 +295,38 @@ my_distPlot5 <- function(pro){
   p & nature_dim()
 }
 
-my_distPlot6 <- function(pro,group){
-  ncol_grp <- length(unique(as.character(pro@meta.data[[group]])))
-  p1 <- DimPlot(pro, reduction = 'umap', group.by = group, cols = nature_cols(ncol_grp), repel = T) #
+my_group_facet_cols <- function(n_groups){
+  if (n_groups <= 1) 1 else if (n_groups <= 4) 2 else if (n_groups <= 9) 3 else if (n_groups <= 20) 4 else 5
+}
+
+my_group_plot_size <- function(n_groups){
+  ncol_facet <- my_group_facet_cols(n_groups)
+  nrow_facet <- ceiling(n_groups / ncol_facet)
+  list(
+    width = max(1400, min(3600, ncol_facet * 420)),
+    height = max(1200, min(7000, 520 + nrow_facet * 330))
+  )
+}
+
+my_distPlot6 <- function(pro, group, show_legend = TRUE){
+  n_groups <- length(unique(as.character(pro@meta.data[[group]])))
+  ncol_facet <- my_group_facet_cols(n_groups)
+  nrow_facet <- ceiling(n_groups / ncol_facet)
+  p1 <- DimPlot(pro, reduction = 'umap', group.by = group, cols = nature_cols(n_groups), repel = T)
   p2 <- DimPlot(pro, reduction = 'umap', group.by = 'Cluster', split.by = group, cols = clusterCols,
-             label = T, ncol = 4, repel = T)
-  (p1/p2) & nature_dim()
+             label = T, ncol = ncol_facet, repel = T)
+  p <- ((p1 / p2) + plot_layout(heights = c(1, max(0.65, nrow_facet * 330 / 520)))) & nature_dim()
+  if (show_legend) {
+    p <- p & theme(
+      legend.text = element_text(size = 8),
+      legend.title = element_text(size = 10),
+      legend.spacing.y = unit(0.08, "cm"),
+      legend.key.size = unit(0.45, "cm")
+    )
+  } else {
+    p <- p & NoLegend()
+  }
+  p
 }
 
 my_distPlot7 <- function(pro, minPct, logFc, test, pos, ntop, rawC = "All") {

@@ -92,6 +92,23 @@ function safeLabels(val: unknown): string[] | undefined {
   return val.map((v) => (v === null || v === undefined ? "NA" : String(v)));
 }
 
+/** 后端会把单元素数组压成标量；可视化字段统一还原成数组，避免对字符串调用 .map()。 */
+function asArray<T = unknown>(val: unknown): T[] {
+  if (Array.isArray(val)) return val as T[];
+  if (val === null || val === undefined || val === "") return [];
+  return [val as T];
+}
+
+function safeNumber(val: unknown): number | undefined {
+  const raw = Array.isArray(val) ? val[0] : val;
+  if (typeof raw === "number" && Number.isFinite(raw)) return raw;
+  if (typeof raw === "string" && raw.trim() !== "") {
+    const n = Number(raw);
+    if (Number.isFinite(n)) return n;
+  }
+  return undefined;
+}
+
 /** RFC 4180 CSV 单元格转义 */
 function escapeCsvCell(val: unknown): string {
   if (val === null || val === undefined) return "";
@@ -577,6 +594,37 @@ function cleanClusterBase(raw: string): string {
   return raw.replace(/\.rds$/i, "").replace(/_harmony$/i, "");
 }
 
+/** 与 R 侧 clusterCols 保持一致，用于样本占比图的紧凑图例 */
+const CLUSTER_COLORS = [
+  "#D51F26", "#272E6A", "#208A42", "#89288F", "#F47D2B", "#FEE500", "#8A9FD1", "#C06CAB", "#E6C2DC",
+  "#90D5E4", "#89C75F", "#F37B7D", "#9983BD", "#D24B27", "#3BBCA8", "#6E4B9E", "#0C727C", "#7E1416",
+  "#D8A767", "#7DD06F", "#844081", "#688EC1", "#C17E73", "#484125", "#6CD3A7", "#597873", "#7B6FD0",
+  "#CF4A31", "#D0CD47", "#722A2D", "#CBC594", "#D19EC4", "#5A7E36", "#D4477D", "#403552", "#76D73C",
+  "#96CED5", "#CE54D1", "#C48736", "#FFB300", "#803E75", "#FF6800", "#A6BDD7", "#C10020", "#CEA262",
+  "#817066", "#007D34", "#F6768E", "#00538A", "#FF7A5C", "#53377A", "#FF8E00", "#B32851", "#F4C800",
+  "#7F180D", "#93AA00", "#593315", "#F13A13", "#232C16", "#faa818", "#41a30d", "#fbdf72", "#367d7d",
+  "#d33502", "#6ebcbc", "#37526d", "#916848", "#f5b390", "#342739", "#bed678", "#a6d9ee", "#0d74b6",
+  "#60824f", "#725ca5", "#e0598b", "#371377", "#7700FF", "#9E0142", "#FF0080", "#DC494C", "#F88D51",
+  "#FAD510", "#FFFF5F", "#88CFA4", "#238B45", "#02401B", "#0AD7D3", "#046C9A", "#A2A475", "grey35",
+];
+
+const NATURE_CAT = ["#3182BD", "#33B5A5", "#D24B40", "#E28E2C", "#767676", "#272727"];
+
+/** 与 R 侧 nature_cols() 对齐的分类色；样本数超过 6 时按分段线性插值。 */
+function natureColors(n: number): string[] {
+  if (n <= 0) return [];
+  if (n <= NATURE_CAT.length) return NATURE_CAT.slice(0, n);
+  const rgb = NATURE_CAT.map(hex => [1, 3, 5].map(i => parseInt(hex.slice(i, i + 2), 16)));
+  const last = rgb.length - 1;
+  return Array.from({ length: n }, (_, i) => {
+    const pos = (i / (n - 1)) * last;
+    const lo = Math.min(last - 1, Math.floor(pos));
+    const frac = pos - lo;
+    const values = rgb[lo].map((v, c) => Math.round(v + (rgb[lo + 1][c] - v) * frac));
+    return `#${values.map(v => v.toString(16).padStart(2, "0")).join("")}`;
+  });
+}
+
 /** 降维结果 — deck.gl 交互式散点图（主），R PNG 可下载 */
 function ReduceResult({ data, taskId }: { data: Record<string, unknown> | null; taskId?: string }) {
   const stats   = data?.stats as { method?: string; cells?: number; n_dims?: number } | undefined;
@@ -661,11 +709,31 @@ function ReduceResult({ data, taskId }: { data: Record<string, unknown> | null; 
 function ClusterResult({ data, task }: { data: Record<string, unknown> | null; task: Task }) {
   const taskId = task.id;
   // ── 统计 ──
-  const stats = data?.stats as { clusters?: number; cluster_levels?: string[]; cells?: number } | undefined;
+  const stats = useMemo(() => {
+    const raw = data?.stats;
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+    const s = raw as Record<string, unknown>;
+    return {
+      clusters: safeNumber(s.clusters),
+      cluster_levels: asArray(s.cluster_levels).map(String),
+      cells: safeNumber(s.cells),
+      group_by: safeString(s.group_by),
+      group_levels: asArray(s.group_levels).map(String),
+      group_colors: asArray(s.group_colors).map(String),
+    };
+  }, [data?.stats]);
+  const clusterLegend = useMemo(
+    () => (stats?.cluster_levels ?? []).map((name, i) => ({
+      name,
+      color: CLUSTER_COLORS[i % CLUSTER_COLORS.length],
+    })),
+    [stats?.cluster_levels],
+  );
 
   // ── 图片 URL 构建（从 API 响应中动态提取文件名） ──
   // plot_path* 为 PNG 预览；plot_download_path* 为用户选择格式的下载文件
-  const mkSrc = (name: string) => taskId ? `/api/tasks/${taskId}/plot?name=${encodeURIComponent(name)}` : null;
+  const imageCacheKey = useRef(Date.now()).current;
+  const mkSrc = (name: string) => taskId ? `/api/tasks/${taskId}/plot?name=${encodeURIComponent(name)}&v=${imageCacheKey}` : null;
   const extractName = (val: unknown) => { const s = safeString(val); return s ? s.split("/").pop()! : null; };
   const umapName   = extractName(data?.plot_path)  ?? "plot_cluster.png";
   const sankeyName = extractName(data?.plot_path2) ?? "plot_cluster_sankey.png";
@@ -688,12 +756,12 @@ function ClusterResult({ data, task }: { data: Record<string, unknown> | null; t
 
   // ── 表格数据 ──
   type FreqRow = { Cluster?: string; Sample?: string; CellNumber?: number; Freq?: number };
-  const clusterNum = (data?.cluster_num ?? []) as FreqRow[];
-  const freqTable  = (data?.freq_table   ?? []) as FreqRow[];
+  const clusterNum = asArray<FreqRow>(data?.cluster_num);
+  const freqTable  = asArray<FreqRow>(data?.freq_table);
 
   // meta.data 表格
-  const metaSample = data?.meta_data_sample as Record<string, unknown>[] | undefined;
-  const metaTotalRows = (data?.meta_data_total_rows as number) ?? 0;
+  const metaSample = asArray<Record<string, unknown>>(data?.meta_data_sample);
+  const metaTotalRows = safeNumber(data?.meta_data_total_rows) ?? 0;
   const [metaPage, setMetaPage] = useState(0);
   const metaPageSize = 10;
   const metaCols = metaSample && metaSample.length > 0 ? Object.keys(metaSample[0]) : [];
@@ -753,6 +821,14 @@ function ClusterResult({ data, task }: { data: Record<string, unknown> | null; t
 
   // ── deck.gl 交互式散点图数据 ──
   const rawScatter = useMemo(() => safeScatter(data?.scatter_data), [data]);
+  const groupLegend = useMemo(() => {
+    const fallbackValues = stats?.group_by === "Group" ? rawScatter?.group : rawScatter?.sample;
+    const levels = asArray<string>(stats?.group_levels?.length
+      ? stats.group_levels
+      : Array.from(new Set(fallbackValues ?? [])).sort());
+    const colors = stats?.group_colors?.length ? asArray<string>(stats.group_colors) : natureColors(levels.length);
+    return levels.map((name, i) => ({ name, color: colors[i] ?? "#767676" }));
+  }, [stats?.group_by, stats?.group_levels, stats?.group_colors, rawScatter]);
 
   // ── Tab 状态 ──
   type TabId = "interactive" | "stats" | "sankey" | "group" | "metadata" | "subtype";
@@ -1019,18 +1095,39 @@ function ClusterResult({ data, task }: { data: Record<string, unknown> | null; t
       {activeTab === "sankey" && (
         <div className="space-y-1">
           <SectionTitle>样本 Cluster 占比图 — Fraction of cell populations (%)</SectionTitle>
-          <div className="relative w-full">
-            <AuthImg src={sankeySrc} alt="Sample Cluster Proportion"
-              className="w-full rounded border" style={{ border: "1px solid var(--clr-border)", background: "#fff" }} />
-            {(sankeyDownloadSrc || sankeySrc) && (
-              <AuthDownloadLink
-                url={(sankeyDownloadSrc || sankeySrc)!}
-                filename={sankeyDownloadName || sankeyName}
-                className="absolute bottom-3 right-3 inline-flex items-center justify-center w-9 h-9 rounded-lg transition-all hover:scale-110"
-                style={{ background: "rgba(255,255,255,0.92)", boxShadow: "0 2px 8px rgba(0,0,0,0.10)", color: "var(--clr-amber)" }}
+          <div className="flex items-start gap-2 w-full">
+            <div className="relative flex-1 min-w-0">
+              <AuthImg src={sankeySrc} alt="Sample Cluster Proportion"
+                className="w-full rounded border" style={{ border: "1px solid var(--clr-border)", background: "#fff" }} />
+              {(sankeyDownloadSrc || sankeySrc) && (
+                <AuthDownloadLink
+                  url={(sankeyDownloadSrc || sankeySrc)!}
+                  filename={sankeyDownloadName || sankeyName}
+                  className="absolute bottom-3 right-3 inline-flex items-center justify-center w-9 h-9 rounded-lg transition-all hover:scale-110"
+                  style={{ background: "rgba(255,255,255,0.92)", boxShadow: "0 2px 8px rgba(0,0,0,0.10)", color: "var(--clr-amber)" }}
+                >
+                  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+                </AuthDownloadLink>
+              )}
+            </div>
+            {clusterLegend.length > 0 && (
+              <div
+                className="shrink-0 rounded border"
+                style={{ width: 100, maxHeight: 300, overflowY: "scroll", scrollbarGutter: "stable", background: "#fff", borderColor: "var(--clr-border)" }}
+                aria-label="Cluster 图例"
               >
-                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
-              </AuthDownloadLink>
+                <div className="sticky top-0 px-2 py-1 text-[9px] font-semibold" style={{ background: "#fff", color: "var(--clr-text)" }}>
+                  Cluster
+                </div>
+                <div className="px-1.5 pb-2 space-y-[2px]">
+                  {clusterLegend.map(item => (
+                    <div key={item.name} className="flex items-center gap-1 text-[9px] leading-none">
+                      <span className="shrink-0 rounded-sm" style={{ width: 9, height: 9, background: item.color }} />
+                      <span className="truncate" style={{ color: "var(--clr-text)" }}>{item.name}</span>
+                    </div>
+                  ))}
+                </div>
+              </div>
             )}
           </div>
         </div>
@@ -1040,19 +1137,53 @@ function ClusterResult({ data, task }: { data: Record<string, unknown> | null; t
       {activeTab === "group" && (
         <div className="space-y-1">
           <SectionTitle>分组 Cluster UMAP 图</SectionTitle>
-          <div className="relative w-full">
-            <AuthImg src={groupSrc} alt="Group Cluster UMAP"
-              className="w-full rounded border" style={{ border: "1px solid var(--clr-border)", background: "#fff" }} />
-            {(groupDownloadSrc || groupSrc) && (
-              <AuthDownloadLink
-                url={(groupDownloadSrc || groupSrc)!}
-                filename={groupDownloadName || groupName}
-                className="absolute bottom-3 right-3 inline-flex items-center justify-center w-9 h-9 rounded-lg transition-all hover:scale-110"
-                style={{ background: "rgba(255,255,255,0.92)", boxShadow: "0 2px 8px rgba(0,0,0,0.10)", color: "var(--clr-amber)" }}
-              >
-                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
-              </AuthDownloadLink>
-            )}
+          <div className="flex items-start gap-2 w-full">
+            <div className="relative flex-1 min-w-0">
+              <AuthImg src={groupSrc} alt="Group Cluster UMAP"
+                className="w-full rounded border" style={{ border: "1px solid var(--clr-border)", background: "#fff" }} />
+              {(groupDownloadSrc || groupSrc) && (
+                <AuthDownloadLink
+                  url={(groupDownloadSrc || groupSrc)!}
+                  filename={groupDownloadName || groupName}
+                  className="absolute bottom-3 right-3 inline-flex items-center justify-center w-9 h-9 rounded-lg transition-all hover:scale-110"
+                  style={{ background: "rgba(255,255,255,0.92)", boxShadow: "0 2px 8px rgba(0,0,0,0.10)", color: "var(--clr-amber)" }}
+                >
+                  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+                </AuthDownloadLink>
+              )}
+            </div>
+            <div className="shrink-0 flex flex-col gap-2" style={{ width: 168 }}>
+              {groupLegend.length > 0 && (
+                <div className="rounded border" style={{ maxHeight: 300, overflowY: "auto", background: "#fff", borderColor: "var(--clr-border)" }}>
+                  <div className="sticky top-0 px-2 py-1 text-[10px] font-semibold" style={{ background: "#fff", color: "var(--clr-text)" }}>
+                    {stats?.group_by ?? "Sample"}
+                  </div>
+                  <div className="px-2 pb-2 space-y-[3px]">
+                    {groupLegend.map(item => (
+                      <div key={item.name} className="flex items-start gap-1 text-[10px] leading-tight">
+                        <span className="shrink-0 rounded-full mt-[1px]" style={{ width: 9, height: 9, background: item.color }} />
+                        <span className="break-all" style={{ color: "var(--clr-text)" }}>{item.name}</span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+              {clusterLegend.length > 0 && (
+                <div className="rounded border" style={{ maxHeight: 300, overflowY: "auto", background: "#fff", borderColor: "var(--clr-border)" }}>
+                  <div className="sticky top-0 px-2 py-1 text-[10px] font-semibold" style={{ background: "#fff", color: "var(--clr-text)" }}>
+                    Cluster
+                  </div>
+                  <div className="px-2 pb-2 space-y-[3px]">
+                    {clusterLegend.map(item => (
+                      <div key={item.name} className="flex items-center gap-1 text-[10px] leading-tight">
+                        <span className="shrink-0 rounded-full" style={{ width: 9, height: 9, background: item.color }} />
+                        <span style={{ color: "var(--clr-text)" }}>{item.name}</span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
           </div>
         </div>
       )}
@@ -1500,7 +1631,12 @@ function MarkersResult({ task, data, taskCache, clusterLevels: parentClusterLeve
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ project_id: task.project_id, step, params })
       });
-      if (!res.ok) throw new Error(`提交失败: ${res.statusText}`);
+      if (!res.ok) {
+        const payload = await res.json().catch(() => null) as { detail?: unknown; message?: unknown } | null;
+        const detail = payload?.detail ?? payload?.message;
+        const reason = typeof detail === "string" ? detail : detail ? JSON.stringify(detail) : res.statusText;
+        throw new Error(`提交失败: ${reason}`);
+      }
       const t = await res.json();
 
       const pollTask = async (id: string): Promise<Task> => {
@@ -2587,10 +2723,18 @@ function GenericStepResult({ data, stepId, taskId, task }: { data: Record<string
     : [];
   // 通路特异图的 key：只在下拉面板里展示，不在下方主网格重复出现
   const isPwSpecificKey = (k: string) => /^(pathway_heatmap|pathway_contribution|gene_vln|gene_dot)(_\d+)?$/.test(k);
+  // 首个通路的图不带编号后缀；带后缀的 _2、_3... 属于其它通路
+  const isBasePwKey = (k: string) => /^(pathway_heatmap|pathway_contribution|gene_vln|gene_dot)$/.test(k);
+  const pickPwPlots = (paths: Record<string, unknown>) => Object.fromEntries(
+    Object.entries(paths)
+      .filter(([k]) => isBasePwKey(k))
+      .map(([k, v]) => [k, unwrapStr(v)])
+      .filter(([, v]) => !!v)
+  ) as Record<string, string>;
   // run 已生成的默认通路(=pathways[0])那套通路特异图，作为下拉面板的初始内容
   const initialPwPlots = (plotPaths
-    ? Object.fromEntries(Object.entries(plotPaths).filter(([k]) => isPwSpecificKey(k)))
-    : {}) as Record<string, string>;
+    ? pickPwPlots(plotPaths)
+    : {});
   const hasInitialPw = Object.keys(initialPwPlots).length > 0;
   const [pwSel, setPwSel] = useState<string>(pathways[0] ?? "");
   const [pwLoading, setPwLoading] = useState(false);
@@ -2660,9 +2804,7 @@ function GenericStepResult({ data, stepId, taskId, task }: { data: Record<string
       const rRes = await authedFetch(`/api/tasks/${t.id}/result`);
       const final = await rRes.json();
       const rawpp = final.plot_paths as Record<string, unknown> | undefined;
-      const pp = rawpp
-        ? Object.fromEntries(Object.entries(rawpp).map(([k, v]) => [k, unwrapStr(v)]).filter(([, v]) => !!v))
-        : {};
+      const pp = rawpp ? pickPwPlots(rawpp) : {};
       setPwTaskId(t.id);
       setPwName(pwSel);
       setPwPlots(pp as Record<string, string>);

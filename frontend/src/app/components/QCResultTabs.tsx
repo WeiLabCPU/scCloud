@@ -14,19 +14,20 @@ import DeckGL from "@deck.gl/react";
 import { authedFetch } from "../lib/api";
 import ImageLightbox from "./ImageLightbox";
 
-/* 样本色板 — 与 DeckScatterPlot 一致 */
-const SAMPLE_PALETTE: [number, number, number][] = [
-  [249, 115, 22],  // salmon/orange
-  [6, 182, 212],   // cyan
-  [236, 72, 153],  // pink
-  [16, 185, 129],  // emerald
-  [139, 92, 246],  // violet
-  [59, 130, 246],  // blue
-  [245, 158, 11],  // amber
-  [225, 29, 72],   // rose
-  [14, 165, 233],  // sky
-  [132, 204, 22],  // lime
+/* 样本色板 — 与 R 侧 sampleCols 保持一致 */
+const SAMPLE_COLORS = [
+  "#D52126", "#FEE52C", "#117733", "#CC61B0", "#99C945", "#2F8AC4", "#332288", "#E68316", "#88CCEE",
+  "#661101", "#F97B72", "#DDCC77", "#11A579", "#89288F", "#E73F74", "#A6CDE2", "#1E78B4", "#74C476",
+  "#34A047", "#F59899", "#E11E26", "#FCBF6E", "#F47E1F", "#CAB2D6", "#6A3E98", "#FAF39B", "#B15928",
+  "#1a1334", "#01545a", "#017351", "#03c383", "#aad962", "#fbbf45", "#ef6a32", "#ed0345", "#a12a5e",
+  "#710162", "#3B9AB2", "#2a7185", "#a64027", "#fbdf72", "#60824f", "#9cdff0", "#022336", "#725ca5",
+  "#78B7C5", "#EBCC2A", "#E1AF00", "#F21A00", "#FF0000", "#00A08A", "#F2AD00", "#F98400", "#5BBCD6",
 ];
+const SAMPLE_PALETTE: [number, number, number][] = SAMPLE_COLORS.map(hex => [
+  parseInt(hex.slice(1, 3), 16),
+  parseInt(hex.slice(3, 5), 16),
+  parseInt(hex.slice(5, 7), 16),
+]);
 
 // ===== 类型定义 =====
 
@@ -237,7 +238,8 @@ export default function QCResultTabs({ taskId, token }: QCResultTabsProps) {
   }, [taskId, token]);
 
   const handleDownload = async (plotPath: unknown, fallbackName: string) => {
-    const url = plotUrl(taskId, plotPath);
+    const baseUrl = plotUrl(taskId, plotPath);
+    const url = baseUrl ? `${baseUrl}&v=${Date.now()}` : null;
     if (!url) return;
     try {
       const res = await authedFetch(url);
@@ -691,21 +693,21 @@ function CorrScatterPanel({ xData, yData, samples, xLabel, yLabel, corr }: CorrS
         <div
           className="absolute top-2 right-2 z-10 rounded-md overflow-hidden flex flex-col"
           style={{
-            width: 220,
+            width: 150,
             maxWidth: "calc(100% - 44px)",
-            // 外层高 420px，画布高 400px；预留画布底部及上下边距。
-            maxHeight: "calc(100% - 36px)",
+            // 图例缩小，避免大面积遮挡散点；样本多时在图例内部滚动。
+            maxHeight: 170,
             background: "rgba(255,255,255,0.92)",
             backdropFilter: "blur(8px)",
             border: "1px solid rgba(45,41,38,0.08)",
             boxShadow: "0 2px 8px rgba(0,0,0,0.06)",
           }}
         >
-          <p className="text-[11px] font-semibold uppercase tracking-wider shrink-0 px-2.5 py-1.5" style={{ color: "var(--clr-text-faint)" }}>
+          <p className="text-[10px] font-semibold uppercase tracking-wide shrink-0 px-2 py-1" style={{ color: "var(--clr-text-faint)" }}>
             Identity
           </p>
           <div
-            className="overflow-y-auto flex-1 min-h-0 px-2.5 pb-1.5"
+            className="overflow-y-auto flex-1 min-h-0 px-2 pb-1"
             style={{ overscrollBehavior: "contain" }}
             role="region"
             aria-label="样本相关性图例"
@@ -714,8 +716,8 @@ function CorrScatterPanel({ xData, yData, samples, xLabel, yLabel, corr }: CorrS
             {sampleList.map((s) => {
               const c = colorMap.get(s) || [128, 128, 128];
               return (
-                <div key={s} className="flex items-center gap-1.5 text-xs py-0.5">
-                  <span className="inline-block w-2 h-2 rounded-full flex-shrink-0" style={{ background: `rgb(${c[0]},${c[1]},${c[2]})` }} />
+                <div key={s} className="flex items-center gap-1 text-[10px] leading-tight py-px">
+                  <span className="inline-block w-1.5 h-1.5 rounded-full flex-shrink-0" style={{ background: `rgb(${c[0]},${c[1]},${c[2]})` }} />
                   <span className="min-w-0" style={{ color: "var(--clr-text)", overflowWrap: "anywhere" }}>{s}</span>
                 </div>
               );
@@ -738,7 +740,7 @@ function MitoTable({ rows }: { rows: MitoRow[] }) {
   if (!rows || rows.length === 0) return <p className="text-xs py-4 text-center" style={{ color: "var(--clr-text-faint)" }}>暂无数据</p>;
   const cols = ["mt<=5%", "mt<=10%", "mt<=15%", "mt<=20%", "mt<=30%", "mt<=50%"] as const;
   return (
-    <div className="table-wrap">
+    <div className="table-wrap qc-scroll-table" tabIndex={0} role="region" aria-label="各样本线粒体分布表">
       <table>
         <thead><tr><th>Sample</th>{cols.map((c) => <th key={c} className="text-right">{c}</th>)}</tr></thead>
         <tbody>
@@ -757,7 +759,7 @@ function MitoTable({ rows }: { rows: MitoRow[] }) {
 function UmiTable({ rows }: { rows: UmiRow[] }) {
   if (!rows || rows.length === 0) return <p className="text-xs py-4 text-center" style={{ color: "var(--clr-text-faint)" }}>暂无数据</p>;
   return (
-    <div className="table-wrap">
+    <div className="table-wrap qc-scroll-table" tabIndex={0} role="region" aria-label="UMI/Gene 统计表">
       <table>
         <thead><tr><th>Sample</th><th className="text-right">UMI Max</th><th className="text-right">UMI Med</th><th className="text-right">UMI Min</th><th className="text-right">Gene Max</th><th className="text-right">Gene Med</th><th className="text-right">Gene Min</th></tr></thead>
         <tbody>

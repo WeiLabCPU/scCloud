@@ -351,7 +351,9 @@ RunMonocle <- function(pro, group_beam = "CellType", group_traj = "CellType",
 
   # 2. 创建 Monocle 对象
   send_msg(10, "创建 Monocle 对象...")
-  cd <- newCellDataSet(as.matrix(expr_matrix),
+  # 保留稀疏矩阵，避免大数据集在 newCellDataSet/estimateDispersions 中展开成
+  # 数十 GB 的稠密矩阵并触发 OOM；monocle 2 的 CellDataSet 原生支持 dgCMatrix。
+  cd <- newCellDataSet(expr_matrix,
                        phenoData = pd,
                        featureData = fd,
                        lowerDetectionLimit = 0.5,
@@ -360,7 +362,9 @@ RunMonocle <- function(pro, group_beam = "CellType", group_traj = "CellType",
 
   cd <- estimateSizeFactors(cd)
   cd <- estimateDispersions(cd)
-  MonocleResult$data1 <- cd
+  # 此处不要提前保存 cd：后续 detectGenes/setOrderingFilter 会因对象被引用而整份复制，
+  # 大数据集会在这一步额外占用数十 GB。分析结束、对象不再修改后再保存。
+  gc(verbose = FALSE)
 
   # 3. 数据过滤
   send_msg(15, "基因过滤...")
@@ -615,6 +619,7 @@ RunMonocle <- function(pro, group_beam = "CellType", group_traj = "CellType",
   }
 
   send_msg(100, "Monocle 分析完成")
+  MonocleResult$data1 <- cd
   return(MonocleResult)
 }
 
