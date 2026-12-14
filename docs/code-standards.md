@@ -99,3 +99,4 @@
 | 行为修复和条件脚本分支必须由真实执行路径验证触发条件、关键副作用及回退边界，不能以源码字符串断言代替 | Level 3 行为单测 | [`tests/test_ui_preview_run_behavior.py`](../tests/test_ui_preview_run_behavior.py)；PR 验收还须记录 `Break it on purpose` 结果 |
 | 跨端数据集/计算资源改动必须核验配置路径、真实资产、失败/并发边界与 UI 数据流，不得以占位资产或后端路由测试替代端到端验证 | Level 4 文字规范 | PR 审查判断；涉及可观测边界时补充行为测试，并记录 UI `Not run` 与 `Break it on purpose` 结果 |
 | 跨端 JSON/UI 语义完备性、Grep 盲区穿透与 `Break it on purpose` 自觉 | Level 4 文字规范 | PR 审查判断（二次违背时强制升级进 Level 2/3 测试套件） |
+
