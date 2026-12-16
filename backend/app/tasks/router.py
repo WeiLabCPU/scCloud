@@ -135,10 +135,14 @@ async def _sync_pipeline_after_rerun(db: Session, task: Task) -> None:
     """单步重跑完成后清除失败状态，并自动继续执行 Pipeline 剩余步骤。"""
     if not task.pipeline_id:
         return
-    pipeline = db.query(Pipeline).filter(Pipeline.id == task.pipeline_id).first()
-    if not pipeline:
-        return
-    if pipeline.status == "cancelled":
+    pipeline = (
+        db.query(Pipeline)
+        .filter(Pipeline.id == task.pipeline_id)
+        .populate_existing()
+        .with_for_update()
+        .first()
+    )
+    if not pipeline or pipeline.status == "cancelled":
         return
     if task.status == "failed":
         pipeline.status = "failed"
@@ -208,8 +212,16 @@ async def _sync_pipeline_after_rerun(db: Session, task: Task) -> None:
     db.commit()
 
     ok = await _run_steps(pipeline.id, remaining, db, pipeline)
-    db.refresh(pipeline)
-    if pipeline.status == "cancelled" or not ok:
+    if not ok:
+        return
+    pipeline = (
+        db.query(Pipeline)
+        .filter(Pipeline.id == task.pipeline_id)
+        .populate_existing()
+        .with_for_update()
+        .first()
+    )
+    if not pipeline or pipeline.status == "cancelled":
         return
 
     if is_phase1:
