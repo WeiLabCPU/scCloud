@@ -203,7 +203,10 @@ my_distPlot3 <- function(sctpro,redu,group,nPCA){
     print(p & nature_dim())
   }
    if(redu=="tsne"){
-    pro1 <- RunTSNE(object = pro, reduction = "pca", dims = 1:nPCA, perplexity = 30, verbose = FALSE)
+    tsne_perplexity <- min(30, floor((ncol(pro) - 1) / 3))
+    if (tsne_perplexity < 1) stop("细胞数不足，无法运行 t-SNE")
+    pro1 <- RunTSNE(object = pro, reduction = "pca", dims = 1:nPCA, perplexity = tsne_perplexity,
+                    check_duplicates = FALSE, verbose = FALSE)
     if(group=="Sample"){
       p <- DimPlot(pro1, reduction = 'tsne', group.by = 'Sample', cols = nature_cols(ncol_grp))
     }else if(group=="Group"){

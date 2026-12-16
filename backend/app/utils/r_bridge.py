@@ -293,6 +293,7 @@ def create_task(
     user_id: int,
     step: str,
     params: dict | None = None,
+    pipeline_id: str | None = None,
 ) -> Task:
     """
     创建分析任务记录。
@@ -307,6 +308,7 @@ def create_task(
         status="pending",
         params=params,
         progress=0,
+        pipeline_id=pipeline_id,
     )
     db.add(task)
     db.commit()

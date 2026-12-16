@@ -865,12 +865,27 @@ function(req) {
   report(30, paste0("运行降维 (", method, ")..."))
 
   # 执行降维 — 逻辑与 data_plot.R::my_distPlot3() 一致
-  pro <- RunPCA(object = pro, verbose = FALSE)
+  # 多样本 SCTransform 偶尔只保留极少量 scale.data 行；先补齐，避免 PCA 只得到 2 维。
+  pro <- EnsureSCTScaleData(pro)
+  default_assay <- DefaultAssay(pro)
+  variable_features <- VariableFeatures(pro, assay = default_assay)
+  max_pcs <- max(1, min(n_dims, length(variable_features), ncol(pro) - 1))
+  pro <- RunPCA(object = pro, npcs = max_pcs, verbose = FALSE)
+  available_dims <- ncol(Embeddings(pro, "pca"))
+  if (available_dims < 2) {
+    stop(sprintf("PCA 可用维度不足（仅 %d 维），无法继续降维", available_dims))
+  }
+  n_dims <- min(n_dims, available_dims)
 
   if (method == "umap") {
     pro <- RunUMAP(object = pro, reduction = "pca", dims = 1:n_dims, verbose = FALSE)
   } else if (method == "tsne") {
-    pro <- RunTSNE(object = pro, reduction = "pca", dims = 1:n_dims, perplexity = 30, verbose = FALSE)
+    tsne_perplexity <- min(30, floor((ncol(pro) - 1) / 3))
+    if (tsne_perplexity < 1) stop("细胞数不足，无法运行 t-SNE")
+    pro <- RunTSNE(
+      object = pro, reduction = "pca", dims = 1:n_dims,
+      perplexity = tsne_perplexity, check_duplicates = FALSE, verbose = FALSE
+    )
   }
 
   # 确认 reduction 创建成功
@@ -978,6 +993,7 @@ function(req) {
   report(20, "运行 Harmony 批次校正 + 聚类...")
 
   # 调用原始函数 — data_summary.R::runHarmony()
+  pro <- EnsureSCTScaleData(pro)
   pro <- runHarmony(pro, "harmony", group_by, n_dims, resolution)
 
   report(70, "生成聚类图...")
