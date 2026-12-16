@@ -880,8 +880,7 @@ function(req) {
   if (method == "umap") {
     pro <- RunUMAP(object = pro, reduction = "pca", dims = 1:n_dims, verbose = FALSE)
   } else if (method == "tsne") {
-    tsne_perplexity <- min(30, floor((ncol(pro) - 1) / 3))
-    if (tsne_perplexity < 1) stop("细胞数不足，无法运行 t-SNE")
+    tsne_perplexity <- compute_tsne_perplexity(ncol(pro))
     pro <- RunTSNE(
       object = pro, reduction = "pca", dims = 1:n_dims,
       perplexity = tsne_perplexity, check_duplicates = FALSE, verbose = FALSE

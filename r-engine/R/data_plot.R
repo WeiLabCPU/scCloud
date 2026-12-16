@@ -203,8 +203,7 @@ my_distPlot3 <- function(sctpro,redu,group,nPCA){
     print(p & nature_dim())
   }
    if(redu=="tsne"){
-    tsne_perplexity <- min(30, floor((ncol(pro) - 1) / 3))
-    if (tsne_perplexity < 1) stop("细胞数不足，无法运行 t-SNE")
+    tsne_perplexity <- compute_tsne_perplexity(ncol(pro))
     pro1 <- RunTSNE(object = pro, reduction = "pca", dims = 1:nPCA, perplexity = tsne_perplexity,
                     check_duplicates = FALSE, verbose = FALSE)
     if(group=="Sample"){

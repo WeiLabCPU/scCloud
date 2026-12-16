@@ -11,6 +11,18 @@ is_upper_strict <- function(x) {
 }
 
 
+#' 计算 Seurat::RunTSNE 可接受的 perplexity
+#' Rtsne 要求 perplexity 严格小于 (n_cells - 1) / 3。
+compute_tsne_perplexity <- function(n_cells, max_perplexity = 30) {
+    limit <- (as.numeric(n_cells) - 1) / 3
+    perplexity <- min(as.numeric(max_perplexity), limit * (1 - 1e-6))
+    if (!is.finite(perplexity) || perplexity <= 0) {
+        stop("细胞数不足，无法运行 t-SNE")
+    }
+    perplexity
+}
+
+
 #' 创建 Redis 进度报告函数
 #' 替代旧系统的 Sys.sleep 假进度条。
 #'
