@@ -170,3 +170,61 @@ async def test_rerun_conflict_does_not_mutate_current_pipeline(sqlite_session):
     assert current_pipeline.current_step == "reduce"
     assert running_task.pipeline_id == other_pipeline_id
     db.close()
+
+
+@pytest.mark.asyncio
+async def test_sync_does_not_overwrite_cancelled_pipeline_on_failure(sqlite_session):
+    db = sqlite_session()
+    pipeline_id = "88888888-8888-8888-8888-888888888888"
+    pipeline = _add_project_and_pipeline(db, pipeline_id, params={}, status="cancelled")
+    failed_task = Task(
+        id="99999999-9999-9999-9999-999999999999",
+        project_id=1,
+        user_id=1,
+        step="reduce",
+        status="failed",
+        params={},
+        error_msg="worker killed after cancellation",
+        pipeline_id=pipeline_id,
+    )
+    db.add(failed_task)
+    db.commit()
+
+    await router._sync_pipeline_after_rerun(db, failed_task)
+
+    db.refresh(pipeline)
+    assert pipeline.status == "cancelled"
+    assert pipeline.error_step == "reduce"
+    assert pipeline.error_msg == "previous failure"
+    db.close()
+
+
+@pytest.mark.asyncio
+async def test_cancel_during_rerun_is_not_overwritten(sqlite_session, monkeypatch):
+    db = sqlite_session()
+    pipeline_id = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+    pipeline = _add_project_and_pipeline(db, pipeline_id, params={}, status="running")
+    reduce_task = Task(
+        id="bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb",
+        project_id=1,
+        user_id=1,
+        step="reduce",
+        status="completed",
+        params={},
+        pipeline_id=pipeline_id,
+    )
+    db.add(reduce_task)
+    db.commit()
+
+    async def cancel_during_run(received_pipeline_id, steps, received_db, received_pipeline):
+        received_pipeline.status = "cancelled"
+        received_db.commit()
+        return True
+
+    monkeypatch.setattr(executor, "_run_steps", cancel_during_run)
+
+    await router._sync_pipeline_after_rerun(db, reduce_task)
+
+    db.refresh(pipeline)
+    assert pipeline.status == "cancelled"
+    db.close()

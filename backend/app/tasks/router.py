@@ -138,6 +138,8 @@ async def _sync_pipeline_after_rerun(db: Session, task: Task) -> None:
     pipeline = db.query(Pipeline).filter(Pipeline.id == task.pipeline_id).first()
     if not pipeline:
         return
+    if pipeline.status == "cancelled":
+        return
     if task.status == "failed":
         pipeline.status = "failed"
         pipeline.current_step = task.step
@@ -207,7 +209,7 @@ async def _sync_pipeline_after_rerun(db: Session, task: Task) -> None:
 
     ok = await _run_steps(pipeline.id, remaining, db, pipeline)
     db.refresh(pipeline)
-    if not ok:
+    if pipeline.status == "cancelled" or not ok:
         return
 
     if is_phase1:

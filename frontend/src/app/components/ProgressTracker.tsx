@@ -92,6 +92,7 @@ export default function ProgressTracker({
       safeSetProgress(task.progress ?? 0);
       if (task.status === "completed") fireDone(task);
       else if (task.status === "failed") fireError(task.error_msg || "任务失败");
+      else if (task.status === "cancelled") fireError("任务已取消");
       else if (task.status === "running") {
         const desc = task.progress_message || `正在执行 ${stepLabel}...`;
         setMessage(`${desc} (${task.progress}%)`);
@@ -130,6 +131,7 @@ export default function ProgressTracker({
         }
         else if (task.status === "completed") fireDone(task);
         else if (task.status === "failed") fireError(task.error_msg || "任务失败");
+        else if (task.status === "cancelled") fireError("任务已取消");
       } catch { /* 忽略轮询错误 */ }
     }, 2000);
 
