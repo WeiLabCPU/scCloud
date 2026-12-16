@@ -163,7 +163,6 @@ async def _sync_pipeline_after_rerun(db: Session, task: Task) -> None:
         else:
             idx = PIPELINE_PHASE1.index(task.step)
             remaining = PIPELINE_PHASE1[idx + 1 :]
-        remaining = [step for step in remaining if latest.get(step) != "completed"]
     elif task.step in PIPELINE_PHASE2_ALL:
         is_phase1 = False
         enabled = pipeline.params.get("enabled_steps") if pipeline.params else None
@@ -173,7 +172,7 @@ async def _sync_pipeline_after_rerun(db: Session, task: Task) -> None:
         if task.step not in order:
             order = PIPELINE_PHASE2_ALL
         idx = order.index(task.step)
-        remaining = [step for step in order[idx + 1 :] if latest.get(step) != "completed"]
+        remaining = order[idx + 1 :]
     else:
         pipeline.status = "paused"
         pipeline.current_step = None
@@ -348,6 +347,11 @@ async def submit_task(
         )
         if existing:
             if pipeline is not None:
+                if existing.pipeline_id not in (None, pipeline.id):
+                    raise HTTPException(
+                        status_code=409,
+                        detail="该步骤正在另一 Pipeline 中运行",
+                    )
                 if not existing.pipeline_id:
                     existing.pipeline_id = pipeline.id
                 pipeline.status = "running"
