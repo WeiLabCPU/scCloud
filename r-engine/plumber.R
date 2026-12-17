@@ -878,7 +878,7 @@ function(req) {
   n_dims <- min(n_dims, available_dims)
 
   if (method == "umap") {
-    pro <- RunUMAP(object = pro, reduction = "pca", dims = 1:n_dims, verbose = FALSE)
+    pro <- RunUMAPWithFallback(object = pro, dims = 1:n_dims, verbose = FALSE)
   } else if (method == "tsne") {
     tsne_perplexity <- compute_tsne_perplexity(ncol(pro))
     pro <- RunTSNE(

@@ -194,7 +194,7 @@ my_distPlot3 <- function(sctpro,redu,group,nPCA){
     }
   }
   if(redu=="umap"){
-    pro1 <- RunUMAP(object = pro, reduction = "pca", dims = 1:nPCA, verbose = FALSE)
+    pro1 <- RunUMAPWithFallback(object = pro, dims = 1:nPCA, verbose = FALSE)
     if(group=="Sample"){
       p <- DimPlot(pro1, reduction = 'umap', group.by = 'Sample', cols = nature_cols(ncol_grp))
     }else if(group=="Group"){
