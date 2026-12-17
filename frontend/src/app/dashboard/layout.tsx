@@ -4,7 +4,7 @@ import { useEffect, useState } from "react";
 import { useRouter, usePathname } from "next/navigation";
 import Link from "next/link";
 import { IconBeaker, IconConvert, IconDatabase, IconGear, IconUsers } from "../components/Icons";
-import { isGuest, ROLE_LABELS, getAuthToken, getAuthItem, getCurrentUser } from "../lib/api";
+import { isGuest, ROLE_LABELS, getAuthToken, getAuthItem, getCurrentUser, logoutTab, syncAuthRole } from "../lib/api";
 import AuthModal from "../components/AuthModal";
 
 /**
@@ -56,16 +56,10 @@ export default function DashboardLayout({
   }, []);
 
   useEffect(() => {
-    // 标签页已登出：跳回首页，不清 localStorage（其它标签页不受影响）
-    if (sessionStorage.getItem("tab_logged_out")) {
-      sessionStorage.removeItem("tab_logged_out");
-      router.replace("/");
-      return;
-    }
     const token = getAuthToken();
     const name = getAuthItem("username");
     if (!token) {
-      router.push("/");
+      router.replace("/");
       return;
     }
     setUsername(name || "用户");
@@ -79,9 +73,7 @@ export default function DashboardLayout({
           if (d.username) setUsername(d.username);
           if (d.role) {
             setUserRole(d.role);
-            const _sto = d.is_guest ? sessionStorage : localStorage;
-            _sto.setItem("role", d.role);
-            _sto.setItem("is_guest", d.is_guest ? "true" : "false");
+            syncAuthRole(d);
             setGuest(Boolean(d.is_guest));
             setNavItems(d.role === "admin" ? [...NAV_ITEMS, ADMIN_NAV_ITEM] : NAV_ITEMS);
           }
@@ -104,12 +96,12 @@ export default function DashboardLayout({
   }, [router, pathname]);
 
   const handleLogout = () => {
-    // 只清 sessionStorage — 当前标签页登出，其它标签页的 localStorage 不受影响
-    ["access_token","refresh_token","username","role","is_guest"].forEach(k => sessionStorage.removeItem(k));
-    // 标记当前标签页已登出，防止 localStorage token 又把页面拉回 dashboard
-    sessionStorage.setItem("tab_logged_out", "1");
-    window.location.href = "/";
+    logoutTab();
+    window.location.replace("/");
   };
+
+  // 会话检查完成前不挂载工作台，避免已退出的标签页触发业务请求和 401 续期。
+  if (!username) return null;
 
   return (
     <div className="min-h-screen flex flex-col" style={{ background: "var(--clr-bg)" }}>
@@ -213,8 +205,7 @@ export default function DashboardLayout({
                           if (d.retention_days) setRetentionDays(d.retention_days);
                           if (d.role) {
                             setUserRole(d.role);
-                            const _s = d.is_guest ? sessionStorage : localStorage;
-                            _s.setItem("role", d.role);
+                            syncAuthRole(d);
                             setNavItems(d.role === "admin" ? [...NAV_ITEMS, ADMIN_NAV_ITEM] : NAV_ITEMS);
                           }
                         })

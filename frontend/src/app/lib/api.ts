@@ -16,9 +16,16 @@ const API_BASE = "";
  */
 
 const AUTH_KEYS = ["access_token", "refresh_token", "username", "role", "is_guest"];
+const TAB_LOGGED_OUT = "tab_logged_out";
+
+/** 当前标签页保持退出，直到显式登录成功；不清除其他标签页的正式账号。 */
+export function logoutTab(): void {
+  sessionStorage.setItem(TAB_LOGGED_OUT, "1");
+  AUTH_KEYS.forEach(key => sessionStorage.removeItem(key));
+}
 
 export function getAuthItem(key: string): string | null {
-  if (typeof window === "undefined") return null;
+  if (typeof window === "undefined" || sessionStorage.getItem(TAB_LOGGED_OUT)) return null;
   return sessionStorage.getItem(key) ?? localStorage.getItem(key);
 }
 
@@ -347,39 +354,21 @@ export async function upgradeGuest(
  * 保存认证数据。游客 → sessionStorage（标签页隔离），正式用户 → localStorage。
  */
 export function saveAuthData(data: AuthResponse, guest = false): void {
-  // 游客 → sessionStorage only（标签页隔离）
-  // 正式用户 → sessionStorage（当前标签页）+ localStorage（新标签页继承）
-  if (guest) {
-    sessionStorage.setItem("access_token", data.access_token);
-    sessionStorage.setItem("refresh_token", data.refresh_token);
-    sessionStorage.setItem("username", data.username);
-    sessionStorage.setItem("role", data.role || "user");
-    sessionStorage.setItem("is_guest", "true");
-  } else {
-    AUTH_KEYS.forEach(k => sessionStorage.removeItem(k));
-    localStorage.setItem("access_token", data.access_token);
-    localStorage.setItem("refresh_token", data.refresh_token);
-    localStorage.setItem("username", data.username);
-    localStorage.setItem("role", data.role || "user");
-    localStorage.setItem("is_guest", "false");
-  }
+  const storage = guest ? sessionStorage : localStorage;
+  if (!guest) AUTH_KEYS.forEach(key => sessionStorage.removeItem(key));
+  storage.setItem("access_token", data.access_token);
+  storage.setItem("refresh_token", data.refresh_token);
+  storage.setItem("username", data.username);
+  storage.setItem("role", data.role || "user");
+  storage.setItem("is_guest", String(guest));
+  sessionStorage.removeItem(TAB_LOGGED_OUT);
 }
 
-/**
- * 游客升级为正式用户后，将 token 从 sessionStorage 迁移到 localStorage。
- */
-export function moveGuestToUser(data: AuthResponse): void {
-  // 游客升级：同时写 sessionStorage（当前标签页）+ localStorage（持久化）
-  sessionStorage.setItem("access_token", data.access_token);
-  sessionStorage.setItem("refresh_token", data.refresh_token);
-  sessionStorage.setItem("username", data.username);
-  sessionStorage.setItem("role", data.role || "user");
-  sessionStorage.setItem("is_guest", "false");
-  localStorage.setItem("access_token", data.access_token);
-  localStorage.setItem("refresh_token", data.refresh_token);
-  localStorage.setItem("username", data.username);
-  localStorage.setItem("role", data.role || "user");
-  localStorage.setItem("is_guest", "false");
+export function syncAuthRole(user: UserInfo): void {
+  if (getAuthItem("username") !== user.username) return;
+  const storage = user.is_guest ? sessionStorage : localStorage;
+  storage.setItem("role", user.role);
+  storage.setItem("is_guest", String(user.is_guest));
 }
 
 /**
