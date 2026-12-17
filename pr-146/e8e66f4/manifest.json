@@ -1,0 +1,51 @@
+{
+  "summary": "更新 UI Preview 录制器的元素定位与滚动逻辑：文字匹配时优先选择最内层可点击节点并继承祖先禁用状态，同时过滤并转义无效 Tailwind 类名。录制器还新增页面边缘滚动及按可见文字滚动的支持，并补充 Phase2ParamPage 卡片标题的定位提示。",
+  "mismatch": "",
+  "unseen": "未在隔离的 7 容器 Playwright 全流程中重放验证。",
+  "comparison": false,
+  "scenes": [
+    {
+      "title": "差异基因结果标签页",
+      "shots": [
+        {
+          "file": "01-completed-analysis-before-differential.png",
+          "caption": "查看已完成分析流程区域",
+          "width": 2560
+        },
+        {
+          "file": "02-differential-genes-overview.png",
+          "caption": "查看差异基因结果区域",
+          "width": 2560
+        },
+        {
+          "file": "03-single-cluster-feature-tab.png",
+          "caption": "查看单簇特征分布图区域",
+          "width": 2032
+        }
+      ]
+    },
+    {
+      "title": "后续分析配置区域",
+      "shots": [
+        {
+          "file": "04-phase2-configuration-area.png",
+          "caption": "查看后续分析配置区域",
+          "width": 2560
+        },
+        {
+          "file": "05-expanded-transcription-factor-module.png",
+          "caption": "查看展开后的转录因子调控分析区域",
+          "width": 2508
+        }
+      ]
+    }
+  ],
+  "video": "preview.mp4",
+  "webp": "preview.webp",
+  "poster": "poster.png",
+  "durationSec": 15,
+  "repaired": [],
+  "errors": [],
+  "leak": false,
+  "skipped": null
+}

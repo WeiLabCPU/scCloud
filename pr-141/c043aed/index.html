@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>#141 scCloud 界面预览 · c043aed</title>
+<style>
+  :root{color-scheme:light dark;--bg:#faf7f2;--fg:#1f1c18;--muted:#6b6257;--card:#fff;--line:#e4ddd3;--accent:#c86019}
+  @media(prefers-color-scheme:dark){:root{--bg:#15120f;--fg:#f4efe8;--muted:#a99f93;--card:#211c17;--line:#362e26;--accent:#e07828}}
+  body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.6 -apple-system,"Segoe UI","PingFang SC","Noto Sans CJK SC",sans-serif}
+  main{max-width:1040px;margin:0 auto;padding:28px 18px 64px}
+  h1{font-size:22px;margin:0 0 6px}
+  .meta{color:var(--muted);font-size:13px;margin:0 0 22px}
+  a{color:var(--accent)}
+  figure{margin:0 0 28px;background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px;box-shadow:0 4px 16px rgba(0,0,0,.06)}
+  video,img{display:block;width:100%;height:auto;border-radius:8px;background:#000}
+  figcaption{color:var(--muted);font-size:13px;margin-top:10px;text-align:center}
+  .warn{border-left:4px solid var(--accent);padding:10px 14px;background:var(--card);border-radius:8px;margin-bottom:20px;font-size:13px}
+</style>
+<main>
+  <h1>#141 界面与端到端流程预览</h1>
+  <p class="meta">commit c043aed · <a href="https://github.com/WeiLabCPU/scCloud/pull/141">返回 PR</a></p>
+  
+  <figure><video src="preview.mp4" controls autoplay muted playsinline poster="poster.png"></video></figure>
+  <figure><img src="01-analysis-markers-before-qc.png" alt="查看已完成分析流程中的当前结果区"><figcaption>数据预处理中的样本相关性 · 查看已完成分析流程中的当前结果区</figcaption></figure>
+  <figure><img src="02-qc-result-step.png" alt="查看数据预处理结果区域"><figcaption>数据预处理中的样本相关性 · 查看数据预处理结果区域</figcaption></figure>
+  <figure><img src="03-sample-correlation-initial.png" alt="首次打开「样本相关性」标签页"><figcaption>数据预处理中的样本相关性 · 首次打开「样本相关性」标签页</figcaption></figure>
+  <figure><img src="04-sample-correlation-legend-scroll.png" alt="查看样本相关性图例的滚动区域"><figcaption>数据预处理中的样本相关性 · 查看样本相关性图例的滚动区域</figcaption></figure>
+</main>
+</html>

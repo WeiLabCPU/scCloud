@@ -1,0 +1,41 @@
+{
+  "summary": "PR 更新了界面预览发布器：GitHub Pages 可用时优先展示可点击的 poster.png 高清 MP4 卡片，并将选择器自动重试信息折叠到 details 中；同时修正 DOM 大纲拼接相邻文本节点时的多余空格。实时 scCloud 页面展示了已完成的“差异基因”结果，可用于录制稳定的 PipelineView 状态。",
+  "mismatch": "GitHub Pages MP4 卡片和折叠重试块属于仓库预览发布页，不在实时 scCloud DOM 中，无法通过本次浏览器录制直接验证；此外提供的实时大纲仍显示“4 . 差异基因”，未体现 PR 描述中的“4. 差异基因”间距修复。",
+  "unseen": "未覆盖 GitHub Pages 预览发布页中的 poster.png 点击跳转、高清 MP4 播放器、直接下载 MP4 链接，以及 details 折叠后的自动重试明细。",
+  "scenes": [
+    {
+      "title": "查看差异基因结果与稳定步骤定位",
+      "shots": [
+        {
+          "file": "01-completed-pipeline-before-switch.png",
+          "caption": "展示已完成的 PBMC 全流程分析及当前差异基因结果区域",
+          "width": 2560
+        },
+        {
+          "file": "02-completed-pipeline-before-switch.png",
+          "caption": "展示已完成的 PBMC 全流程分析及当前差异基因结果区域",
+          "width": 2560
+        },
+        {
+          "file": "03-differential-markers-table.png",
+          "caption": "展示真实计算得到的差异基因表、2837 个差异基因统计和已完成状态",
+          "width": 2036
+        },
+        {
+          "file": "04-filtered-differential-marker.png",
+          "caption": "展示搜索 CCL5 后的差异基因预览结果",
+          "width": 1200
+        }
+      ]
+    }
+  ],
+  "video": "preview.mp4",
+  "webp": "preview.webp",
+  "poster": "poster.png",
+  "durationSec": 16,
+  "errors": [
+    "查看差异基因结果与稳定步骤定位 · click button: nothing visible matches button with \"4 . 差异基因\" (0 total)"
+  ],
+  "leak": false,
+  "skipped": null
+}
