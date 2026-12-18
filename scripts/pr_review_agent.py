@@ -1727,9 +1727,9 @@ def run_pr_review(
     )
     live_head = live_meta.get("head") if isinstance(live_meta, Mapping) else {}
     live_sha = str(live_head.get("sha") or "") if isinstance(live_head, Mapping) else ""
-    if live_sha and live_sha != head_sha and not resolved_force:
+    if live_sha and live_sha != head_sha:
         print(
-            f"[pr-review] PR head moved from {head_sha} to {live_sha}; skipping stale review post.",
+            f"[pr-review] PR head moved from {head_sha} to {live_sha}; skipping stale review post and thread resolution.",
             flush=True,
         )
         return {
@@ -1741,6 +1741,7 @@ def run_pr_review(
             "posted": False,
             "blocking_findings": False,
             "inline_comments": 0,
+            "resolved_threads": [],
             "reason": "head_moved",
             "token_usage": usage_tracker.to_dict(),
         }

@@ -1574,6 +1574,64 @@ class PRReviewAgentTests(unittest.TestCase):
         self.assertIn("PRRT_bot_1", captured_prompts[0])
         self.assertNotIn("PRRT_human_9", captured_prompts[0])
 
+        # Stale head must block BOTH posting AND GraphQL resolve even when force_review=True
+        graphql_mutations.clear()
+        meta_calls = 0
+
+        def _fake_moved_gh_api(
+            repo_root: Path,
+            endpoint: str,
+            *,
+            paginate: bool = False,
+            env: object = None,
+        ) -> object:
+            nonlocal meta_calls
+            if endpoint.endswith("/pulls/156"):
+                meta_calls += 1
+                sha = "2222222abcdef" if meta_calls == 1 else "3333333abcdef"
+                return {
+                    "number": 156,
+                    "title": "fix: rerun",
+                    "body": "fixed",
+                    "html_url": "https://github.com/WeiLabCPU/scCloud/pull/156",
+                    "user": {"login": "alice"},
+                    "base": {"ref": "main"},
+                    "head": {"ref": "fix/rerun", "sha": sha},
+                    "labels": [],
+                    "additions": 1,
+                    "deletions": 0,
+                    "changed_files": 1,
+                }
+            return _fake_gh_api(repo_root, endpoint, paginate=paginate, env=env)
+
+        with (
+            patch.dict(
+                "os.environ",
+                {
+                    "LLM_API_KEY": "sk-test-resolve",
+                    "LLM_BASE_URL": "https://opencode.ai/zen/go/v1",
+                    "LLM_MODEL": "gpt-6-luna",
+                },
+                clear=False,
+            ),
+            patch("pr_review_agent._gh_api_json", side_effect=_fake_moved_gh_api),
+            patch("pr_review_agent._run_gh", side_effect=_fake_run_gh),
+            patch("pr_review_agent._call_llm_turn", side_effect=_fake_llm_turn),
+        ):
+            moved_res = run_pr_review(
+                ROOT,
+                repo="WeiLabCPU/scCloud",
+                pr_number=156,
+                dry_run=False,
+                force_review=True,
+            )
+
+        self.assertTrue(moved_res["skipped"])
+        self.assertFalse(moved_res["posted"])
+        self.assertEqual(moved_res["reason"], "head_moved")
+        self.assertEqual(moved_res["resolved_threads"], [])
+        self.assertEqual(graphql_mutations, [])
+
 
 class PRReviewTestSuiteSilenceTests(unittest.TestCase):
     def test_pr_review_tests_emit_no_mock_review_stdout_or_stderr(self) -> None:
