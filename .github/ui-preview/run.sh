@@ -80,6 +80,17 @@ chmod 755 "$WORK_DIR" 2>/dev/null || true
 echo "• Copying PR workspace into isolated preview directory ${WORK_DIR} ..."
 cp -a "$PR_DIR/." "$WORK_DIR/"
 rm -rf "$WORK_DIR/.env" "$WORK_DIR/secrets" "$WORK_DIR/data/projects"
+# Pin host-executed shell entrypoints to the trusted base (main) checkout so the
+# runner that later receives secrets.LLM_API_KEY never runs untrusted PR shell code.
+if [ -n "$BASE_SRC_DIR" ]; then
+  for trusted_script in start.sh scripts/setup-wizard.sh scripts/sccloud-ops.sh; do
+    if [ -f "$BASE_SRC_DIR/$trusted_script" ]; then
+      mkdir -p "$WORK_DIR/$(dirname "$trusted_script")"
+      rm -f "$WORK_DIR/$trusted_script"
+      cp "$BASE_SRC_DIR/$trusted_script" "$WORK_DIR/$trusted_script"
+    fi
+  done
+fi
 mkdir -p "$OUT_DIR"
 cd "$WORK_DIR"
 

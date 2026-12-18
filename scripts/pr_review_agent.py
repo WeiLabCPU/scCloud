@@ -876,13 +876,13 @@ def build_pr_review_prompts(
     previous_review_body: str = "",
 ) -> tuple[str, str]:
     """Build system and user prompts for read-only AI PR code review."""
-    prompt_base = _read_bounded(
-        repo_root / ".github" / "prompts" / "pr-review.md", 8000
-    )
-    agents_doc = _read_bounded(repo_root / "AGENTS.md", 3000)
-    lessons_doc = _read_bounded(repo_root / "LESSONS.md", 8000)
-    contributors_doc = _read_bounded(repo_root / "docs" / "contributors.md", 4000)
-    standards_doc = _read_bounded(repo_root / "docs" / "code-standards.md", 8000)
+    # Never silently truncate our own curated system prompt (contains Output Schema & tone rules).
+    prompt_path = repo_root / ".github" / "prompts" / "pr-review.md"
+    prompt_base = prompt_path.read_text(encoding="utf-8") if prompt_path.is_file() else "(missing)"
+    agents_doc = _read_bounded(repo_root / "AGENTS.md", 4000)
+    lessons_doc = _read_bounded(repo_root / "LESSONS.md", 12000)
+    contributors_doc = _read_bounded(repo_root / "docs" / "contributors.md", 6000)
+    standards_doc = _read_bounded(repo_root / "docs" / "code-standards.md", 16000)
 
     system_prompt = (
         f"{prompt_base}\n\n"

@@ -472,6 +472,12 @@ async function resolvePagesStatus({ repo, token, pr, sha }) {
   return { pagesBase, pagesLive };
 }
 
+export function isSameRepoPr(prPayload, repo) {
+  const headRepo = String(prPayload?.head?.repo?.full_name || "").trim().toLowerCase();
+  const baseRepo = String(repo || "").trim().toLowerCase();
+  return Boolean(headRepo) && Boolean(baseRepo) && headRepo === baseRepo;
+}
+
 export async function detectCmd({ env = process.env, ghApiImpl = ghApi, ghRawImpl = ghRaw } = {}) {
   const repo = env.REPO || env.GITHUB_REPOSITORY;
   const token = env.GH_TOKEN || env.GITHUB_TOKEN;
@@ -489,8 +495,11 @@ export async function detectCmd({ env = process.env, ghApiImpl = ghApi, ghRawImp
 
   const p = await ghApiImpl(repo, token, `/repos/${repo}/pulls/${pr}`);
   const changed = await listPrFiles(repo, token, pr, ghApiImpl);
+  const sameRepo = isSameRepoPr(p, repo);
   const forced = eventName === "workflow_dispatch" || (p.labels || []).some((l) => l.name === "ui-preview");
-  const shouldRun = forced || changed.some(isPreviewableFile);
+  // External fork PRs on a public repo must never auto-run record with secrets.LLM_API_KEY
+  // until a maintainer inspects the diff and opts in via the `ui-preview` label or workflow_dispatch.
+  const shouldRun = forced || (sameRepo && changed.some(isPreviewableFile));
 
   if (shouldRun) {
     const diff = await ghRawImpl(repo, token, `/repos/${repo}/pulls/${pr}`);
@@ -516,7 +525,9 @@ export async function detectCmd({ env = process.env, ghApiImpl = ghApi, ghRawImp
       `run=${shouldRun}\npr=${pr}\nsha=${p.head.sha}\ntitle=${titleSafe}\n`
     );
   }
-  console.log(`detect pr=#${pr} run=${shouldRun} sha=${p.head.sha.slice(0, 7)} files=${changed.filter(isPreviewableFile).length}`);
+  console.log(
+    `detect pr=#${pr} run=${shouldRun} sameRepo=${sameRepo} forced=${forced} sha=${p.head.sha.slice(0, 7)} files=${changed.filter(isPreviewableFile).length}`
+  );
   return { run: shouldRun, pr, sha: p.head.sha };
 }
 
