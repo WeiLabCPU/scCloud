@@ -1437,7 +1437,30 @@ class PRReviewAgentTests(unittest.TestCase):
                 return 0, json.dumps({"data": {"addPullRequestReviewThreadReply": {"comment": {"id": "C1"}}}}), ""
             if tid == "PRRT_bot_open_2":
                 return 1, "", "transient graphql error"
-            return 0, json.dumps({"data": {"resolveReviewThread": {"thread": {"id": tid, "isResolved": True}}}}), ""
+            return (
+                0,
+                json.dumps(
+                    {
+                        "data": {
+                            "resolveReviewThread": {
+                                "thread": {
+                                    "id": tid,
+                                    "isResolved": True,
+                                    "comments": {
+                                        "totalCount": 2,
+                                        "pageInfo": {"hasNextPage": False},
+                                        "nodes": [
+                                            {"author": {"login": "github-actions"}},
+                                            {"author": {"login": "github-actions"}},
+                                        ],
+                                    },
+                                }
+                            }
+                        }
+                    }
+                ),
+                "",
+            )
 
         with patch("pr_review_agent._run_gh", side_effect=_fake_mut_run_gh):
             live_res = resolve_verified_bot_threads(
@@ -1452,8 +1475,9 @@ class PRReviewAgentTests(unittest.TestCase):
         self.assertIn(BOT_MARKER, str(mut_calls[0]["variables"]["body"]))
         self.assertIn("resolveReviewThread", str(mut_calls[1]["query"]))
 
-        # Post-resolve race rollback: if resolveReviewThread response shows a human reply, unresolve immediately
+        # Post-resolve race rollback: retries transient unresolve failure and verifies isResolved=False
         rollback_calls: list[str] = []
+        unresolve_attempt = 0
 
         def _fake_race_rollback_gh(
             repo_root: Path,
@@ -1462,6 +1486,7 @@ class PRReviewAgentTests(unittest.TestCase):
             stdin_text: str | None = None,
             env: object = None,
         ) -> tuple[int, str, str]:
+            nonlocal unresolve_attempt
             body = json.loads(stdin_text or "{}")
             q = body["query"]
             tid = body["variables"]["threadId"]
@@ -1469,7 +1494,10 @@ class PRReviewAgentTests(unittest.TestCase):
                 rollback_calls.append(f"reply:{tid}")
                 return 0, json.dumps({"data": {"addPullRequestReviewThreadReply": {"comment": {"id": "C1"}}}}), ""
             if "unresolveReviewThread" in q:
-                rollback_calls.append(f"unresolve:{tid}")
+                unresolve_attempt += 1
+                rollback_calls.append(f"unresolve:{tid}:{unresolve_attempt}")
+                if unresolve_attempt == 1:
+                    return 1, "", "transient unresolve error"
                 return 0, json.dumps({"data": {"unresolveReviewThread": {"thread": {"id": tid, "isResolved": False}}}}), ""
             if "resolveReviewThread" in q:
                 rollback_calls.append(f"resolve:{tid}")
@@ -1508,8 +1536,63 @@ class PRReviewAgentTests(unittest.TestCase):
         self.assertEqual(rb_res["failed"][0]["error"], "human_reply_detected_rolled_back")
         self.assertEqual(
             rollback_calls,
-            ["reply:PRRT_bot_open", "resolve:PRRT_bot_open", "unresolve:PRRT_bot_open"],
+            [
+                "reply:PRRT_bot_open",
+                "resolve:PRRT_bot_open",
+                "unresolve:PRRT_bot_open:1",
+                "unresolve:PRRT_bot_open:2",
+            ],
         )
+
+        # Exhausted rollback retries record explicit rollback_failed error and stderr alert
+        def _fake_rollback_always_fails_gh(
+            repo_root: Path,
+            args: list[str],
+            *,
+            stdin_text: str | None = None,
+            env: object = None,
+        ) -> tuple[int, str, str]:
+            body = json.loads(stdin_text or "{}")
+            q = body["query"]
+            tid = body["variables"]["threadId"]
+            if "addPullRequestReviewThreadReply" in q:
+                return 0, json.dumps({"data": {"addPullRequestReviewThreadReply": {"comment": {"id": "C1"}}}}), ""
+            if "unresolveReviewThread" in q:
+                return 1, "", "persistent graphql error"
+            if "resolveReviewThread" in q:
+                return (
+                    0,
+                    json.dumps(
+                        {
+                            "data": {
+                                "resolveReviewThread": {
+                                    "thread": {
+                                        "id": tid,
+                                        "isResolved": True,
+                                        "comments": {
+                                            "totalCount": 2,
+                                            "pageInfo": {"hasNextPage": False},
+                                            "nodes": [
+                                                {"author": {"login": "github-actions"}},
+                                                {"author": {"login": "cangiolo"}},
+                                            ],
+                                        },
+                                    }
+                                }
+                            }
+                        }
+                    ),
+                    "",
+                )
+            raise AssertionError(f"Unexpected query: {q}")
+
+        with patch("pr_review_agent._run_gh", side_effect=_fake_rollback_always_fails_gh):
+            rb_fail_res = resolve_verified_bot_threads(
+                ROOT, [{"thread_id": "PRRT_bot_open", "reason": "fixed"}], head_sha="06545d80ff", dry_run=False
+            )
+        self.assertEqual(rb_fail_res["resolved"], [])
+        self.assertIn("human_reply_detected_rollback_failed", rb_fail_res["failed"][0]["error"])
+        self.assertIn("manual unresolve required", self._captured_stderr.getvalue())
 
     def test_run_pr_review_followup_auto_resolves_only_validated_bot_threads(self) -> None:
         diff_text = (
@@ -1656,7 +1739,30 @@ class PRReviewAgentTests(unittest.TestCase):
                 if "resolveReviewThread" in q:
                     tid = req["variables"]["threadId"]
                     graphql_mutations.append(("resolve", tid))
-                    return 0, json.dumps({"data": {"resolveReviewThread": {"thread": {"id": tid, "isResolved": True}}}}), ""
+                    return (
+                        0,
+                        json.dumps(
+                            {
+                                "data": {
+                                    "resolveReviewThread": {
+                                        "thread": {
+                                            "id": tid,
+                                            "isResolved": True,
+                                            "comments": {
+                                                "totalCount": 2,
+                                                "pageInfo": {"hasNextPage": False},
+                                                "nodes": [
+                                                    {"author": {"login": "github-actions"}},
+                                                    {"author": {"login": "github-actions"}},
+                                                ],
+                                            },
+                                        }
+                                    }
+                                }
+                            }
+                        ),
+                        "",
+                    )
             if "--method" in args and "POST" in args:
                 return 0, json.dumps({"id": 99}), ""
             raise AssertionError(f"Unexpected gh args: {args}")

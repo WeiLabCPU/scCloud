@@ -1267,6 +1267,35 @@ def extract_validated_resolved_threads(
     return validated
 
 
+def _rollback_thread_resolve(
+    repo_root: Path,
+    thread_id: str,
+    *,
+    env: Mapping[str, str] | None = None,
+    attempts: int = 3,
+) -> tuple[bool, str]:
+    """Retry unresolveReviewThread up to `attempts` times and verify isResolved is False."""
+    last_err = "unresolveReviewThread returned isResolved!=false"
+    for _ in range(max(1, attempts)):
+        try:
+            res = _gh_graphql_json(
+                repo_root,
+                _UNRESOLVE_REVIEW_THREAD_MUTATION,
+                {"threadId": thread_id},
+                env=env,
+            )
+            t_obj = (
+                ((res.get("data") or {}).get("unresolveReviewThread") or {}).get("thread")
+                or {}
+            )
+            if isinstance(t_obj, Mapping) and t_obj.get("isResolved") is False:
+                return True, ""
+            last_err = "unresolveReviewThread returned isResolved!=false"
+        except RuntimeError as exc:
+            last_err = _scrub_secrets(str(exc), env)[:200]
+    return False, last_err
+
+
 def resolve_verified_bot_threads(
     repo_root: Path,
     resolved_items: Sequence[Mapping[str, str]],
@@ -1330,16 +1359,27 @@ def resolve_verified_bot_threads(
             )
             if isinstance(thread_obj, Mapping) and thread_obj.get("isResolved") is True:
                 post_comments = thread_obj.get("comments")
-                if post_comments is not None and not _thread_has_only_bot_comments(post_comments):
-                    _gh_graphql_json(
-                        repo_root,
-                        _UNRESOLVE_REVIEW_THREAD_MUTATION,
-                        {"threadId": tid},
-                        env=env,
+                if not _thread_has_only_bot_comments(post_comments):
+                    rb_ok, rb_err = _rollback_thread_resolve(
+                        repo_root, tid, env=env, attempts=3
                     )
-                    failed_items.append(
-                        {"thread_id": tid, "error": "human_reply_detected_rolled_back"}
-                    )
+                    if rb_ok:
+                        failed_items.append(
+                            {"thread_id": tid, "error": "human_reply_detected_rolled_back"}
+                        )
+                    else:
+                        print(
+                            f"[pr-review] ERROR: thread {tid} had human/unverified reply and "
+                            f"unresolve rollback failed after retries ({rb_err}); manual unresolve required.",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                        failed_items.append(
+                            {
+                                "thread_id": tid,
+                                "error": f"human_reply_detected_rollback_failed: {rb_err}",
+                            }
+                        )
                 else:
                     resolved_ids.append(tid)
             else:
