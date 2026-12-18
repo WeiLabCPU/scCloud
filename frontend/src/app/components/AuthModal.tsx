@@ -2,7 +2,7 @@
 
 import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
-import { saveAuthData, upgradeGuest, moveGuestToUser } from "../lib/api";
+import { saveAuthData, upgradeGuest } from "../lib/api";
 
 /**
  * AuthModal — 登录/注册/游客升级 二合一模态框
@@ -129,7 +129,7 @@ export default function AuthModal({
         }
         data = await res.json();
       }
-      if (upgradeMode) { moveGuestToUser(data); } else { saveAuthData(data, false); }
+      saveAuthData(data, false);
       resetForm();
       onClose();
       window.location.href = "/dashboard/analysis";
