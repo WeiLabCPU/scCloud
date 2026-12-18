@@ -194,7 +194,7 @@ my_distPlot3 <- function(sctpro,redu,group,nPCA){
     }
   }
   if(redu=="umap"){
-    pro1 <- RunUMAP(object = pro, reduction = "pca", dims = 1:nPCA, verbose = FALSE)
+    pro1 <- RunUMAPWithFallback(object = pro, dims = 1:nPCA, verbose = FALSE)
     if(group=="Sample"){
       p <- DimPlot(pro1, reduction = 'umap', group.by = 'Sample', cols = nature_cols(ncol_grp))
     }else if(group=="Group"){
@@ -203,7 +203,9 @@ my_distPlot3 <- function(sctpro,redu,group,nPCA){
     print(p & nature_dim())
   }
    if(redu=="tsne"){
-    pro1 <- RunTSNE(object = pro, reduction = "pca", dims = 1:nPCA, perplexity = 30, verbose = FALSE)
+    tsne_perplexity <- compute_tsne_perplexity(ncol(pro))
+    pro1 <- RunTSNE(object = pro, reduction = "pca", dims = 1:nPCA, perplexity = tsne_perplexity,
+                    check_duplicates = FALSE, verbose = FALSE)
     if(group=="Sample"){
       p <- DimPlot(pro1, reduction = 'tsne', group.by = 'Sample', cols = nature_cols(ncol_grp))
     }else if(group=="Group"){

@@ -11,6 +11,39 @@ is_upper_strict <- function(x) {
 }
 
 
+#' 计算 Seurat::RunTSNE 可接受的 perplexity
+#' Rtsne 要求 perplexity 严格小于 (n_cells - 1) / 3。
+compute_tsne_perplexity <- function(n_cells, max_perplexity = 30) {
+    limit <- (as.numeric(n_cells) - 1) / 3
+    perplexity <- min(as.numeric(max_perplexity), limit * (1 - 1e-6))
+    if (!is.finite(perplexity) || perplexity <= 0) {
+        stop("细胞数不足，无法运行 t-SNE")
+    }
+    perplexity
+}
+
+
+#' 运行 UMAP；uwot 余弦度量产生非有限图时退回欧氏距离重试
+RunUMAPWithFallback <- function(object, reduction = "pca", dims, ...) {
+    tryCatch(
+        RunUMAP(object = object, reduction = reduction, dims = dims, ...),
+        error = function(e) {
+            message_text <- conditionMessage(e)
+            if (!grepl("Non-finite entries in the input matrix", message_text, fixed = TRUE)) {
+                stop(e)
+            }
+            message("[RunUMAPWithFallback] 余弦 UMAP 产生非有限值，改用欧氏距离重试")
+            retry_args <- list(...)
+            retry_args$metric <- "euclidean"
+            do.call(
+                RunUMAP,
+                c(list(object = object, reduction = reduction, dims = dims), retry_args)
+            )
+        }
+    )
+}
+
+
 #' 创建 Redis 进度报告函数
 #' 替代旧系统的 Sys.sleep 假进度条。
 #'

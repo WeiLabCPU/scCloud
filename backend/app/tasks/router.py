@@ -14,7 +14,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from app.auth.deps import get_current_user
-from app.db.models import Project, Task, User, get_db
+from app.db.models import Pipeline, Project, Task, User, get_db
 from app.utils.r_bridge import call_r_engine, create_task
 
 logger = logging.getLogger(__name__)
@@ -26,6 +26,7 @@ router = APIRouter(prefix="/api/tasks", tags=["任务管理"])
 class TaskSubmit(BaseModel):
     """提交分析任务。"""
     project_id: int
+    pipeline_id: str | None = None
     step: str = Field(
         ...,
         pattern=r"^(qc|normalize|reduce|cluster|markers|enrich|annotate|convert|markers_pairwise|plot_markers|subset_cluster|marker_expr|merge_celltypes|monocle|cellchat|cellchat_pathway|infercnv|wgcna|scenic|scenic_regulon)$",
@@ -117,6 +118,131 @@ STEP_TIMEOUT_OVERRIDES = {
 }
 
 
+def _latest_pipeline_task_statuses(db: Session, pipeline_id: str) -> dict[str, str]:
+    tasks = (
+        db.query(Task)
+        .filter(Task.pipeline_id == pipeline_id)
+        .order_by(Task.created_at.asc())
+        .all()
+    )
+    statuses: dict[str, str] = {}
+    for task in tasks:
+        statuses[task.step] = task.status
+    return statuses
+
+
+async def _sync_pipeline_after_rerun(db: Session, task: Task) -> None:
+    """单步重跑完成后清除失败状态，并自动继续执行 Pipeline 剩余步骤。"""
+    if not task.pipeline_id:
+        return
+    pipeline = (
+        db.query(Pipeline)
+        .filter(Pipeline.id == task.pipeline_id)
+        .populate_existing()
+        .with_for_update()
+        .first()
+    )
+    if not pipeline or pipeline.status == "cancelled":
+        return
+    if task.status == "failed":
+        pipeline.status = "failed"
+        pipeline.current_step = task.step
+        pipeline.error_step = task.step
+        pipeline.error_msg = task.error_msg
+        db.commit()
+        return
+    if task.status != "completed":
+        return
+
+    from app.pipeline.executor import PIPELINE_PHASE1, PIPELINE_PHASE2_ALL, _run_steps
+
+    latest = _latest_pipeline_task_statuses(db, pipeline.id)
+    remaining: list[str] = []
+    is_phase1 = True
+
+    if task.step in PIPELINE_PHASE1 or task.step == "cluster":
+        if task.step == "reduce":
+            # R 的 reduce 任务本身不包含聚类，重跑成功后需继续跑 cluster
+            remaining = ["cluster", "annotate"]
+        elif task.step == "cluster":
+            remaining = ["annotate"]
+        else:
+            idx = PIPELINE_PHASE1.index(task.step)
+            remaining = PIPELINE_PHASE1[idx + 1 :]
+    elif task.step in PIPELINE_PHASE2_ALL:
+        is_phase1 = False
+        enabled = pipeline.params.get("enabled_steps") if pipeline.params else None
+        order = [step for step in PIPELINE_PHASE2_ALL if step in (enabled or [])]
+        if not order:
+            order = ["markers"]
+        if task.step not in order:
+            order = PIPELINE_PHASE2_ALL
+        idx = order.index(task.step)
+        remaining = order[idx + 1 :]
+    else:
+        pipeline.status = "paused"
+        pipeline.current_step = None
+        pipeline.error_step = None
+        pipeline.error_msg = None
+        db.commit()
+        return
+
+    if not remaining:
+        if is_phase1:
+            pipeline.status = "paused"
+            pipeline.current_step = None
+            if latest.get("annotate") == "completed":
+                from app.db.models import Project
+                project = db.query(Project).filter(Project.id == pipeline.project_id).first()
+                if project:
+                    project.has_analyzed = True
+        else:
+            pipeline.status = "completed"
+            pipeline.completed_at = datetime.utcnow()
+            pipeline.current_step = None
+        pipeline.error_step = None
+        pipeline.error_msg = None
+        db.commit()
+        return
+
+    pipeline.status = "running"
+    pipeline.current_step = None
+    pipeline.error_step = None
+    pipeline.error_msg = None
+    db.commit()
+
+    ok = await _run_steps(pipeline.id, remaining, db, pipeline)
+    if not ok:
+        return
+    pipeline = (
+        db.query(Pipeline)
+        .filter(Pipeline.id == task.pipeline_id)
+        .populate_existing()
+        .with_for_update()
+        .first()
+    )
+    if not pipeline or pipeline.status == "cancelled":
+        return
+
+    if is_phase1:
+        pipeline.status = "paused"
+        pipeline.current_step = None
+        pipeline.error_step = None
+        pipeline.error_msg = None
+        if _latest_pipeline_task_statuses(db, pipeline.id).get("annotate") == "completed":
+            from app.db.models import Project
+            project = db.query(Project).filter(Project.id == pipeline.project_id).first()
+            if project:
+                project.has_analyzed = True
+    else:
+        pipeline.status = "completed"
+        pipeline.completed_at = datetime.utcnow()
+        pipeline.current_step = None
+        pipeline.error_step = None
+        pipeline.error_msg = None
+    db.commit()
+
+
 async def _run_task_background(task_id: str, step: str, payload: dict):
     """
     后台执行分析任务。
@@ -137,6 +263,8 @@ async def _run_task_background(task_id: str, step: str, payload: dict):
             db=db,
             timeout=STEP_TIMEOUT_OVERRIDES.get(step),
         )
+        db.refresh(task)
+        await _sync_pipeline_after_rerun(db, task)
     except Exception as e:
         # 确保失败时更新状态
         task = db.query(Task).filter(Task.id == task_id).first()
@@ -144,6 +272,8 @@ async def _run_task_background(task_id: str, step: str, payload: dict):
             task.status = "failed"
             task.error_msg = str(e)[:1000]
             db.commit()
+        if task:
+            await _sync_pipeline_after_rerun(db, task)
     finally:
         db.close()
 
@@ -177,6 +307,20 @@ async def submit_task(
     )
     if not project:
         raise HTTPException(status_code=404, detail="项目不存在")
+
+    pipeline = None
+    if req.pipeline_id:
+        pipeline = (
+            db.query(Pipeline)
+            .filter(
+                Pipeline.id == req.pipeline_id,
+                Pipeline.project_id == req.project_id,
+                Pipeline.user_id == current_user.id,
+            )
+            .first()
+        )
+        if not pipeline:
+            raise HTTPException(status_code=400, detail="Pipeline 不存在或不属于当前项目")
 
     # 内存准入预检(#42): 预算满 → 503「资源紧张请稍后重试」; 数据过大超单任务上限 → 400。
     # 权威预约在 call_r_engine 执行时做; 这里只为提交即时反馈弹窗。
@@ -216,6 +360,19 @@ async def submit_task(
             .first()
         )
         if existing:
+            if pipeline is not None:
+                if existing.pipeline_id not in (None, pipeline.id):
+                    raise HTTPException(
+                        status_code=409,
+                        detail="该步骤正在另一 Pipeline 中运行",
+                    )
+                if not existing.pipeline_id:
+                    existing.pipeline_id = pipeline.id
+                pipeline.status = "running"
+                pipeline.current_step = req.step
+                pipeline.error_step = None
+                pipeline.error_msg = None
+                db.commit()
             raise HTTPException(
                 status_code=409,
                 detail=f"该步骤已有任务在运行中 (ID: {existing.id})",
@@ -228,7 +385,14 @@ async def submit_task(
         user_id=current_user.id,
         step=req.step,
         params=req.params,
+        pipeline_id=req.pipeline_id,
     )
+    if pipeline is not None:
+        pipeline.status = "running"
+        pipeline.current_step = req.step
+        pipeline.error_step = None
+        pipeline.error_msg = None
+        db.commit()
 
     # ── 自动清理：每步骤只保留最近 20 条已完成/失败/取消的任务 ──
     MAX_HISTORY = 20

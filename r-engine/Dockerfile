@@ -18,6 +18,14 @@ LABEL org.opencontainers.image.description="scCloud R compute engine (Seurat + P
 USER root
 WORKDIR /app
 
+# ===== 系统运行库：inferCNV / rjags 依赖 JAGS =====
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends jags \
+    && rm -rf /var/lib/apt/lists/* \
+    && ln -sfn /usr/lib/x86_64-linux-gnu/JAGS /usr/local/JAGS \
+    && ln -sfn /usr/lib/x86_64-linux-gnu/JAGS /usr/local/lib/JAGS \
+    && ldconfig
+
 # ===== 增量 R 包（需要新增系统 apt 依赖时可在此层之前追加 apt-get install）=====
 ARG CRAN_MIRROR=https://cloud.r-project.org
 ENV LIBARROW_BINARY=true

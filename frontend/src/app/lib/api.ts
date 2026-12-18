@@ -493,6 +493,7 @@ interface TaskList {
 
 export async function submitTask(data: {
   project_id: number;
+  pipeline_id?: string;
   step: string;
   params?: Record<string, unknown>;
 }): Promise<Task> {

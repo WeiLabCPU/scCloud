@@ -84,6 +84,26 @@ const STATUS_DOT: Record<string, string> = {
   cancelled: "bg-[#B0AAA2]",
 };
 
+function PendingRerunProgress({ stepLabel }: { stepLabel: string }) {
+  return (
+    <div className="space-y-3 animate-fade-in">
+      <div className="flex items-center justify-between">
+        <div className="flex items-center gap-2">
+          <div className="w-2 h-2 rounded-full bg-[#C86019] animate-pulse"></div>
+          <span className="text-sm font-medium" style={{ color: "var(--clr-dark)" }}>{stepLabel}</span>
+        </div>
+        <span className="text-xs" style={{ fontFamily: "var(--font-mono)", color: "var(--clr-text-muted)" }}>
+          0%
+        </span>
+      </div>
+      <div className="h-2 rounded-full overflow-hidden" style={{ background: "var(--clr-border)" }}>
+        <div className="h-full rounded-full bg-gradient-to-r from-[#C86019] to-[#E07828] transition-all duration-500" style={{ width: "2%" }} />
+      </div>
+      <p className="text-xs" style={{ color: "var(--clr-text-muted)" }}>正在提交重跑任务...</p>
+    </div>
+  );
+}
+
 interface PipelineViewProps {
   pipelineId: string;
   token: string;
@@ -163,6 +183,10 @@ export default function PipelineView({ pipelineId, token, projectName, projectSp
   const [failStepInfo, setFailStepInfo] = useState<{ stepId: string; stepLabel: string; errorMsg: string; taskParams: Record<string, unknown> } | null>(null);
   // 避免重复弹出同一个失败对话框
   const dismissedFailsRef = useRef<Set<string>>(new Set());
+  // 重跑任务：先本地跟踪 taskId，避免 pipeline 状态刷新滞后导致进度条不出现
+  const [rerunTaskIds, setRerunTaskIds] = useState<Record<string, string>>({});
+  const [rerunStarting, setRerunStarting] = useState<Record<string, boolean>>({});
+  const rerunInFlightRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
     if (!showFailDialog && !showQuotaDialog && !showUpgradeDialog) return;
@@ -293,6 +317,7 @@ export default function PipelineView({ pipelineId, token, projectName, projectSp
   const getStepStatus = (stepId: string) => {
     const step = STEPS.find(s => s.id === stepId) ?? STEPS[0];
     const subSteps = step.subSteps;
+    if (subSteps.some(id => rerunTaskIds[id] || rerunStarting[id])) return "running";
     const statuses = subSteps.map(id => {
       // 仅当 pipeline 真在运行时 current_step 才算"运行中"; 取消/失败/暂停后取任务真实状态
       if (pipeline.current_step === id && pipeline.status === "running") return "running";
@@ -309,15 +334,67 @@ export default function PipelineView({ pipelineId, token, projectName, projectSp
   const clusterTask = taskMap.get("cluster");
   const reduceTask = taskMap.get("reduce");
   const clusterStatus = (() => {
+    if (rerunTaskIds.cluster || rerunStarting.cluster) return "running";
     if (pipeline.current_step === "cluster" && pipeline.status === "running") return "running";
     return clusterTask?.status || "pending";
   })();
   const reduceStatus = (() => {
+    if (rerunTaskIds.reduce || rerunStarting.reduce) return "running";
     if (pipeline.current_step === "reduce" && pipeline.status === "running") return "running";
     return reduceTask?.status || "pending";
   })();
   const rcCurrentTask = reduceClusterTab === "cluster" ? clusterTask : reduceTask;
   const rcCurrentStatus = reduceClusterTab === "cluster" ? clusterStatus : reduceStatus;
+  const rcRerunTaskId = rerunTaskIds[reduceClusterTab];
+  const rcRerunStarting = rerunStarting[reduceClusterTab];
+
+  const refreshPipeline = () => {
+    getPipeline(token, pipelineId).then(setPipeline).catch(() => {});
+  };
+
+  const clearRerunTask = (stepId: string) => {
+    setRerunTaskIds((prev) => {
+      const next = { ...prev };
+      delete next[stepId];
+      return next;
+    });
+    refreshPipeline();
+  };
+
+  const startRerun = async (stepId: string, params: Record<string, unknown>) => {
+    if (rerunInFlightRef.current.has(stepId)) return;
+    rerunInFlightRef.current.add(stepId);
+    setActionNotice(null);
+    setRerunStarting((prev) => ({ ...prev, [stepId]: true }));
+    try {
+      const task = await submitTask({
+        project_id: pipeline.project_id,
+        pipeline_id: pipeline.id,
+        step: stepId,
+        params,
+      });
+      if (!task?.id) throw new Error("服务器未返回任务 ID");
+      setRerunTaskIds((prev) => ({ ...prev, [stepId]: task.id }));
+      refreshPipeline();
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : "未知错误";
+      // 409：该步骤已有任务在运行，直接跟踪已有任务并展示进度
+      const existingTaskId = msg.match(/ID:\s*([0-9a-fA-F-]{36})/)?.[1];
+      if (existingTaskId) {
+        setRerunTaskIds((prev) => ({ ...prev, [stepId]: existingTaskId }));
+        refreshPipeline();
+      } else {
+        setActionNotice({ type: "error", message: "重新运行失败: " + msg });
+      }
+    } finally {
+      rerunInFlightRef.current.delete(stepId);
+      setRerunStarting((prev) => {
+        const next = { ...prev };
+        delete next[stepId];
+        return next;
+      });
+    }
+  };
 
   const handleConfirmAction = async () => {
     if (!confirmState) return;
@@ -647,7 +724,19 @@ export default function PipelineView({ pipelineId, token, projectName, projectSp
                   </div>
 
                   {/* Tab 内容 */}
-                  {rcCurrentStatus === "running" && rcCurrentTask && (
+                  {rcRerunTaskId && (
+                    <ProgressTracker
+                      taskId={rcRerunTaskId}
+                      stepLabel={reduceClusterTab === "cluster" ? "批次聚类" : "数据降维"}
+                      onComplete={() => clearRerunTask(reduceClusterTab)}
+                      onError={() => clearRerunTask(reduceClusterTab)}
+                    />
+                  )}
+                  {!rcRerunTaskId && rcRerunStarting && (
+                    <PendingRerunProgress stepLabel={reduceClusterTab === "cluster" ? "批次聚类" : "数据降维"} />
+                  )}
+
+                  {!rcRerunTaskId && !rcRerunStarting && rcCurrentStatus === "running" && rcCurrentTask && (
                     <ProgressTracker
                       taskId={rcCurrentTask.id}
                       stepLabel={reduceClusterTab === "cluster" ? "批次聚类" : "数据降维"}
@@ -656,7 +745,7 @@ export default function PipelineView({ pipelineId, token, projectName, projectSp
                     />
                   )}
 
-                  {rcCurrentStatus === "completed" && rcCurrentTask && (
+                  {!rcRerunTaskId && !rcRerunStarting && rcCurrentStatus === "completed" && rcCurrentTask && (
                     <ResultViewer
                       projectName={projectName}
                       stepId={reduceClusterTab}
@@ -679,7 +768,7 @@ export default function PipelineView({ pipelineId, token, projectName, projectSp
                     />
                   )}
 
-                  {rcCurrentStatus === "failed" && rcCurrentTask && (
+                  {!rcRerunTaskId && !rcRerunStarting && rcCurrentStatus === "failed" && rcCurrentTask && (
                     <div className="text-center py-8">
                       <div className="w-10 h-10 mx-auto mb-3 rounded-full flex items-center justify-center" style={{ background: "#FFF3F3", color: "var(--clr-danger)" }}>
                         <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round"><path d="M18 6 6 18M6 6l12 12" /></svg>
@@ -687,19 +776,7 @@ export default function PipelineView({ pipelineId, token, projectName, projectSp
                       <p className="text-xs font-medium mb-1" style={{ color: "var(--clr-danger)" }}>{reduceClusterTab === "cluster" ? "批次聚类" : "数据降维"}执行失败</p>
                       <div className="text-xs" style={{ color: "var(--clr-text-muted)" }}>{rcCurrentTask.error_msg || "未知错误"}</div>
                       <button
-                        onClick={async () => {
-                          try {
-                            await submitTask({
-                              project_id: pipeline.project_id,
-                              step: reduceClusterTab,
-                              params: rcCurrentTask.params || {},
-                            });
-                            const data = await getPipeline(token, pipelineId);
-                            setPipeline(data);
-                          } catch (e) {
-                            setActionNotice({ type: "error", message: "重新运行失败: " + (e instanceof Error ? e.message : "未知错误") });
-                          }
-                        }}
+                        onClick={() => startRerun(reduceClusterTab, rcCurrentTask.params || {})}
                         className="mt-3 px-4 py-1.5 rounded text-xs font-medium text-white"
                         style={{ background: "var(--clr-amber)", cursor: "pointer", border: "none" }}
                       >
@@ -708,13 +785,13 @@ export default function PipelineView({ pipelineId, token, projectName, projectSp
                     </div>
                   )}
 
-                  {rcCurrentStatus === "cancelled" && (
+                  {!rcRerunTaskId && !rcRerunStarting && rcCurrentStatus === "cancelled" && (
                     <div className="text-center py-8" style={{ color: "var(--clr-text-muted)" }}>
                       <p className="text-xs">该步骤已取消</p>
                     </div>
                   )}
 
-                  {rcCurrentStatus === "pending" && (
+                  {!rcRerunTaskId && !rcRerunStarting && rcCurrentStatus === "pending" && (
                     <div className="text-center py-8" style={{ color: "var(--clr-text-faint)" }}>
                       <p className="text-xs">等待执行</p>
                     </div>
@@ -733,20 +810,36 @@ export default function PipelineView({ pipelineId, token, projectName, projectSp
                   if (pipeline.current_step === subId && pipeline.status === "running") return "running";
                   return "pending";
                 })();
+                const rerunTaskId = rerunTaskIds[subId];
+                const rerunPending = rerunStarting[subId];
+                const displayStatus = rerunTaskId || rerunPending ? "running" : subStatus;
 
                 return (
                   <div key={subId}>
                     {activeStepDef.subSteps.length > 1 && (
                       <div className="flex items-center gap-2 mb-3">
                         <span className="text-xs font-semibold" style={{ color: "var(--clr-amber-dark)" }}>{subLabel}</span>
-                        <span className="text-[11px]" style={{ color: { completed: "#2D8A56", running: "var(--clr-amber)", failed: "var(--clr-danger)", pending: "var(--clr-text-muted)", cancelled: "var(--clr-text-muted)" }[subStatus] || "" }}>
-                          {{ completed: "已完成", running: "运行中", failed: "已失败", pending: "待执行", cancelled: "已取消" }[subStatus] || ""}
+                        <span className="text-[11px]" style={{ color: { completed: "#2D8A56", running: "var(--clr-amber)", failed: "var(--clr-danger)", pending: "var(--clr-text-muted)", cancelled: "var(--clr-text-muted)" }[displayStatus] || "" }}>
+                          {{ completed: "已完成", running: "运行中", failed: "已失败", pending: "待执行", cancelled: "已取消" }[displayStatus] || ""}
                         </span>
                       </div>
                     )}
 
+                    {/* 重跑任务：立即展示进度，不等 pipeline 状态刷新 */}
+                    {rerunTaskId && (
+                      <ProgressTracker
+                        taskId={rerunTaskId}
+                        stepLabel={subLabel}
+                        onComplete={() => clearRerunTask(subId)}
+                        onError={() => clearRerunTask(subId)}
+                      />
+                    )}
+                    {!rerunTaskId && rerunPending && (
+                      <PendingRerunProgress stepLabel={subLabel} />
+                    )}
+
                     {/* 运行中 */}
-                    {subStatus === "running" && subTask && (
+                    {!rerunTaskId && !rerunPending && subStatus === "running" && subTask && (
                       <ProgressTracker
                         taskId={subTask.id}
                         stepLabel={subLabel}
@@ -756,7 +849,7 @@ export default function PipelineView({ pipelineId, token, projectName, projectSp
                     )}
 
                     {/* 运行中但任务记录尚未创建（如 DB 枚举限制导致写入失败） */}
-                    {subStatus === "running" && !subTask && (
+                    {!rerunTaskId && !rerunPending && subStatus === "running" && !subTask && (
                       <div className="space-y-3 animate-fade-in">
                         <div className="flex items-center justify-between">
                           <div className="flex items-center gap-2">
@@ -775,14 +868,14 @@ export default function PipelineView({ pipelineId, token, projectName, projectSp
                     )}
 
                     {/* 已取消 */}
-                    {subStatus === "cancelled" && (
+                    {!rerunTaskId && !rerunPending && subStatus === "cancelled" && (
                       <div className="text-center py-8" style={{ color: "var(--clr-text-muted)" }}>
                         <p className="text-xs">该步骤已取消</p>
                       </div>
                     )}
 
                     {/* 已完成 */}
-                    {subStatus === "completed" && subTask && (
+                    {!rerunTaskId && !rerunPending && subStatus === "completed" && subTask && (
                       <ResultViewer
                         projectName={projectName}
                         stepId={subId}
@@ -806,7 +899,7 @@ export default function PipelineView({ pipelineId, token, projectName, projectSp
                     )}
 
                     {/* 失败 */}
-                    {subStatus === "failed" && subTask && (
+                    {!rerunTaskId && !rerunPending && subStatus === "failed" && subTask && (
                       <div className="text-center py-8">
                         <div className="w-10 h-10 mx-auto mb-3 rounded-full flex items-center justify-center" style={{ background: "#FFF3F3", color: "var(--clr-danger)" }}>
                           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round"><path d="M18 6 6 18M6 6l12 12" /></svg>
@@ -814,25 +907,7 @@ export default function PipelineView({ pipelineId, token, projectName, projectSp
                         <p className="text-xs font-medium mb-1" style={{ color: "var(--clr-danger)" }}>{subLabel}执行失败</p>
                         <div className="text-xs" style={{ color: "var(--clr-text-muted)" }}>{subTask.error_msg || "未知错误"}</div>
                         <button
-                          onClick={async () => {
-                            try {
-                              if (!pipeline.project_id) {
-                                setActionNotice({ type: "error", message: "项目ID不存在，无法重新运行" });
-                                return;
-                              }
-                              const result = await submitTask({
-                                project_id: pipeline.project_id,
-                                step: subId,
-                                params: subTask.params || {},
-                              });
-                              console.log("重新运行成功:", result);
-                              const data = await getPipeline(token, pipelineId);
-                              setPipeline(data);
-                            } catch (e) {
-                              console.error("重新运行失败:", e);
-                              setActionNotice({ type: "error", message: "重新运行失败: " + (e instanceof Error ? e.message : "未知错误") });
-                            }
-                          }}
+                          onClick={() => startRerun(subId, subTask.params || {})}
                           className="mt-3 px-4 py-1.5 rounded text-xs font-medium text-white"
                           style={{ background: "var(--clr-amber)", cursor: "pointer", border: "none" }}
                         >
@@ -842,7 +917,7 @@ export default function PipelineView({ pipelineId, token, projectName, projectSp
                     )}
 
                     {/* 待执行 */}
-                    {subStatus === "pending" && (
+                    {!rerunTaskId && !rerunPending && subStatus === "pending" && (
                       <div className="text-center py-8" style={{ color: "var(--clr-text-faint)" }}>
                         <p className="text-xs">等待执行</p>
                       </div>
@@ -931,20 +1006,18 @@ export default function PipelineView({ pipelineId, token, projectName, projectSp
                 确定
               </button>
               <button
-                onClick={async () => {
+                onClick={() => {
                   dismissedFailsRef.current.add(failStepInfo.stepId);
                   setShowFailDialog(false);
-                  try {
-                    await submitTask({
-                      project_id: pipeline!.project_id,
-                      step: failStepInfo.stepId,
-                      params: failStepInfo.taskParams,
-                    });
-                    const refreshed = await getPipeline(token, pipelineId);
-                    setPipeline(refreshed);
-                  } catch (e) {
-                    setActionNotice({ type: "error", message: "重新运行失败: " + (e instanceof Error ? e.message : "未知错误") });
+                  const failedStepDef = STEPS.find(s => s.subSteps.includes(failStepInfo.stepId));
+                  if (failedStepDef) {
+                    userSelectedRef.current = true;
+                    setActiveStep(failedStepDef.id);
+                    if (failedStepDef.id === "reduce_cluster") {
+                      setReduceClusterTab(failStepInfo.stepId === "cluster" ? "cluster" : "reduce");
+                    }
                   }
+                  startRerun(failStepInfo.stepId, failStepInfo.taskParams);
                 }}
                 className="flex-1 px-4 py-2.5 rounded-lg text-sm font-semibold text-white transition-all"
                 style={{

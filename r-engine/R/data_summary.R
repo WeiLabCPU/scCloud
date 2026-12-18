@@ -36,8 +36,24 @@ loadRefData <- function(rds_name, celldex_fn) {
   return(celldex_fn())
 }
 
+EnsureSCTScaleData <- function(pro){
+  if (!"SCT" %in% SeuratObject::Assays(pro)) return(pro)
+  vf <- VariableFeatures(pro, assay = "SCT")
+  if (length(vf) == 0) return(pro)
+  scale_data <- GetAssayData(pro, assay = "SCT", layer = "scale.data")
+  if (nrow(scale_data) < min(length(vf), 100)) {
+    message(sprintf(
+      "[EnsureSCTScaleData] scale.data only has %d rows; rebuilding for %d variable features",
+      nrow(scale_data), length(vf)
+    ))
+    pro <- ScaleData(pro, assay = "SCT", features = vf, verbose = FALSE)
+  }
+  return(pro)
+}
+
 RunSCT <- function(data){
   pro <- SCTransform(data, method = "glmGamPoi", vars.to.regress = "percent.mt", verbose = F)
+  pro <- EnsureSCTScaleData(pro)
   return(pro)
 }
 
@@ -71,6 +87,9 @@ RenameIdents2 <- function(pro) {
 runHarmony <- function(sctpro1,redu1,group1,nDim,res){
    if(redu1=="harmony"){
        sctpro1 <- RunPCA(object = sctpro1, verbose = FALSE)
+       available_dims <- ncol(Embeddings(sctpro1, "pca"))
+       nDim <- min(nDim, available_dims)
+       if (nDim < 2) stop(sprintf("PCA 可用维度不足（仅 %d 维），无法继续降维聚类", available_dims))
 
        # 如果分组列只有 1 个水平，无法做 Harmony 批次校正，退回到普通 PCA 流程
        group_vals <- as.character(sctpro1@meta.data[[group1]])
