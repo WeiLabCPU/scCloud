@@ -1076,15 +1076,20 @@ RunWGCNA <- function(seurat_obj, outdir, minFraction = 0.05, interestType,
 
   send_msg(65, "计算模块特征基因...")
   seurat_obj <- ScaleData(seurat_obj, features = VariableFeatures(seurat_obj))
-  seurat_obj <- ModuleEigengenes(seurat_obj, group.by.vars = "Sample")
-  hMEs <- GetMEs(seurat_obj, harmonized = TRUE)
+  # Harmony requires at least two observed sample groups, not unused factor levels.
+  samples <- seurat_obj@meta.data$Sample
+  if (anyNA(samples) || any(!nzchar(trimws(samples)))) stop("Sample 列包含缺失或空白样本名")
+  use_harmony <- length(unique(samples)) > 1L
+  me_features <- if (use_harmony) "hMEs" else "MEs"
+  seurat_obj <- ModuleEigengenes(seurat_obj, group.by.vars = if (use_harmony) "Sample" else NULL)
   MEs <- GetMEs(seurat_obj, harmonized = FALSE)
-  Result$hMEs <- hMEs
   Result$MEs <- MEs
+  if (use_harmony) Result$hMEs <- GetMEs(seurat_obj, harmonized = TRUE)
+  active_MEs <- if (use_harmony) Result$hMEs else MEs
 
   send_msg(75, "计算模块连通性...")
   seurat_obj <- ModuleConnectivity(seurat_obj, group.by = "CellType",
-                                     group_name = interestType)
+                                     group_name = interestType, harmonized = use_harmony)
   seurat_obj <- ResetModuleNames(seurat_obj, new_name = paste0(interestType, "-M"))
   p <- PlotKMEs(seurat_obj, ncol = 4)
   png(file.path(outdir, paste0(interestType, "_modules_kME.png")),
@@ -1102,7 +1107,8 @@ RunWGCNA <- function(seurat_obj, outdir, minFraction = 0.05, interestType,
   Result$seurat_obj_scored <- seurat_obj
 
   send_msg(90, "生成可视化...")
-  plot_list <- ModuleFeaturePlot(seurat_obj, features = "hMEs", order = TRUE)
+  # Preserve the legacy plot keys consumed by the result viewer for both modes.
+  plot_list <- ModuleFeaturePlot(seurat_obj, features = me_features, order = TRUE)
   if(length(plot_list) > 0) {
     png(file.path(outdir, paste0(interestType, "_modules_hMEs.png")),
         width = 1200, height = 800, res = 100)
@@ -1111,12 +1117,12 @@ RunWGCNA <- function(seurat_obj, outdir, minFraction = 0.05, interestType,
   }
   png(file.path(outdir, paste0(interestType, "_modules_cor.png")),
       width = 1200, height = 1200, res = 100)
-  ModuleCorrelogram(seurat_obj)
+  ModuleCorrelogram(seurat_obj, features = me_features)
   dev.off()
 
-  mods <- colnames(hMEs)
+  mods <- colnames(active_MEs)
   mods <- mods[mods != "grey"]
-  seurat_obj@meta.data <- cbind(seurat_obj@meta.data, hMEs)
+  seurat_obj@meta.data <- cbind(seurat_obj@meta.data, active_MEs)
   if(length(mods) > 0) {
     p1 <- DotPlot(seurat_obj, features = mods, group.by = "CellType")
     p1 <- p1 + coord_flip() + RotatedAxis() +
@@ -1127,7 +1133,9 @@ RunWGCNA <- function(seurat_obj, outdir, minFraction = 0.05, interestType,
   }
 
   send_msg(95, "保存结果...")
-  saveRDS(hMEs, file.path(outdir, paste0(interestType, "_modules_hMEs.rds")))
+  if (use_harmony) {
+    saveRDS(Result$hMEs, file.path(outdir, paste0(interestType, "_modules_hMEs.rds")))
+  }
   saveRDS(MEs, file.path(outdir, paste0(interestType, "_modules_MEs.rds")))
   saveRDS(seurat_obj, file.path(outdir, paste0(interestType, "_complete.rds")))
   write.csv(power_table, file.path(outdir, paste0(interestType, "_SoftPower.csv")), row.names = FALSE)
