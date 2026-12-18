@@ -74,6 +74,9 @@ query($owner: String!, $name: String!, $number: Int!, $cursor: String) {
                 login
               }
               body
+              pullRequestReview {
+                body
+              }
             }
           }
         }
@@ -1128,6 +1131,14 @@ def filter_unresolved_bot_threads(nodes: Sequence[Any]) -> list[dict[str, Any]]:
         first_body = str(first_comment.get("body") or "").strip()
         if not first_body:
             continue
+        review_obj = first_comment.get("pullRequestReview")
+        review_body = (
+            str(review_obj.get("body") or "")
+            if isinstance(review_obj, Mapping)
+            else ""
+        )
+        if BOT_MARKER not in review_body and BOT_MARKER not in first_body:
+            continue
         seen_ids.add(thread_id)
         eligible.append(
             {
@@ -1799,14 +1810,31 @@ def run_pr_review(
         f"({len(final_review)} chars, {len(posted_inline)} inline comments).",
         flush=True,
     )
-    resolve_result = resolve_verified_bot_threads(
-        repo_root,
-        threads_to_resolve,
-        head_sha=head_sha,
-        is_en=reply_is_en,
-        dry_run=False,
-        env=env,
-    )
+    resolve_result: dict[str, Any] = {"resolved": [], "failed": [], "dry_run_candidates": []}
+    if threads_to_resolve:
+        try:
+            post_meta = _gh_api_json(
+                repo_root, f"repos/{resolved_repo}/pulls/{resolved_pr}", env=env
+            )
+            post_head = post_meta.get("head") if isinstance(post_meta, Mapping) else {}
+            post_sha = str(post_head.get("sha") or "") if isinstance(post_head, Mapping) else ""
+        except RuntimeError:
+            post_sha = ""
+        if post_sha and post_sha == head_sha:
+            resolve_result = resolve_verified_bot_threads(
+                repo_root,
+                threads_to_resolve,
+                head_sha=head_sha,
+                is_en=reply_is_en,
+                dry_run=False,
+                env=env,
+            )
+        else:
+            print(
+                f"[pr-review] Skipping auto-resolve: live head SHA changed or unavailable "
+                f"(expected {head_sha[:7]}, got {post_sha[:7] or 'unknown'}).",
+                flush=True,
+            )
     if resolve_result["resolved"] or resolve_result["failed"]:
         print(
             f"[pr-review] Auto-resolved {len(resolve_result['resolved'])} bot thread(s) "

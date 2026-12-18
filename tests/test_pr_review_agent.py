@@ -1227,6 +1227,23 @@ class PRReviewAgentTests(unittest.TestCase):
                         {
                             "author": {"login": "github-actions"},
                             "body": "**[Minor] Lock pipeline row**",
+                            "pullRequestReview": {"body": f"Summary\n\n{BOT_MARKER}"},
+                        }
+                    ]
+                },
+            },
+            {
+                "id": "PRRT_other_workflow_bot",
+                "isResolved": False,
+                "isOutdated": False,
+                "path": "backend/app/tasks/router.py",
+                "line": 12,
+                "comments": {
+                    "nodes": [
+                        {
+                            "author": {"login": "github-actions"},
+                            "body": "Ruff warning from another workflow",
+                            "pullRequestReview": {"body": "Lint workflow review"},
                         }
                     ]
                 },
@@ -1242,6 +1259,7 @@ class PRReviewAgentTests(unittest.TestCase):
                         {
                             "author": {"login": "github-actions[bot]"},
                             "body": "**[Minor] Old fixed item**",
+                            "pullRequestReview": {"body": f"Old\n\n{BOT_MARKER}"},
                         }
                     ]
                 },
@@ -1257,6 +1275,7 @@ class PRReviewAgentTests(unittest.TestCase):
                         {
                             "author": {"login": "cangiolo"},
                             "body": "Please double check this human review comment.",
+                            "pullRequestReview": {"body": "Human review"},
                         }
                     ]
                 },
@@ -1273,6 +1292,7 @@ class PRReviewAgentTests(unittest.TestCase):
                         {
                             "author": {"login": "github-actions[bot]"},
                             "body": "**[Major] Check perplexity**",
+                            "pullRequestReview": {"body": f"Prev\n\n{BOT_MARKER}"},
                         }
                     ]
                 },
@@ -1497,6 +1517,9 @@ class PRReviewAgentTests(unittest.TestCase):
                                                                 {
                                                                     "author": {"login": "github-actions"},
                                                                     "body": "**[Minor] 加行锁**",
+                                                                    "pullRequestReview": {
+                                                                        "body": f"旧评审\n\n{BOT_MARKER}"
+                                                                    },
                                                                 }
                                                             ]
                                                         },
@@ -1630,6 +1653,61 @@ class PRReviewAgentTests(unittest.TestCase):
         self.assertFalse(moved_res["posted"])
         self.assertEqual(moved_res["reason"], "head_moved")
         self.assertEqual(moved_res["resolved_threads"], [])
+        self.assertEqual(graphql_mutations, [])
+
+        # If head moves AFTER review POST but BEFORE auto-resolve, skip GraphQL resolve
+        graphql_mutations.clear()
+        post_move_calls = 0
+
+        def _fake_moved_after_post_api(
+            repo_root: Path,
+            endpoint: str,
+            *,
+            paginate: bool = False,
+            env: object = None,
+        ) -> object:
+            nonlocal post_move_calls
+            if endpoint.endswith("/pulls/156"):
+                post_move_calls += 1
+                sha = "2222222abcdef" if post_move_calls <= 2 else "4444444abcdef"
+                return {
+                    "number": 156,
+                    "title": "fix: rerun",
+                    "body": "fixed",
+                    "html_url": "https://github.com/WeiLabCPU/scCloud/pull/156",
+                    "user": {"login": "alice"},
+                    "base": {"ref": "main"},
+                    "head": {"ref": "fix/rerun", "sha": sha},
+                    "labels": [],
+                    "additions": 1,
+                    "deletions": 0,
+                    "changed_files": 1,
+                }
+            return _fake_gh_api(repo_root, endpoint, paginate=paginate, env=env)
+
+        with (
+            patch.dict(
+                "os.environ",
+                {
+                    "LLM_API_KEY": "sk-test-resolve",
+                    "LLM_BASE_URL": "https://opencode.ai/zen/go/v1",
+                    "LLM_MODEL": "gpt-6-luna",
+                },
+                clear=False,
+            ),
+            patch("pr_review_agent._gh_api_json", side_effect=_fake_moved_after_post_api),
+            patch("pr_review_agent._run_gh", side_effect=_fake_run_gh),
+            patch("pr_review_agent._call_llm_turn", side_effect=_fake_llm_turn),
+        ):
+            post_moved_res = run_pr_review(
+                ROOT,
+                repo="WeiLabCPU/scCloud",
+                pr_number=156,
+                dry_run=False,
+            )
+
+        self.assertTrue(post_moved_res["posted"])
+        self.assertEqual(post_moved_res["resolved_threads"], [])
         self.assertEqual(graphql_mutations, [])
 
 
