@@ -1840,14 +1840,29 @@ def run_pr_review(
         except RuntimeError:
             post_sha = ""
         if post_sha and post_sha == head_sha:
-            resolve_result = resolve_verified_bot_threads(
-                repo_root,
-                threads_to_resolve,
-                head_sha=head_sha,
-                is_en=reply_is_en,
-                dry_run=False,
-                env=env,
-            )
+            try:
+                fresh_bot_threads = fetch_unresolved_bot_threads(
+                    repo_root, resolved_repo, resolved_pr, env=env
+                )
+            except RuntimeError:
+                fresh_bot_threads = []
+            fresh_ids = {
+                str(t.get("thread_id") or "").strip()
+                for t in fresh_bot_threads
+                if str(t.get("thread_id") or "").strip()
+            }
+            still_eligible = [
+                item for item in threads_to_resolve if item["thread_id"] in fresh_ids
+            ]
+            if still_eligible:
+                resolve_result = resolve_verified_bot_threads(
+                    repo_root,
+                    still_eligible,
+                    head_sha=head_sha,
+                    is_en=reply_is_en,
+                    dry_run=False,
+                    env=env,
+                )
         else:
             print(
                 f"[pr-review] Skipping auto-resolve: live head SHA changed or unavailable "

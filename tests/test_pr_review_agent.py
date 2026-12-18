@@ -1753,6 +1753,92 @@ class PRReviewAgentTests(unittest.TestCase):
         self.assertEqual(post_moved_res["resolved_threads"], [])
         self.assertEqual(graphql_mutations, [])
 
+        # If a human replies to the bot thread during review (same head SHA), skip resolving it
+        graphql_mutations.clear()
+        thread_fetch_calls = 0
+
+        def _fake_mid_review_human_reply_gh(
+            repo_root: Path,
+            args: list[str],
+            *,
+            stdin_text: str | None = None,
+            env: object = None,
+        ) -> tuple[int, str, str]:
+            nonlocal thread_fetch_calls
+            if args[:2] == ["api", "graphql"]:
+                req = json.loads(stdin_text or "{}")
+                if "reviewThreads(" in req["query"]:
+                    thread_fetch_calls += 1
+                    comments_nodes: list[dict[str, object]] = [
+                        {
+                            "author": {"login": "github-actions"},
+                            "body": "**[Minor] 加行锁**",
+                            "pullRequestReview": {"body": f"旧评审\n\n{BOT_MARKER}"},
+                        }
+                    ]
+                    if thread_fetch_calls >= 2:
+                        comments_nodes.append(
+                            {"author": {"login": "cangiolo"}, "body": "等等我再看看"}
+                        )
+                    return (
+                        0,
+                        json.dumps(
+                            {
+                                "data": {
+                                    "repository": {
+                                        "pullRequest": {
+                                            "reviewThreads": {
+                                                "pageInfo": {"hasNextPage": False, "endCursor": None},
+                                                "nodes": [
+                                                    {
+                                                        "id": "PRRT_bot_1",
+                                                        "isResolved": False,
+                                                        "isOutdated": True,
+                                                        "path": "backend/app/tasks/router.py",
+                                                        "line": 11,
+                                                        "comments": {
+                                                            "totalCount": len(comments_nodes),
+                                                            "pageInfo": {"hasNextPage": False},
+                                                            "nodes": comments_nodes,
+                                                        },
+                                                    }
+                                                ],
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        ),
+                        "",
+                    )
+            return _fake_run_gh(repo_root, args, stdin_text=stdin_text, env=env)
+
+        with (
+            patch.dict(
+                "os.environ",
+                {
+                    "LLM_API_KEY": "sk-test-resolve",
+                    "LLM_BASE_URL": "https://opencode.ai/zen/go/v1",
+                    "LLM_MODEL": "gpt-6-luna",
+                },
+                clear=False,
+            ),
+            patch("pr_review_agent._gh_api_json", side_effect=_fake_gh_api),
+            patch("pr_review_agent._run_gh", side_effect=_fake_mid_review_human_reply_gh),
+            patch("pr_review_agent._call_llm_turn", side_effect=_fake_llm_turn),
+        ):
+            human_reply_res = run_pr_review(
+                ROOT,
+                repo="WeiLabCPU/scCloud",
+                pr_number=156,
+                dry_run=False,
+            )
+
+        self.assertTrue(human_reply_res["posted"])
+        self.assertEqual(human_reply_res["resolved_threads"], [])
+        self.assertEqual(graphql_mutations, [])
+        self.assertEqual(thread_fetch_calls, 2)
+
 
 class PRReviewTestSuiteSilenceTests(unittest.TestCase):
     def test_pr_review_tests_emit_no_mock_review_stdout_or_stderr(self) -> None:
