@@ -1223,13 +1223,55 @@ class PRReviewAgentTests(unittest.TestCase):
                 "line": 214,
                 "originalLine": 214,
                 "comments": {
+                    "totalCount": 1,
+                    "pageInfo": {"hasNextPage": False},
                     "nodes": [
                         {
                             "author": {"login": "github-actions"},
                             "body": "**[Minor] Lock pipeline row**",
                             "pullRequestReview": {"body": f"Summary\n\n{BOT_MARKER}"},
                         }
-                    ]
+                    ],
+                },
+            },
+            {
+                "id": "PRRT_bot_with_human_reply",
+                "isResolved": False,
+                "isOutdated": False,
+                "path": "backend/app/tasks/router.py",
+                "line": 220,
+                "comments": {
+                    "totalCount": 2,
+                    "pageInfo": {"hasNextPage": False},
+                    "nodes": [
+                        {
+                            "author": {"login": "github-actions"},
+                            "body": "**[Minor] Bot opened**",
+                            "pullRequestReview": {"body": f"Summary\n\n{BOT_MARKER}"},
+                        },
+                        {
+                            "author": {"login": "cangiolo"},
+                            "body": "Wait, let us discuss this first.",
+                        },
+                    ],
+                },
+            },
+            {
+                "id": "PRRT_bot_truncated_replies",
+                "isResolved": False,
+                "isOutdated": False,
+                "path": "backend/app/tasks/router.py",
+                "line": 225,
+                "comments": {
+                    "totalCount": 25,
+                    "pageInfo": {"hasNextPage": True},
+                    "nodes": [
+                        {
+                            "author": {"login": "github-actions"},
+                            "body": "**[Minor] Many replies**",
+                            "pullRequestReview": {"body": f"Summary\n\n{BOT_MARKER}"},
+                        }
+                    ],
                 },
             },
             {

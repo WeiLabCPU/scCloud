@@ -68,7 +68,11 @@ query($owner: String!, $name: String!, $number: Int!, $cursor: String) {
           path
           line
           originalLine
-          comments(first: 1) {
+          comments(first: 20) {
+            totalCount
+            pageInfo {
+              hasNextPage
+            }
             nodes {
               author {
                 login
@@ -1118,17 +1122,31 @@ def filter_unresolved_bot_threads(nodes: Sequence[Any]) -> list[dict[str, Any]]:
         )
         if not isinstance(comment_nodes, list) or not comment_nodes:
             continue
-        first_comment = comment_nodes[0]
-        if not isinstance(first_comment, Mapping):
-            continue
-        author_obj = first_comment.get("author")
-        author_login = (
-            str(author_obj.get("login") or "").strip().lower()
-            if isinstance(author_obj, Mapping)
-            else ""
+        comment_page_info = (
+            comments_obj.get("pageInfo") if isinstance(comments_obj, Mapping) else None
         )
-        if author_login not in BOT_AUTHOR_LOGINS:
+        if isinstance(comment_page_info, Mapping) and comment_page_info.get("hasNextPage"):
             continue
+        total_count = comments_obj.get("totalCount") if isinstance(comments_obj, Mapping) else None
+        if isinstance(total_count, int) and total_count > len(comment_nodes):
+            continue
+        all_bot_authored = True
+        for comment in comment_nodes:
+            if not isinstance(comment, Mapping):
+                all_bot_authored = False
+                break
+            c_author = comment.get("author")
+            c_login = (
+                str(c_author.get("login") or "").strip().lower()
+                if isinstance(c_author, Mapping)
+                else ""
+            )
+            if c_login not in BOT_AUTHOR_LOGINS:
+                all_bot_authored = False
+                break
+        if not all_bot_authored:
+            continue
+        first_comment = comment_nodes[0]
         first_body = str(first_comment.get("body") or "").strip()
         if not first_body:
             continue
