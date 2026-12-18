@@ -26,12 +26,16 @@ from pr_review_agent import (  # noqa: E402
     _flatten_paginated_list,
     build_pr_review_prompts,
     ensure_bot_signature,
+    extract_validated_resolved_threads,
+    fetch_unresolved_bot_threads,
+    filter_unresolved_bot_threads,
     has_blocking_findings,
     inspect_bot_reviews,
     main,
     parse_and_annotate_diff,
     parse_structured_review,
     render_review_output,
+    resolve_verified_bot_threads,
     run_pr_review,
 )
 
@@ -947,6 +951,8 @@ class PRReviewAgentTests(unittest.TestCase):
                         "--- a/r-engine/R/scenic.R\n+++ b/r-engine/R/scenic.R\n@@ -270,1 +270,1 @@\n+ceiling(seq_along(genesLeft) / 2000)\n",
                         "",
                     )
+                if args[:2] == ["api", "graphql"]:
+                    return 0, json.dumps({"data": {"repository": {"pullRequest": {"reviewThreads": {"pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": []}}}}}), ""
                 posted_bodies.append(str(json.loads(stdin_text or "{}")["body"]))
                 return 0, "{}", ""
 
@@ -1206,6 +1212,367 @@ class PRReviewAgentTests(unittest.TestCase):
         )
         self.assertIn("Do NOT duplicate protected-paths label gating as a finding", sys_prompt)
         self.assertIn("do NOT add a missing-label item to `findings`", user_prompt)
+
+    def test_auto_resolve_bot_threads_filtering_validation_and_graphql(self) -> None:
+        raw_nodes = [
+            {
+                "id": "PRRT_bot_open",
+                "isResolved": False,
+                "isOutdated": True,
+                "path": "backend/app/tasks/router.py",
+                "line": 214,
+                "originalLine": 214,
+                "comments": {
+                    "nodes": [
+                        {
+                            "author": {"login": "github-actions"},
+                            "body": "**[Minor] Lock pipeline row**",
+                        }
+                    ]
+                },
+            },
+            {
+                "id": "PRRT_bot_already_resolved",
+                "isResolved": True,
+                "isOutdated": False,
+                "path": "r-engine/plumber.R",
+                "line": 10,
+                "comments": {
+                    "nodes": [
+                        {
+                            "author": {"login": "github-actions[bot]"},
+                            "body": "**[Minor] Old fixed item**",
+                        }
+                    ]
+                },
+            },
+            {
+                "id": "PRRT_human_open",
+                "isResolved": False,
+                "isOutdated": False,
+                "path": "backend/app/tasks/router.py",
+                "line": 50,
+                "comments": {
+                    "nodes": [
+                        {
+                            "author": {"login": "cangiolo"},
+                            "body": "Please double check this human review comment.",
+                        }
+                    ]
+                },
+            },
+            {
+                "id": "PRRT_bot_open_2",
+                "isResolved": False,
+                "isOutdated": False,
+                "path": "r-engine/R/utils.R",
+                "line": None,
+                "originalLine": 22,
+                "comments": {
+                    "nodes": [
+                        {
+                            "author": {"login": "github-actions[bot]"},
+                            "body": "**[Major] Check perplexity**",
+                        }
+                    ]
+                },
+            },
+        ]
+        eligible = filter_unresolved_bot_threads(raw_nodes)
+        self.assertEqual([t["thread_id"] for t in eligible], ["PRRT_bot_open", "PRRT_bot_open_2"])
+        self.assertEqual(eligible[1]["line"], 22)
+
+        # Validation allows only eligible bot thread IDs, rejects human/fabricated IDs, scrubs secrets
+        validated = extract_validated_resolved_threads(
+            {
+                "resolved_threads": [
+                    {
+                        "thread_id": "PRRT_bot_open",
+                        "reason": "Fixed with lock; key sk-secret-xyz",
+                    },
+                    {"thread_id": "PRRT_bot_open", "reason": "duplicate"},
+                    {"thread_id": "PRRT_human_open", "reason": "must never touch human thread"},
+                    {"thread_id": "PRRT_fabricated", "reason": "hallucinated id"},
+                    "PRRT_bot_open_2",
+                ]
+            },
+            eligible,
+            env={"LLM_API_KEY": "sk-secret-xyz"},
+        )
+        self.assertEqual([v["thread_id"] for v in validated], ["PRRT_bot_open", "PRRT_bot_open_2"])
+        self.assertNotIn("sk-secret-xyz", validated[0]["reason"])
+        self.assertIn("***", validated[0]["reason"])
+
+        # Pagination in fetch_unresolved_bot_threads
+        gql_calls: list[dict[str, object]] = []
+
+        def _fake_paginated_run_gh(
+            repo_root: Path,
+            args: list[str],
+            *,
+            stdin_text: str | None = None,
+            env: object = None,
+        ) -> tuple[int, str, str]:
+            body = json.loads(stdin_text or "{}")
+            gql_calls.append(body)
+            cursor = body["variables"].get("cursor")
+            if cursor is None:
+                resp = {
+                    "data": {
+                        "repository": {
+                            "pullRequest": {
+                                "reviewThreads": {
+                                    "pageInfo": {"hasNextPage": True, "endCursor": "CUR1"},
+                                    "nodes": raw_nodes[:3],
+                                }
+                            }
+                        }
+                    }
+                }
+            else:
+                resp = {
+                    "data": {
+                        "repository": {
+                            "pullRequest": {
+                                "reviewThreads": {
+                                    "pageInfo": {"hasNextPage": False, "endCursor": None},
+                                    "nodes": raw_nodes[3:],
+                                }
+                            }
+                        }
+                    }
+                }
+            return 0, json.dumps(resp), ""
+
+        with patch("pr_review_agent._run_gh", side_effect=_fake_paginated_run_gh):
+            fetched = fetch_unresolved_bot_threads(ROOT, "WeiLabCPU/scCloud", 156)
+        self.assertEqual(len(gql_calls), 2)
+        self.assertEqual([t["thread_id"] for t in fetched], ["PRRT_bot_open", "PRRT_bot_open_2"])
+
+        # dry_run=True never invokes GraphQL mutations
+        with patch("pr_review_agent._run_gh", side_effect=AssertionError("must not call gh")):
+            dry_res = resolve_verified_bot_threads(
+                ROOT, validated, head_sha="06545d80ff", dry_run=True
+            )
+        self.assertEqual(dry_res["resolved"], [])
+        self.assertEqual(dry_res["dry_run_candidates"], ["PRRT_bot_open", "PRRT_bot_open_2"])
+
+        # Live resolve posts reply BEFORE resolveReviewThread; single failure does not abort next
+        mut_calls: list[dict[str, object]] = []
+
+        def _fake_mut_run_gh(
+            repo_root: Path,
+            args: list[str],
+            *,
+            stdin_text: str | None = None,
+            env: object = None,
+        ) -> tuple[int, str, str]:
+            body = json.loads(stdin_text or "{}")
+            mut_calls.append(body)
+            q = body["query"]
+            tid = body["variables"]["threadId"]
+            if "addPullRequestReviewThreadReply" in q:
+                return 0, json.dumps({"data": {"addPullRequestReviewThreadReply": {"comment": {"id": "C1"}}}}), ""
+            if tid == "PRRT_bot_open_2":
+                return 1, "", "transient graphql error"
+            return 0, json.dumps({"data": {"resolveReviewThread": {"thread": {"id": tid, "isResolved": True}}}}), ""
+
+        with patch("pr_review_agent._run_gh", side_effect=_fake_mut_run_gh):
+            live_res = resolve_verified_bot_threads(
+                ROOT, validated, head_sha="06545d80ff", is_en=False, dry_run=False
+            )
+        self.assertEqual(live_res["resolved"], ["PRRT_bot_open"])
+        self.assertEqual(len(live_res["failed"]), 1)
+        self.assertEqual(live_res["failed"][0]["thread_id"], "PRRT_bot_open_2")
+        # Order check: reply then resolve for thread 1
+        self.assertIn("addPullRequestReviewThreadReply", str(mut_calls[0]["query"]))
+        self.assertIn("06545d8", str(mut_calls[0]["variables"]["body"]))
+        self.assertIn(BOT_MARKER, str(mut_calls[0]["variables"]["body"]))
+        self.assertIn("resolveReviewThread", str(mut_calls[1]["query"]))
+
+    def test_run_pr_review_followup_auto_resolves_only_validated_bot_threads(self) -> None:
+        diff_text = (
+            "diff --git a/backend/app/tasks/router.py b/backend/app/tasks/router.py\n"
+            "index 1111111..2222222 100644\n"
+            "--- a/backend/app/tasks/router.py\n"
+            "+++ b/backend/app/tasks/router.py\n"
+            "@@ -10,2 +10,3 @@ def finish():\n"
+            "     x = 1\n"
+            "+    y = 2\n"
+            "     return x\n"
+        )
+        structured_payload = {
+            "language": "zh",
+            "overview": "已核实上一轮问题修复。",
+            "verified_ok": ["行锁保护已补齐"],
+            "followup_resolutions": [
+                {"item": "加行锁保护取消状态", "resolution": "已在 2222222 修复"}
+            ],
+            "resolved_threads": [
+                {"thread_id": "PRRT_bot_1", "reason": "已在 2222222 补齐行锁"},
+                {"thread_id": "PRRT_human_9", "reason": "尝试关闭真人评论（应被拦截）"},
+            ],
+            "findings": [],
+            "testing_gaps": "",
+        }
+        # Also verify dict-shaped followup_resolutions renders cleanly (not raw Python dict repr)
+        _, diff_idx = parse_and_annotate_diff(diff_text)
+        rendered_body, _, _ = render_review_output(structured_payload, diff_idx)
+        self.assertIn("加行锁保护取消状态 — 已在 2222222 修复", rendered_body)
+        self.assertNotIn("{'item'", rendered_body)
+
+        captured_prompts: list[str] = []
+        graphql_mutations: list[tuple[str, str]] = []
+
+        def _fake_gh_api(
+            repo_root: Path,
+            endpoint: str,
+            *,
+            paginate: bool = False,
+            env: object = None,
+        ) -> object:
+            if endpoint.endswith("/pulls/156"):
+                return {
+                    "number": 156,
+                    "title": "fix: rerun",
+                    "body": "fixed",
+                    "html_url": "https://github.com/WeiLabCPU/scCloud/pull/156",
+                    "user": {"login": "alice"},
+                    "base": {"ref": "main"},
+                    "head": {"ref": "fix/rerun", "sha": "2222222abcdef"},
+                    "labels": [],
+                    "additions": 1,
+                    "deletions": 0,
+                    "changed_files": 1,
+                }
+            if endpoint.endswith("/pulls/156/reviews"):
+                return [
+                    [
+                        {
+                            "id": 10,
+                            "commit_id": "1111111abcdef",
+                            "submitted_at": "2026-12-16T01:00:00Z",
+                            "user": {"login": "github-actions[bot]"},
+                            "body": f"### 评审概览\n旧意见\n\n{BOT_MARKER}",
+                        }
+                    ]
+                ]
+            if endpoint.endswith("/pulls/156/files"):
+                return [[{"filename": "backend/app/tasks/router.py"}]]
+            if endpoint.endswith("/pulls/156/comments"):
+                return [[]]
+            raise AssertionError(f"Unexpected REST endpoint: {endpoint}")
+
+        def _fake_run_gh(
+            repo_root: Path,
+            args: list[str],
+            *,
+            stdin_text: str | None = None,
+            env: object = None,
+        ) -> tuple[int, str, str]:
+            if args[:2] == ["pr", "diff"]:
+                return 0, diff_text, ""
+            if args[:2] == ["api", "graphql"]:
+                req = json.loads(stdin_text or "{}")
+                q = req["query"]
+                if "reviewThreads(" in q:
+                    return (
+                        0,
+                        json.dumps(
+                            {
+                                "data": {
+                                    "repository": {
+                                        "pullRequest": {
+                                            "reviewThreads": {
+                                                "pageInfo": {"hasNextPage": False, "endCursor": None},
+                                                "nodes": [
+                                                    {
+                                                        "id": "PRRT_bot_1",
+                                                        "isResolved": False,
+                                                        "isOutdated": True,
+                                                        "path": "backend/app/tasks/router.py",
+                                                        "line": 11,
+                                                        "comments": {
+                                                            "nodes": [
+                                                                {
+                                                                    "author": {"login": "github-actions"},
+                                                                    "body": "**[Minor] 加行锁**",
+                                                                }
+                                                            ]
+                                                        },
+                                                    },
+                                                    {
+                                                        "id": "PRRT_human_9",
+                                                        "isResolved": False,
+                                                        "isOutdated": False,
+                                                        "path": "backend/app/tasks/router.py",
+                                                        "line": 12,
+                                                        "comments": {
+                                                            "nodes": [
+                                                                {
+                                                                    "author": {"login": "cangiolo"},
+                                                                    "body": "真人评论",
+                                                                }
+                                                            ]
+                                                        },
+                                                    },
+                                                ],
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        ),
+                        "",
+                    )
+                if "addPullRequestReviewThreadReply" in q:
+                    tid = req["variables"]["threadId"]
+                    graphql_mutations.append(("reply", tid))
+                    return 0, json.dumps({"data": {"addPullRequestReviewThreadReply": {"comment": {"id": "C9"}}}}), ""
+                if "resolveReviewThread" in q:
+                    tid = req["variables"]["threadId"]
+                    graphql_mutations.append(("resolve", tid))
+                    return 0, json.dumps({"data": {"resolveReviewThread": {"thread": {"id": tid, "isResolved": True}}}}), ""
+            if "--method" in args and "POST" in args:
+                return 0, json.dumps({"id": 99}), ""
+            raise AssertionError(f"Unexpected gh args: {args}")
+
+        def _fake_llm_turn(
+            cfg: object,
+            system_prompt: str,
+            messages: list[dict[str, object]],
+            **kwargs: object,
+        ) -> tuple[str, list[object], dict[str, object]]:
+            captured_prompts.append(str(messages[0]["content"]))
+            return json.dumps(structured_payload, ensure_ascii=False), [], {"role": "assistant", "content": "ok"}
+
+        with (
+            patch.dict(
+                "os.environ",
+                {
+                    "LLM_API_KEY": "sk-test-resolve",
+                    "LLM_BASE_URL": "https://opencode.ai/zen/go/v1",
+                    "LLM_MODEL": "gpt-6-luna",
+                },
+                clear=False,
+            ),
+            patch("pr_review_agent._gh_api_json", side_effect=_fake_gh_api),
+            patch("pr_review_agent._run_gh", side_effect=_fake_run_gh),
+            patch("pr_review_agent._call_llm_turn", side_effect=_fake_llm_turn),
+        ):
+            res = run_pr_review(
+                ROOT,
+                repo="WeiLabCPU/scCloud",
+                pr_number=156,
+                dry_run=False,
+            )
+
+        self.assertTrue(res["posted"])
+        self.assertEqual(res["resolved_threads"], ["PRRT_bot_1"])
+        self.assertEqual(res["failed_resolve_threads"], [])
+        self.assertEqual(graphql_mutations, [("reply", "PRRT_bot_1"), ("resolve", "PRRT_bot_1")])
+        self.assertIn("PRRT_bot_1", captured_prompts[0])
+        self.assertNotIn("PRRT_human_9", captured_prompts[0])
 
 
 class PRReviewTestSuiteSilenceTests(unittest.TestCase):

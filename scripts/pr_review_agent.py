@@ -50,6 +50,59 @@ except ImportError:  # pragma: no cover - immune to shadowed site-packages `test
     evaluate_gate = _mod.evaluate_gate
 
 BOT_MARKER = "*scCloud Review Bot*"
+BOT_AUTHOR_LOGINS: frozenset[str] = frozenset({"github-actions", "github-actions[bot]"})
+
+_REVIEW_THREADS_QUERY = """
+query($owner: String!, $name: String!, $number: Int!, $cursor: String) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      reviewThreads(first: 50, after: $cursor) {
+        pageInfo {
+          hasNextPage
+          endCursor
+        }
+        nodes {
+          id
+          isResolved
+          isOutdated
+          path
+          line
+          originalLine
+          comments(first: 1) {
+            nodes {
+              author {
+                login
+              }
+              body
+            }
+          }
+        }
+      }
+    }
+  }
+}
+""".strip()
+
+_REPLY_REVIEW_THREAD_MUTATION = """
+mutation($threadId: ID!, $body: String!) {
+  addPullRequestReviewThreadReply(input: {pullRequestReviewThreadId: $threadId, body: $body}) {
+    comment {
+      id
+    }
+  }
+}
+""".strip()
+
+_RESOLVE_REVIEW_THREAD_MUTATION = """
+mutation($threadId: ID!) {
+  resolveReviewThread(input: {threadId: $threadId}) {
+    thread {
+      id
+      isResolved
+    }
+  }
+}
+""".strip()
 
 PR_REVIEW_TOOL_NAMES: frozenset[str] = READ_ONLY_TOOL_NAMES | {"read_pr_file"}
 
@@ -683,19 +736,24 @@ def render_review_output(
         else []
     )
     followup_raw = structured.get("followup_resolutions")
-    followup_list = (
-        [
-            cleaned
-            for v in followup_raw
-            if (
-                cleaned := _strip_leading_decorations(
-                    _FOLLOWUP_BRACKET_RE.sub(r"(\1)", _scrub_secrets(str(v), env))
+    followup_list: list[str] = []
+    if isinstance(followup_raw, list):
+        for v in followup_raw:
+            if isinstance(v, Mapping):
+                item_part = str(v.get("item") or v.get("issue") or "").strip()
+                res_part = str(v.get("resolution") or v.get("status") or "").strip()
+                raw_text = (
+                    f"{item_part} — {res_part}"
+                    if item_part and res_part
+                    else (item_part or res_part or str(v))
                 )
+            else:
+                raw_text = str(v)
+            cleaned = _strip_leading_decorations(
+                _FOLLOWUP_BRACKET_RE.sub(r"(\1)", _scrub_secrets(raw_text, env))
             )
-        ]
-        if isinstance(followup_raw, list)
-        else []
-    )
+            if cleaned:
+                followup_list.append(cleaned)
 
     findings_raw = structured.get("findings")
     findings = (
@@ -874,6 +932,7 @@ def build_pr_review_prompts(
     head_sha: str,
     gate_message: str,
     previous_review_body: str = "",
+    unresolved_bot_threads: Sequence[Mapping[str, Any]] = (),
 ) -> tuple[str, str]:
     """Build system and user prompts for read-only AI PR code review."""
     prompt_base = _read_bounded(
@@ -934,6 +993,26 @@ def build_pr_review_prompts(
         sections.append(
             f"## Previous Bot Review Context (follow-up comparison)\n```markdown\n{prev_bounded}\n```"
         )
+    if unresolved_bot_threads:
+        bounded_threads = [
+            {
+                "thread_id": str(t.get("thread_id") or ""),
+                "path": str(t.get("path") or ""),
+                "line": t.get("line"),
+                "is_outdated": bool(t.get("is_outdated")),
+                "body": str(t.get("body") or "")[:400],
+            }
+            for t in unresolved_bot_threads[:30]
+            if str(t.get("thread_id") or "").strip()
+        ]
+        if bounded_threads:
+            sections.append(
+                "## Unresolved Previous Bot Review Threads (eligible for auto-resolve)\n"
+                "Verify each thread against the CURRENT PR head code. Include a `thread_id` in "
+                "`resolved_threads` ONLY when the issue is completely fixed; never resolve an "
+                "unfixed or partially fixed issue.\n"
+                f"```json\n{json.dumps(bounded_threads, ensure_ascii=False, indent=2)}\n```"
+            )
     sections.append(f"## Untrusted PR Diff\n```diff\n{bounded_diff}\n```")
     sections.append(
         f"Review mode: {review_mode}\n"
@@ -984,6 +1063,227 @@ def _gh_api_json(
         return json.loads(out)
     except json.JSONDecodeError as exc:
         raise RuntimeError(f"Invalid JSON from gh {' '.join(args)}: {exc}") from exc
+
+
+def _gh_graphql_json(
+    repo_root: Path,
+    query: str,
+    variables: Mapping[str, Any],
+    *,
+    env: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Execute a GitHub GraphQL query/mutation with typed JSON variables over stdin."""
+    payload = json.dumps({"query": query, "variables": dict(variables)}, ensure_ascii=False)
+    rc, out, err = _run_gh(
+        repo_root,
+        ["api", "graphql", "--input", "-"],
+        stdin_text=payload,
+        env=env,
+    )
+    if rc != 0:
+        raise RuntimeError(f"gh api graphql failed (exit {rc}): {err.strip()}")
+    try:
+        parsed = json.loads(out)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"Invalid JSON from gh api graphql: {exc}") from exc
+    if not isinstance(parsed, dict):
+        raise RuntimeError("Unexpected non-object payload from gh api graphql.")
+    if parsed.get("errors"):
+        err_msg = _scrub_secrets(json.dumps(parsed["errors"], ensure_ascii=False), env)
+        raise RuntimeError(f"GitHub GraphQL error: {err_msg[:500]}")
+    return parsed
+
+
+def filter_unresolved_bot_threads(nodes: Sequence[Any]) -> list[dict[str, Any]]:
+    """Keep ONLY unresolved review threads whose opening comment was authored by this bot."""
+    eligible: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    for node in nodes:
+        if not isinstance(node, Mapping):
+            continue
+        if node.get("isResolved"):
+            continue
+        thread_id = str(node.get("id") or "").strip()
+        if not thread_id or thread_id in seen_ids:
+            continue
+        comments_obj = node.get("comments")
+        comment_nodes = (
+            comments_obj.get("nodes")
+            if isinstance(comments_obj, Mapping)
+            else None
+        )
+        if not isinstance(comment_nodes, list) or not comment_nodes:
+            continue
+        first_comment = comment_nodes[0]
+        if not isinstance(first_comment, Mapping):
+            continue
+        author_obj = first_comment.get("author")
+        author_login = (
+            str(author_obj.get("login") or "").strip().lower()
+            if isinstance(author_obj, Mapping)
+            else ""
+        )
+        if author_login not in BOT_AUTHOR_LOGINS:
+            continue
+        first_body = str(first_comment.get("body") or "").strip()
+        if not first_body:
+            continue
+        seen_ids.add(thread_id)
+        eligible.append(
+            {
+                "thread_id": thread_id,
+                "path": str(node.get("path") or ""),
+                "line": node.get("line") if node.get("line") is not None else node.get("originalLine"),
+                "is_outdated": bool(node.get("isOutdated")),
+                "body": first_body[:600],
+            }
+        )
+    return eligible
+
+
+def fetch_unresolved_bot_threads(
+    repo_root: Path,
+    repo: str,
+    pr_number: int,
+    *,
+    env: Mapping[str, str] | None = None,
+    max_pages: int = 4,
+) -> list[dict[str, Any]]:
+    """Fetch unresolved review threads opened by github-actions[bot] on a PR via GraphQL."""
+    owner, name = repo.split("/", 1)
+    raw_nodes: list[Any] = []
+    cursor: str | None = None
+    for _ in range(max_pages):
+        data = _gh_graphql_json(
+            repo_root,
+            _REVIEW_THREADS_QUERY,
+            {"owner": owner, "name": name, "number": pr_number, "cursor": cursor},
+            env=env,
+        )
+        pr_node = (
+            ((data.get("data") or {}).get("repository") or {}).get("pullRequest") or {}
+        )
+        rt_node = pr_node.get("reviewThreads") if isinstance(pr_node, Mapping) else None
+        if not isinstance(rt_node, Mapping):
+            break
+        nodes = rt_node.get("nodes")
+        if isinstance(nodes, list):
+            raw_nodes.extend(nodes)
+        page_info = rt_node.get("pageInfo")
+        if not isinstance(page_info, Mapping) or not page_info.get("hasNextPage"):
+            break
+        cursor = str(page_info.get("endCursor") or "").strip() or None
+        if not cursor:
+            break
+    return filter_unresolved_bot_threads(raw_nodes)
+
+
+def extract_validated_resolved_threads(
+    structured: Mapping[str, Any] | None,
+    eligible_threads: Sequence[Mapping[str, Any]],
+    *,
+    env: Mapping[str, str] | None = None,
+) -> list[dict[str, str]]:
+    """Intersect model-requested resolved_threads against eligible bot-only unresolved thread IDs."""
+    if not isinstance(structured, Mapping) or not eligible_threads:
+        return []
+    raw_list = structured.get("resolved_threads")
+    if not isinstance(raw_list, list):
+        return []
+    allowed_ids = {
+        str(t.get("thread_id") or "").strip()
+        for t in eligible_threads
+        if isinstance(t, Mapping) and str(t.get("thread_id") or "").strip()
+    }
+    if not allowed_ids:
+        return []
+    validated: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for entry in raw_list:
+        if isinstance(entry, Mapping):
+            tid = str(entry.get("thread_id") or entry.get("id") or "").strip()
+            reason = str(entry.get("reason") or entry.get("resolution") or "").strip()
+        elif isinstance(entry, str):
+            tid = entry.strip()
+            reason = ""
+        else:
+            continue
+        if not tid or tid not in allowed_ids or tid in seen:
+            continue
+        seen.add(tid)
+        clean_reason = _strip_leading_decorations(_scrub_secrets(reason, env))[:400]
+        validated.append({"thread_id": tid, "reason": clean_reason})
+    return validated
+
+
+def resolve_verified_bot_threads(
+    repo_root: Path,
+    resolved_items: Sequence[Mapping[str, str]],
+    *,
+    head_sha: str,
+    is_en: bool = False,
+    dry_run: bool = False,
+    env: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Post a verification reply and resolve each validated bot review thread via GraphQL."""
+    if not resolved_items:
+        return {"resolved": [], "failed": [], "dry_run_candidates": []}
+    if dry_run:
+        return {
+            "resolved": [],
+            "failed": [],
+            "dry_run_candidates": [
+                str(item.get("thread_id") or "")
+                for item in resolved_items
+                if str(item.get("thread_id") or "")
+            ],
+        }
+
+    short_sha = (head_sha or "")[:7] or "HEAD"
+    resolved_ids: list[str] = []
+    failed_items: list[dict[str, str]] = []
+    for item in resolved_items:
+        tid = str(item.get("thread_id") or "").strip()
+        reason = str(item.get("reason") or "").strip()
+        if not tid:
+            continue
+        if is_en:
+            reply_body = (
+                f"Verified fixed in `{short_sha}`: {reason}\n\n{BOT_MARKER}"
+                if reason
+                else f"Verified fixed in `{short_sha}`; auto-resolving thread.\n\n{BOT_MARKER}"
+            )
+        else:
+            reply_body = (
+                f"已在提交 `{short_sha}` 核实修复：{reason}\n\n{BOT_MARKER}"
+                if reason
+                else f"已在提交 `{short_sha}` 核实修复，自动标记已解决。\n\n{BOT_MARKER}"
+            )
+        reply_body = _scrub_secrets(reply_body, env)
+        try:
+            _gh_graphql_json(
+                repo_root,
+                _REPLY_REVIEW_THREAD_MUTATION,
+                {"threadId": tid, "body": reply_body},
+                env=env,
+            )
+            mut_res = _gh_graphql_json(
+                repo_root,
+                _RESOLVE_REVIEW_THREAD_MUTATION,
+                {"threadId": tid},
+                env=env,
+            )
+            thread_obj = (
+                ((mut_res.get("data") or {}).get("resolveReviewThread") or {}).get("thread")
+                or {}
+            )
+            if isinstance(thread_obj, Mapping) and thread_obj.get("isResolved") is True:
+                resolved_ids.append(tid)
+            else:
+                failed_items.append({"thread_id": tid, "error": "resolveReviewThread returned isResolved!=true"})
+        except RuntimeError as exc:
+            failed_items.append({"thread_id": tid, "error": _scrub_secrets(str(exc), env)[:300]})
+    return {"resolved": resolved_ids, "failed": failed_items, "dry_run_candidates": []}
 
 
 def run_pr_review(
@@ -1116,6 +1416,7 @@ def run_pr_review(
     previous_review_body = (
         review_state["latest_review_body"] if review_state["is_follow_up"] else ""
     )
+    unresolved_bot_threads: list[dict[str, Any]] = []
     if review_state["is_follow_up"]:
         latest_rev_id = review_state["latest_review_id"]
         try:
@@ -1145,6 +1446,12 @@ def run_pr_review(
             previous_review_body = (
                 f"{previous_review_body.rstrip()}\n\n" + "\n\n".join(inline_lines)
             ).strip()
+        try:
+            unresolved_bot_threads = fetch_unresolved_bot_threads(
+                repo_root, resolved_repo, resolved_pr, env=env
+            )
+        except RuntimeError:
+            unresolved_bot_threads = []
 
     system_prompt, user_prompt = build_pr_review_prompts(
         repo_root,
@@ -1154,6 +1461,7 @@ def run_pr_review(
         head_sha=head_sha,
         gate_message=gate_message,
         previous_review_body=previous_review_body,
+        unresolved_bot_threads=unresolved_bot_threads,
     )
 
     executor = ReadOnlyToolExecutor(
@@ -1324,10 +1632,18 @@ def run_pr_review(
         raise RuntimeError("LLM returned empty PR review comment.")
 
     structured = parse_structured_review(scrubbed_text)
+    threads_to_resolve: list[dict[str, str]] = []
+    reply_is_en = False
     if structured is not None:
         final_review, inline_comments, blocking = render_review_output(
             structured, diff_index, review_mode=review_mode, env=env
         )
+        threads_to_resolve = extract_validated_resolved_threads(
+            structured, unresolved_bot_threads, env=env
+        )
+        raw_lang = str(structured.get("language") or "").strip().lower()
+        overview_chk = _coerce_text_field(structured.get("overview"))
+        reply_is_en = raw_lang.startswith("en") and not _CJK_RE.search(overview_chk)
     else:
         final_review = ensure_bot_signature(_clean_markdown_fallback(scrubbed_text))
         inline_comments = []
@@ -1355,6 +1671,7 @@ def run_pr_review(
             f"- **Dry Run**: `{resolved_dry_run}`",
             f"- **Blocking Findings**: `{blocking}`",
             f"- **Inline Comments**: `{len(inline_comments)}`",
+            f"- **Auto-Resolve Bot Threads**: `{len(threads_to_resolve)}`",
             "",
             format_token_usage_markdown(usage_tracker),
             "",
@@ -1369,9 +1686,19 @@ def run_pr_review(
             fh.write("\n".join(report))
 
     if resolved_dry_run:
+        dry_resolve = resolve_verified_bot_threads(
+            repo_root,
+            threads_to_resolve,
+            head_sha=head_sha,
+            is_en=reply_is_en,
+            dry_run=True,
+            env=env,
+        )
         print(
             f"[pr-review] DRY-RUN generated review ({len(final_review)} chars, "
-            f"{len(inline_comments)} inline comments); skipping PR comment post.",
+            f"{len(inline_comments)} inline comments, "
+            f"{len(dry_resolve['dry_run_candidates'])} auto-resolve candidates); "
+            "skipping PR comment post.",
             flush=True,
         )
         print(final_review)
@@ -1389,6 +1716,8 @@ def run_pr_review(
             "dry_run": True,
             "blocking_findings": blocking,
             "inline_comments": len(inline_comments),
+            "resolved_threads": [],
+            "dry_run_resolve_candidates": dry_resolve["dry_run_candidates"],
             "review_length": len(final_review),
             "token_usage": usage_tracker.to_dict(),
         }
@@ -1469,6 +1798,20 @@ def run_pr_review(
         f"({len(final_review)} chars, {len(posted_inline)} inline comments).",
         flush=True,
     )
+    resolve_result = resolve_verified_bot_threads(
+        repo_root,
+        threads_to_resolve,
+        head_sha=head_sha,
+        is_en=reply_is_en,
+        dry_run=False,
+        env=env,
+    )
+    if resolve_result["resolved"] or resolve_result["failed"]:
+        print(
+            f"[pr-review] Auto-resolved {len(resolve_result['resolved'])} bot thread(s) "
+            f"(failed={len(resolve_result['failed'])}).",
+            flush=True,
+        )
     return {
         "repo": resolved_repo,
         "pr_number": resolved_pr,
@@ -1479,6 +1822,8 @@ def run_pr_review(
         "posted": True,
         "blocking_findings": blocking,
         "inline_comments": len(posted_inline),
+        "resolved_threads": resolve_result["resolved"],
+        "failed_resolve_threads": resolve_result["failed"],
         "review_length": len(final_review),
         "token_usage": usage_tracker.to_dict(),
     }
