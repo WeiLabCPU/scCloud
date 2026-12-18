@@ -106,6 +106,28 @@ mutation($threadId: ID!) {
     thread {
       id
       isResolved
+      comments(first: 20) {
+        totalCount
+        pageInfo {
+          hasNextPage
+        }
+        nodes {
+          author {
+            login
+          }
+        }
+      }
+    }
+  }
+}
+""".strip()
+
+_UNRESOLVE_REVIEW_THREAD_MUTATION = """
+mutation($threadId: ID!) {
+  unresolveReviewThread(input: {threadId: $threadId}) {
+    thread {
+      id
+      isResolved
     }
   }
 }
@@ -1102,8 +1124,35 @@ def _gh_graphql_json(
     return parsed
 
 
+def _thread_has_only_bot_comments(comments_obj: Any) -> bool:
+    """Return True iff every comment in comments_obj is present (not truncated) and bot-authored."""
+    if not isinstance(comments_obj, Mapping):
+        return False
+    comment_nodes = comments_obj.get("nodes")
+    if not isinstance(comment_nodes, list) or not comment_nodes:
+        return False
+    page_info = comments_obj.get("pageInfo")
+    if isinstance(page_info, Mapping) and page_info.get("hasNextPage"):
+        return False
+    total_count = comments_obj.get("totalCount")
+    if isinstance(total_count, int) and total_count > len(comment_nodes):
+        return False
+    for comment in comment_nodes:
+        if not isinstance(comment, Mapping):
+            return False
+        c_author = comment.get("author")
+        c_login = (
+            str(c_author.get("login") or "").strip().lower()
+            if isinstance(c_author, Mapping)
+            else ""
+        )
+        if c_login not in BOT_AUTHOR_LOGINS:
+            return False
+    return True
+
+
 def filter_unresolved_bot_threads(nodes: Sequence[Any]) -> list[dict[str, Any]]:
-    """Keep ONLY unresolved review threads whose opening comment was authored by this bot."""
+    """Keep ONLY unresolved review threads whose every comment was authored by this bot."""
     eligible: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
     for node in nodes:
@@ -1115,37 +1164,9 @@ def filter_unresolved_bot_threads(nodes: Sequence[Any]) -> list[dict[str, Any]]:
         if not thread_id or thread_id in seen_ids:
             continue
         comments_obj = node.get("comments")
-        comment_nodes = (
-            comments_obj.get("nodes")
-            if isinstance(comments_obj, Mapping)
-            else None
-        )
-        if not isinstance(comment_nodes, list) or not comment_nodes:
+        if not _thread_has_only_bot_comments(comments_obj):
             continue
-        comment_page_info = (
-            comments_obj.get("pageInfo") if isinstance(comments_obj, Mapping) else None
-        )
-        if isinstance(comment_page_info, Mapping) and comment_page_info.get("hasNextPage"):
-            continue
-        total_count = comments_obj.get("totalCount") if isinstance(comments_obj, Mapping) else None
-        if isinstance(total_count, int) and total_count > len(comment_nodes):
-            continue
-        all_bot_authored = True
-        for comment in comment_nodes:
-            if not isinstance(comment, Mapping):
-                all_bot_authored = False
-                break
-            c_author = comment.get("author")
-            c_login = (
-                str(c_author.get("login") or "").strip().lower()
-                if isinstance(c_author, Mapping)
-                else ""
-            )
-            if c_login not in BOT_AUTHOR_LOGINS:
-                all_bot_authored = False
-                break
-        if not all_bot_authored:
-            continue
+        comment_nodes = comments_obj["nodes"]  # type: ignore[index]
         first_comment = comment_nodes[0]
         first_body = str(first_comment.get("body") or "").strip()
         if not first_body:
@@ -1308,7 +1329,19 @@ def resolve_verified_bot_threads(
                 or {}
             )
             if isinstance(thread_obj, Mapping) and thread_obj.get("isResolved") is True:
-                resolved_ids.append(tid)
+                post_comments = thread_obj.get("comments")
+                if post_comments is not None and not _thread_has_only_bot_comments(post_comments):
+                    _gh_graphql_json(
+                        repo_root,
+                        _UNRESOLVE_REVIEW_THREAD_MUTATION,
+                        {"threadId": tid},
+                        env=env,
+                    )
+                    failed_items.append(
+                        {"thread_id": tid, "error": "human_reply_detected_rolled_back"}
+                    )
+                else:
+                    resolved_ids.append(tid)
             else:
                 failed_items.append({"thread_id": tid, "error": "resolveReviewThread returned isResolved!=true"})
         except RuntimeError as exc:

@@ -1452,6 +1452,65 @@ class PRReviewAgentTests(unittest.TestCase):
         self.assertIn(BOT_MARKER, str(mut_calls[0]["variables"]["body"]))
         self.assertIn("resolveReviewThread", str(mut_calls[1]["query"]))
 
+        # Post-resolve race rollback: if resolveReviewThread response shows a human reply, unresolve immediately
+        rollback_calls: list[str] = []
+
+        def _fake_race_rollback_gh(
+            repo_root: Path,
+            args: list[str],
+            *,
+            stdin_text: str | None = None,
+            env: object = None,
+        ) -> tuple[int, str, str]:
+            body = json.loads(stdin_text or "{}")
+            q = body["query"]
+            tid = body["variables"]["threadId"]
+            if "addPullRequestReviewThreadReply" in q:
+                rollback_calls.append(f"reply:{tid}")
+                return 0, json.dumps({"data": {"addPullRequestReviewThreadReply": {"comment": {"id": "C1"}}}}), ""
+            if "unresolveReviewThread" in q:
+                rollback_calls.append(f"unresolve:{tid}")
+                return 0, json.dumps({"data": {"unresolveReviewThread": {"thread": {"id": tid, "isResolved": False}}}}), ""
+            if "resolveReviewThread" in q:
+                rollback_calls.append(f"resolve:{tid}")
+                return (
+                    0,
+                    json.dumps(
+                        {
+                            "data": {
+                                "resolveReviewThread": {
+                                    "thread": {
+                                        "id": tid,
+                                        "isResolved": True,
+                                        "comments": {
+                                            "totalCount": 3,
+                                            "pageInfo": {"hasNextPage": False},
+                                            "nodes": [
+                                                {"author": {"login": "github-actions"}},
+                                                {"author": {"login": "cangiolo"}},
+                                                {"author": {"login": "github-actions"}},
+                                            ],
+                                        },
+                                    }
+                                }
+                            }
+                        }
+                    ),
+                    "",
+                )
+            raise AssertionError(f"Unexpected query: {q}")
+
+        with patch("pr_review_agent._run_gh", side_effect=_fake_race_rollback_gh):
+            rb_res = resolve_verified_bot_threads(
+                ROOT, [{"thread_id": "PRRT_bot_open", "reason": "fixed"}], head_sha="06545d80ff", dry_run=False
+            )
+        self.assertEqual(rb_res["resolved"], [])
+        self.assertEqual(rb_res["failed"][0]["error"], "human_reply_detected_rolled_back")
+        self.assertEqual(
+            rollback_calls,
+            ["reply:PRRT_bot_open", "resolve:PRRT_bot_open", "unresolve:PRRT_bot_open"],
+        )
+
     def test_run_pr_review_followup_auto_resolves_only_validated_bot_threads(self) -> None:
         diff_text = (
             "diff --git a/backend/app/tasks/router.py b/backend/app/tasks/router.py\n"
