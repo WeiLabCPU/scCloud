@@ -86,7 +86,14 @@ class UiPreviewWorkflowContractTest(unittest.TestCase):
         self.assertIn("default_branch", str(record_checkouts[0]["with"].get("ref", "")))
         self.assertIs(record_checkouts[0]["with"].get("persist-credentials"), False)
         harness_sparse = str(record_checkouts[0]["with"].get("sparse-checkout", ""))
-        for required_sparse in (".github/ui-preview", "frontend", "nginx"):
+        for required_sparse in (
+            ".github/ui-preview",
+            "frontend",
+            "nginx",
+            "start.sh",
+            "scripts/setup-wizard.sh",
+            "scripts/sccloud-ops.sh",
+        ):
             self.assertIn(required_sparse, harness_sparse)
         self.assertEqual(record_checkouts[1]["with"].get("path"), "pr")
         self.assertEqual(record_checkouts[1]["with"].get("ref"), "${{ needs.detect.outputs.sha }}")
@@ -347,7 +354,7 @@ try {{
     title: "chore: tweak ui-preview harness",
     body: "original body",
     labels: [],
-    head: {{ sha: "1234567890abcdef" }},
+    head: {{ sha: "1234567890abcdef", repo: {{ full_name: "WeiLabCPU/scCloud" }} }},
   }};
   let mockFiles = [".github/ui-preview/record.mjs", ".github/workflows/ui-preview.yml"];
   const patchCalls = [];
@@ -434,6 +441,75 @@ try {{
   }});
   assert.equal(res3.run, true);
   assert.ok((await fs.readFile(ghOut3, "utf8")).includes("run=true\\n"));
+
+  // External fork PR touching frontend must NOT auto-run without maintainer ui-preview label.
+  mockPr = {{
+    ...mockPr,
+    labels: [],
+    head: {{ sha: "fedcba0987654321", repo: {{ full_name: "external-user/scCloud" }} }},
+  }};
+  const out4 = path.join(tmpDetectDir, "out-fork-blocked");
+  const ghOut4 = path.join(tmpDetectDir, "gh-out-4.txt");
+  const res4 = await detectCmd({{
+    env: {{
+      REPO: "WeiLabCPU/scCloud",
+      GH_TOKEN: "tok",
+      PR_NUMBER: "151",
+      EVENT_NAME: "pull_request_target",
+      EVENT_ACTION: "opened",
+      OUT_DIR: out4,
+      GITHUB_OUTPUT: ghOut4,
+    }},
+    ghApiImpl: mockApi,
+    ghRawImpl: mockRaw,
+  }});
+  assert.equal(res4.run, false);
+  assert.ok((await fs.readFile(ghOut4, "utf8")).includes("run=false\\n"));
+
+  // Deleted/missing head.repo must fail closed too.
+  mockPr = {{ ...mockPr, labels: [], head: {{ sha: "fedcba0987654321", repo: null }} }};
+  const out5 = path.join(tmpDetectDir, "out-fork-null");
+  const ghOut5 = path.join(tmpDetectDir, "gh-out-5.txt");
+  const res5 = await detectCmd({{
+    env: {{
+      REPO: "WeiLabCPU/scCloud",
+      GH_TOKEN: "tok",
+      PR_NUMBER: "151",
+      EVENT_NAME: "pull_request_target",
+      EVENT_ACTION: "opened",
+      OUT_DIR: out5,
+      GITHUB_OUTPUT: ghOut5,
+    }},
+    ghApiImpl: mockApi,
+    ghRawImpl: mockRaw,
+  }});
+  assert.equal(res5.run, false);
+  assert.ok((await fs.readFile(ghOut5, "utf8")).includes("run=false\\n"));
+
+  // External fork PR explicitly approved via maintainer-applied ui-preview label runs.
+  mockPr = {{
+    ...mockPr,
+    labels: [{{ name: "ui-preview" }}],
+    head: {{ sha: "fedcba0987654321", repo: {{ full_name: "external-user/scCloud" }} }},
+  }};
+  const out6 = path.join(tmpDetectDir, "out-fork-labeled");
+  const ghOut6 = path.join(tmpDetectDir, "gh-out-6.txt");
+  const res6 = await detectCmd({{
+    env: {{
+      REPO: "WeiLabCPU/scCloud",
+      GH_TOKEN: "tok",
+      PR_NUMBER: "151",
+      EVENT_NAME: "pull_request_target",
+      EVENT_ACTION: "labeled",
+      EVENT_LABEL: "ui-preview",
+      OUT_DIR: out6,
+      GITHUB_OUTPUT: ghOut6,
+    }},
+    ghApiImpl: mockApi,
+    ghRawImpl: mockRaw,
+  }});
+  assert.equal(res6.run, true);
+  assert.ok((await fs.readFile(ghOut6, "utf8")).includes("run=true\\n"));
 }} finally {{
   await fs.rm(tmpDetectDir, {{ recursive: true, force: true }});
 }}

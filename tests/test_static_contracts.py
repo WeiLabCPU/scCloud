@@ -441,6 +441,24 @@ def check_r_engine_layered_build(
     return errors
 
 
+def check_compose_r_engine_data_mounts(compose_text: str) -> list[str]:
+    """Ensure docker-compose.yml does not shadow /app/data/ref with a whole ./r-engine/data mount."""
+    errors: list[str] = []
+    if re.search(r"^\s*-\s+\./r-engine/data:/app/data(?::[^\s#]+)?\s*(?:#.*)?$", compose_text, re.MULTILINE):
+        errors.append(
+            "docker-compose.yml must not mount './r-engine/data:/app/data' directly "
+            "(it shadows image-baked /app/data/ref used by SingleR and inferCNV). "
+            "Mount subdirectories (cistarget, datasets, examples) individually instead."
+        )
+    for subdir in ("cistarget", "datasets", "examples"):
+        expected = f"./r-engine/data/{subdir}:/app/data/{subdir}:ro"
+        if compose_text.count(expected) < 2:
+            errors.append(
+                f"docker-compose.yml must mount '{expected}' on both r-engine and r-engine-worker."
+            )
+    return errors
+
+
 class StaticContractsTest(unittest.TestCase):
     def test_governance_routing_and_links(self) -> None:
         claude_text = (REPO_ROOT / "CLAUDE.md").read_text(encoding="utf-8")
@@ -628,6 +646,14 @@ class StaticContractsTest(unittest.TestCase):
             r_ci_wf_text=(REPO_ROOT / ".github" / "workflows" / "r-engine-ci.yml").read_text(encoding="utf-8"),
         )
         self.assertEqual(errors, [], "\n".join(errors))
+
+    def test_compose_preserves_r_engine_data_ref(self) -> None:
+        compose_text = (REPO_ROOT / "docker-compose.yml").read_text(encoding="utf-8")
+        self.assertEqual(check_compose_r_engine_data_mounts(compose_text), [])
+        bad_compose = "services:\n  r-engine:\n    volumes:\n      - ./r-engine/data:/app/data:ro\n"
+        bad_errs = check_compose_r_engine_data_mounts(bad_compose)
+        self.assertTrue(any("/app/data/ref" in e for e in bad_errs))
+        self.assertTrue(any("cistarget" in e for e in bad_errs))
 
     def test_promoted_lints_module_integrity(self) -> None:
         lint_path = REPO_ROOT / "tests" / "test_promoted_lints.py"
