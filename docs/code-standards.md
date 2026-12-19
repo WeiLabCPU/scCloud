@@ -61,6 +61,7 @@
 3. **长任务收尾防覆盖与连接失效**：重任务在 `scc:heavyqueue` 等待分钟级后 原 FastAPI 请求持有的 DB 连接可能已超时断开；收尾须使用短寿命新 Session 并传 `_finalize_task(..., skip_if_cancelled=True)`，避免把用户主动停止的 `cancelled` 覆盖回 `completed`/`failed`。
 4. **R 稀疏矩阵与子进程回收**：对 `dgCMatrix` 做对数变换时仅作用于 `@x` 非零元素（如 `scenic_logcounts`），避免转稠密触发 OOM 或 S4 派发失败；Worker 保持 `init: true` 与 `reap.so` 僵尸回收，避免在生产环境中绕过该保护。
 5. **新增 R 包与外部大数据库分析测试规范**：新增生信 R 包必须声明在 [`r-engine/extra_packages.R`](../r-engine/extra_packages.R) 中（由 `r-engine-ci.yml` 增量打包校验，禁止仅靠宿主机私有挂载目录兜底）；新增依赖 GB 级外部数据库的分析模块时，必须将大数据库目录加入 [`r-engine/.dockerignore`](../r-engine/.dockerignore) 防止误入镜像，并在 `tests/r/test_<module>.R` 中使用现场生成的迷你模拟数据库覆盖“缺库报错、非目标文件忽略、有库正常输出”三类边界（禁止联网下载真实大库）。
+6. **Pipeline 单步骤重跑与取消并发语义**：重跑上游步骤后必须重新执行可能失效的下游步骤；同一步任务若属于另一 Pipeline，返回冲突且不得篡改当前 Pipeline 状态。收尾不得覆盖已接受的取消状态。测试应覆盖取消与最终状态写入的交错时序；若保证依赖数据库行锁，需在支持行锁的隔离数据库/集成环境验证，SQLite 测试不具备行锁证明力。前端取消重跑任务时必须终止进度轮询并清除本地任务跟踪。
 
 ---
 
@@ -98,5 +99,5 @@
 | R 引擎固定 digest 底座分层构建、增量包校验与容器启动探活（`/health` + `BRPOP`） | Level 2 静态 + Level 3 容器冒烟 | [`tests/test_static_contracts.py`](../tests/test_static_contracts.py) (`test_r_engine_layered_build_contract`) + [`.github/workflows/r-engine-ci.yml`](../.github/workflows/r-engine-ci.yml) |
 | 行为修复和条件脚本分支必须由真实执行路径验证触发条件、关键副作用及回退边界，不能以源码字符串断言代替 | Level 3 行为单测 | [`tests/test_ui_preview_run_behavior.py`](../tests/test_ui_preview_run_behavior.py)；PR 验收还须记录 `Break it on purpose` 结果 |
 | 跨端数据集/计算资源改动必须核验配置路径、真实资产、失败/并发边界与 UI 数据流，不得以占位资产或后端路由测试替代端到端验证 | Level 4 文字规范 | PR 审查判断；涉及可观测边界时补充行为测试，并记录 UI `Not run` 与 `Break it on purpose` 结果 |
+| Pipeline 单步骤重跑必须续跑失效下游、隔离跨 Pipeline 冲突，并在并发取消下保持终态；覆盖重跑生命周期与 UI 取消跟踪 | Level 3 行为单测 | [`backend/tests/test_pipeline_rerun.py`](../backend/tests/test_pipeline_rerun.py)（补充支持行锁数据库的竞态验证）+ ProgressTracker 取消终态行为验证；PR 验收记录 `Not run` 与反证结果 |
 | 跨端 JSON/UI 语义完备性、Grep 盲区穿透与 `Break it on purpose` 自觉 | Level 4 文字规范 | PR 审查判断（二次违背时强制升级进 Level 2/3 测试套件） |
-
