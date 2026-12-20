@@ -5,12 +5,13 @@
  */
 "use client";
 
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useEffect, useState } from "react";
 import { resumePipeline, type Pipeline } from "../../../lib/pipeline-api";
 import GeneExpressionPopup from "../../../components/GeneExpressionPopup";
 import NumberInput from "./NumberInput";
 import { createPortal } from "react-dom";
 import { IconTestTube, IconPathway, IconBranch, IconNetwork, IconDNA } from "../../../components/Icons";
+import { phase2CellTypes, type Phase2Annotation } from "../../../lib/phase2-cell-types";
 import { apiFetch } from "../../../lib/api";
 
 interface Phase2ParamPageProps {
@@ -33,27 +34,6 @@ const DEFAULT_PARAMS = {
   wgcna: { interest_types: [] as string[], min_fraction: 0.05, sft_threshold: 0.8, module_score: "Seurat", k: 25, max_shared: 10, min_cells: 100, n_hubs: 10, n_genes_score: 25, plot_format: "png" },
   scenic: { ref: "hg38", n_cores: 16, max_cells: 5000, genie3_cells: 2000, genie3_trees: 500, plot_format: "png" },
 };
-
-/** 从 marker_table 推导 original_celltype -> celltype 的重命名映射（仅一对一） */
-function buildCelltypeRenameMap(
-  markerTable: Array<{ celltype: string; original_celltype?: string }> | undefined
-): Record<string, string> {
-  if (!markerTable) return {};
-  const grouped: Record<string, Set<string>> = {};
-  for (const row of markerTable) {
-    const orig = row.original_celltype;
-    if (!orig || orig === row.celltype) continue;
-    if (!grouped[orig]) grouped[orig] = new Set();
-    grouped[orig].add(row.celltype);
-  }
-  const map: Record<string, string> = {};
-  for (const [orig, targets] of Object.entries(grouped)) {
-    if (targets.size === 1) {
-      map[orig] = Array.from(targets)[0];
-    }
-  }
-  return map;
-}
 
 export default function Phase2ParamPage({ pipeline, token, onComplete, species = "Human" }: Phase2ParamPageProps) {
   const normalizedSpecies = normalizeSpecies(species);
@@ -109,73 +89,40 @@ export default function Phase2ParamPage({ pipeline, token, onComplete, species =
   // 从 annotate 结果中获取 CellType 列表
   const annotateTask = pipeline.tasks.find(t => t.step === "annotate");
 
-  const loadCellTypes = useCallback(async () => {
+  const [typesReady, setTypesReady] = useState(false);
+  useEffect(() => {
     if (!annotateTask?.id) return;
-    try {
-      const data = await apiFetch<Record<string, unknown>>(`/api/tasks/${annotateTask.id}/result`);
-      if (!data) return;
-      // 优先从 scatter_data.celltype 提取（与 Seurat 对象一致）
-      // freq_table 可能在重命名后过时
-      const scatterCt = (data.scatter_data as { celltype?: string[] } | undefined)?.celltype;
-      const freqTable = data.freq_table as { CellType: string }[] | undefined;
-      let types: string[] = [];
-      if (scatterCt && scatterCt.length > 0) {
-        types = [...new Set(scatterCt)].sort();
-      } else if (freqTable && freqTable.length > 0) {
-        types = [...new Set(freqTable.map(r => r.CellType))].sort();
+    const taskId = annotateTask.id;
+    let request = 0;
+    const loadCellTypes = async () => {
+      const id = ++request;
+      setTypesReady(false);
+      try {
+        const data = await apiFetch<Phase2Annotation>(`/api/tasks/${taskId}/result`);
+        if (id !== request) return;
+        const { types, reconcile } = phase2CellTypes(data);
+        setAllCellTypes(types);
+        if (!types.length) return;
+        setParams(prev => {
+          const { inferDf, interestTypes } = reconcile(prev.infercnv.infer_df, prev.wgcna.interest_types);
+          return {
+            ...prev,
+            infercnv: { ...prev.infercnv, infer_df: inferDf },
+            wgcna: { ...prev.wgcna, interest_types: interestTypes },
+          };
+        });
+        setTypesReady(true);
+      } catch {
+        if (id === request) setError("加载细胞类型失败，请刷新页面重试");
       }
-      if (types.length === 0) return;
-
-      const markerTable = data.marker_table as Array<{ celltype: string; original_celltype?: string }> | undefined;
-      const renameMap = buildCelltypeRenameMap(markerTable);
-
-      setAllCellTypes(types);
-      setParams(prev => {
-        const next = { ...prev };
-
-        // 同步 infercnv.infer_df：重命名旧 celltype，移除已不存在的，补充新类型
-        const existingInferDf = prev.infercnv.infer_df.length > 0
-          ? prev.infercnv.infer_df
-          : types.map(ct => ({ cellType: ct, refType: "query" as const }));
-        const migratedInferDf = existingInferDf
-          .map(d => {
-            const renamed = renameMap[d.cellType];
-            return renamed ? { ...d, cellType: renamed } : d;
-          })
-          .filter(d => types.includes(d.cellType));
-        const migratedTypes = new Set(migratedInferDf.map(d => d.cellType));
-        const missingTypes = types.filter(ct => !migratedTypes.has(ct));
-        next.infercnv = {
-          ...prev.infercnv,
-          infer_df: [...migratedInferDf, ...missingTypes.map(ct => ({ cellType: ct, refType: "query" as const }))],
-        };
-
-        // 同步 wgcna.interest_types：重命名旧 celltype，移除已不存在的
-        const migratedInterest = prev.wgcna.interest_types
-          .map(ct => renameMap[ct] || ct)
-          .filter(ct => types.includes(ct));
-        next.wgcna = {
-          ...prev.wgcna,
-          interest_types: migratedInterest.length > 0 ? migratedInterest : [types[0]],
-        };
-
-        return next;
-      });
-    } catch {
-      // 忽略加载失败
-    }
-  }, [annotateTask?.id]);
-
-  useEffect(() => {
+    };
     loadCellTypes();
-  }, [loadCellTypes]);
-
-  // 监听注释修改事件，实时同步 CellType 列表与 Phase 2 参数
-  useEffect(() => {
-    const handler = () => loadCellTypes();
-    window.addEventListener("annotation-updated", handler);
-    return () => window.removeEventListener("annotation-updated", handler);
-  }, [loadCellTypes]);
+    window.addEventListener("annotation-updated", loadCellTypes);
+    return () => {
+      request++;
+      window.removeEventListener("annotation-updated", loadCellTypes);
+    };
+  }, [annotateTask?.id]);
 
   useEffect(() => {
     const handleScroll = (e: Event) => {
@@ -194,15 +141,9 @@ export default function Phase2ParamPage({ pipeline, token, onComplete, species =
 
   const toggleInferRef = (ct: string) => {
     setParams(prev => {
-      const existing = prev.infercnv.infer_df;
-      const idx = existing.findIndex(d => d.cellType === ct);
-      let newDf;
-      if (idx >= 0) {
-        // 切换 reference <-> query
-        newDf = existing.map((d, i) => i === idx ? { ...d, refType: d.refType === "reference" ? "query" : "reference" } : d);
-      } else {
-        newDf = [...existing, { cellType: ct, refType: "reference" }];
-      }
+      const newDf = prev.infercnv.infer_df.map(row => row.cellType === ct
+        ? { ...row, refType: row.refType === "reference" ? "query" : "reference" }
+        : row);
       return { ...prev, infercnv: { ...prev.infercnv, infer_df: newDf } };
     });
   };
@@ -216,6 +157,15 @@ export default function Phase2ParamPage({ pipeline, token, onComplete, species =
 
     if (enabledSteps.includes("scenic") && !scenicRefs.includes(params.scenic.ref)) {
       setError("当前物种尚未配置可用的 SCENIC 数据库，请联系管理员。");
+      return;
+    }
+
+    if ((enabled.infercnv || enabled.wgcna) && !typesReady) {
+      setError("细胞类型尚未加载完成，请确认注释结果后重试");
+      return;
+    }
+    if (enabled.wgcna && !params.wgcna.interest_types.length) {
+      setError("请至少选择一种 WGCNA 目标细胞类型");
       return;
     }
 

@@ -22,6 +22,33 @@ from app.db.models import Task
 QUICK_STEPS = {"plot_markers", "cellchat_pathway", "scenic_regulon", "subset_cluster"}
 
 
+def normalize_cell_type_params(step: str, params: dict) -> dict:
+    """统一处理 Phase 2 新提交和历史任务重跑，不修改调用方的参数。"""
+    if step not in ("wgcna", "infercnv"):
+        return params
+    if not isinstance(params, dict):
+        raise ValueError(f"{step} 参数必须为对象")
+    if step == "wgcna" and isinstance(params.get("interest_types"), list):
+        types = params["interest_types"]
+        if any(not isinstance(name, str) or not name.strip() for name in types):
+            raise ValueError("WGCNA 目标细胞类型名称无效")
+        return {**params, "interest_types": list(dict.fromkeys(types))}
+    if step != "infercnv" or not isinstance(params.get("infer_df"), list):
+        return params
+
+    groups = {}
+    for row in params["infer_df"]:
+        if not isinstance(row, dict):
+            raise ValueError("inferCNV 分组格式无效")
+        name, role = row.get("cellType"), row.get("refType")
+        if not isinstance(name, str) or not name.strip() or role not in ("reference", "query"):
+            raise ValueError("inferCNV 细胞类型或分组无效")
+        if name in groups and groups[name]["refType"] != role:
+            raise ValueError(f"inferCNV 细胞类型 {name} 不能同时属于参考组和待测组，请重新选择")
+        groups[name] = {"cellType": name, "refType": role}
+    return {**params, "infer_df": list(groups.values())}
+
+
 async def call_r_engine(
     endpoint: str,
     payload: dict,
@@ -55,6 +82,9 @@ async def call_r_engine(
     #           (用 pr$call 原地复用现有 plumber 端点) → 干净可 kill、算完即退、内存全回收。
     #   并发度 = worker 副本数；结果不串台靠 scc:result:<task.id> 每任务独立键 + 各自协程 BRPOP。
     try:
+        # 旧任务重跑可能绕过参数配置页，入队前也必须校验。
+        if endpoint in ("infercnv", "wgcna"):
+            payload = {**payload, "params": normalize_cell_type_params(endpoint, payload.get("params", {}))}
         if endpoint in QUICK_STEPS:
             result = await _post_http(
                 settings.r_engine_quick_url, endpoint, payload, timeout, settings, task, db
