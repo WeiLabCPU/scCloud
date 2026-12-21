@@ -3352,8 +3352,6 @@ function(req) {
     }
     interestTypes <- list(interestType)
   }
-  interestType <- interestTypes[[1]]  # 取第一个执行（后续可扩展循环批量）
-
   minFraction <- params$min_fraction %||% 0.05
   sft_threshold <- params$sft_threshold %||% 0.8
   ModuleScore <- params$module_score %||% "Seurat"
@@ -3369,10 +3367,11 @@ function(req) {
   all_plot_paths <- list()
   all_data_paths <- list()
   all_stats <- list()
+  failures <- character()
   n_types <- length(interestTypes)
 
   old_wd <- getwd()
-  progress_cb <- function(pct, msg) report(pct, msg)
+  on.exit(setwd(old_wd), add = TRUE)
 
   for (idx in seq_along(interestTypes)) {
     ct <- interestTypes[[idx]]
@@ -3399,13 +3398,12 @@ function(req) {
           report(overall_pct, paste0("[", ct, "] ", msg))
         }
       )
-    }, error = function(e) {
-      report(round(idx/n_types * 100), paste0("[", ct, "] FAILED: ", conditionMessage(e)))
-      return(NULL)
-    })
-
-    if (!is.null(result)) {
-      output_files <- list.files(outdir, full.names = TRUE)
+    }, error = identity)
+    if (inherits(result, "error") || is.null(result)) {
+      failures[ct] <- if (is.null(result)) "未返回分析结果" else conditionMessage(result)
+      report(round(idx/n_types * 100), paste0("[", ct, "] FAILED: ", failures[ct]))
+    } else {
+      output_files <- list.files(outdir, full.names = TRUE, pattern = "[.](png|pdf|csv|rds)$")
       for (f in output_files) {
         bname <- basename(f)
         bname_clean <- sub(paste0("^", ct, "_?"), "", bname)
@@ -3426,7 +3424,7 @@ function(req) {
       }
       all_stats[[ct]] <- list(
         soft_power = result$soft_power,
-        n_modules = length(setdiff(colnames(result$hMEs), "grey")),
+        n_modules = length(setdiff(colnames(result$MEs), "grey")),
         n_hub_genes = nrow(result$hub_genes)
       )
       obj_name <- make_output_name(project_path, "12", "wgcna", ct, "rds")
@@ -3436,6 +3434,10 @@ function(req) {
     }
   }
 
+  if (!length(all_stats)) {
+    details <- paste0("[", names(failures), "] ", failures, collapse = "; ")
+    stop("WGCNA 分析失败: ", details, call. = FALSE)
+  }
 
   # hdWGCNA always generates PNG internally.
   # When user selects PDF, convert each PNG to a real PDF file.
@@ -3459,8 +3461,7 @@ function(req) {
       }
     }
   }
-  setwd(old_wd)
-  report(100, paste0("WGCNA 完成: ", sum(sapply(all_stats, function(x) !is.null(x))), "/", n_types))
+  report(100, paste0("WGCNA 完成: ", length(all_stats), "/", n_types))
 
   result_json <- file.path(project_path, "wgcna_result.json")
   result_data <- list(
@@ -3468,7 +3469,8 @@ function(req) {
     outdir = base_outdir,
     plot_paths = all_plot_paths,
     data_paths = all_data_paths,
-    stats = all_stats
+    stats = all_stats,
+    failures = as.list(failures)
   )
   write_json_atomic(result_data, result_json, auto_unbox = TRUE, pretty = TRUE)
 
@@ -3479,6 +3481,7 @@ function(req) {
     outdir = base_outdir,
     plot_paths = all_plot_paths,
     data_paths = all_data_paths,
-    stats = all_stats
+    stats = all_stats,
+    failures = as.list(failures)
   )
 }
