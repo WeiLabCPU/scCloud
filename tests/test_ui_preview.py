@@ -93,6 +93,7 @@ class UiPreviewWorkflowContractTest(unittest.TestCase):
             "start.sh",
             "scripts/setup-wizard.sh",
             "scripts/sccloud-ops.sh",
+            ".env.example",
         ):
             self.assertIn(required_sparse, harness_sparse)
         self.assertEqual(record_checkouts[1]["with"].get("path"), "pr")

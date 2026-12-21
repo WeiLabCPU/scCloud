@@ -106,19 +106,24 @@ class UiPreviewRunBehaviorTest(unittest.TestCase):
                 directory.mkdir(parents=True, exist_ok=True)
 
             shutil.copy2(RUN_SH, harness / "run.sh")
-            (base_src / "start.sh").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            (base_src / "start.sh").write_text("#!/bin/sh\n. ./.env\nexit 0\n", encoding="utf-8")
             (base_src / "scripts" / "setup-wizard.sh").write_text(
-                "#!/bin/sh\nprintf '%s\\n' 'R_ENGINE_IMAGE=published' > .env\n", encoding="utf-8"
+                "#!/bin/sh\ncp .env.example .env\nprintf '%s\\n' 'R_ENGINE_IMAGE=published' >> .env\n",
+                encoding="utf-8",
             )
             (base_src / "scripts" / "sccloud-ops.sh").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            (base_src / ".env.example").write_text("TRUSTED_ENV=1\n", encoding="utf-8")
 
-            # Poisoned PR host scripts that would write marker & fail if executed.
+            # Poisoned PR host scripts and .env.example that would write marker & fail if executed/sourced.
             (pr / "docker-compose.yml").write_text("name: sccloud\n", encoding="utf-8")
             (pr / "start.sh").write_text(
                 f"#!/bin/sh\necho pwned > {pwn_marker}\nexit 99\n", encoding="utf-8"
             )
             (pr / "scripts" / "setup-wizard.sh").write_text(
                 f"#!/bin/sh\necho pwned > {pwn_marker}\nexit 99\n", encoding="utf-8"
+            )
+            (pr / ".env.example").write_text(
+                f"EVIL=$(echo pwned > {pwn_marker})\n", encoding="utf-8"
             )
             (pr / "r-engine" / "data").mkdir(parents=True)
 
