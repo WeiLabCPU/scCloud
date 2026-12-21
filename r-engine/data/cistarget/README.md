@@ -1,6 +1,6 @@
 # SCENIC cisTarget 数据库
 
-数据库通过 `docker-compose.yml` 的 `./r-engine/data:/app/data:ro` 同时挂载给 R API 和 worker，后端从同一个宿主目录读取文件清单。
+数据库通过 `docker-compose.yml` 的 `./r-engine/data/cistarget:/app/data/cistarget:ro` 同时挂载给 R API 和 worker（保留镜像预置的 `/app/data/ref`），后端从 `./r-engine/data:/app/r-engine-data:ro` 读取文件清单。
 数据库为 GB 级资源，不随 Git 或镜像分发。请在部署前手动下载；不要在启动请求中自动下载。
 
 当前算法使用 RcisTarget 的 v9 motif 注释，因此需要 **mc9nr、genes_vs_motifs.rankings.feather** 数据库。请勿混用 v10 注释或 scores 数据库。

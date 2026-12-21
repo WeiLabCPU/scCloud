@@ -163,6 +163,10 @@ class PRReviewAgentTests(unittest.TestCase):
         self.assertFalse((ROOT / ".github" / "prompts" / "mimo-pr-review.md").exists())
         self.assertIn("scCloud — PR Review Assistant", sys_prompt)
         self.assertIn("New analysis pipelines involving datasets or external databases", sys_prompt)
+        self.assertNotIn("... [truncated]", sys_prompt)
+        self.assertIn("## Output Schema", sys_prompt)
+        self.assertIn("Natural human-maintainer tone", sys_prompt)
+        self.assertIn("Blocker | Critical | Major | Minor | Nit", sys_prompt)
 
     def test_run_pr_review_multi_turn_readonly_and_stale_head_guard(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

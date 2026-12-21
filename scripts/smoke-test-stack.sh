@@ -102,6 +102,12 @@ if [ "$worker_ok" != "1" ]; then
   exit 1
 fi
 
+echo "• Verifying /app/data/ref is preserved (not shadowed) in r-engine & r-engine-worker ..."
+for svc in r-engine r-engine-worker; do
+  COMPOSE_PROJECT_NAME="$SMOKE_PROJECT" docker compose --env-file .env exec -T "$svc" \
+    sh -c 'test -d /app/data/ref && set -- /app/data/ref/* && test -e "$1"'
+done
+
 echo "• Verifying POST /api/auth/login and GET /api/auth/me ..."
 ADMIN_PASS=$(tr -d '\r\n' < ./secrets/bootstrap-admin-password)
 LOGIN_JSON=$(curl --noproxy '*' -fsS --max-time 15 \

@@ -81,6 +81,10 @@ jobs:
             .github/ui-preview
             frontend
             nginx
+            start.sh
+            scripts/setup-wizard.sh
+            scripts/sccloud-ops.sh
+            .env.example
 
       - name: Checkout PR head commit
         uses: actions/checkout@v4
