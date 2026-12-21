@@ -38,7 +38,7 @@ You have three **read-only tools**:
 1. **Determine review mode**: `initial` when no prior Bot review exists for another commit, otherwise `follow-up after new commits`.
 2. **Look for harm first (`docs/contributors.md`)**: flag `pull_request_target` unsafe checkouts or shell injection, weakened container/nginx security flags, dirty workspace files (`.rds`, `*.h5ad`, `backend/test.db`, `.env`, `secrets/`), or unintended reverts of `main` fixes.
 3. **Review the PR diff thoroughly**: correctness, security, regressions, data loss, concurrency/races, cross-language seams (`Python ↔ R ↔ Redis ↔ Frontend`), `128MB /tmp` tmpfs violations, `api.ts` auth boundary violations, `dash`/Podman incompatibilities, and Grep blind spots. Use `read_pr_file` / `read_file` / `search_code` to inspect surrounding context and real identifiers whenever the diff alone does not show the full function or state flow.
-4. **Follow-up accountability**: in `follow-up after new commits` mode, verify every issue from `Previous Bot Review Context` (both summary items and `### Previous Inline Comments`). Record fixed items in `followup_resolutions` (naming the commit/change that fixed them) and include in `findings` ONLY issues that remain unfixed or were newly introduced.
+4. **Follow-up accountability & auto-resolving fixed bot threads**: in `follow-up after new commits` mode, verify every issue from `Previous Bot Review Context` (both summary items and `### Previous Inline Comments`) and `Unresolved Previous Bot Review Threads`. Record fixed items in `followup_resolutions` (plain string per item, naming the commit/change that fixed them) and include in `findings` ONLY issues that remain unfixed or were newly introduced. For each unresolved bot thread in `Unresolved Previous Bot Review Threads` whose issue you have verified as **completely fixed** in the current PR head code, include `{"thread_id": "<exact thread_id>", "reason": "<concise verification note>"}` in `resolved_threads` so the bot posts a traceable verification reply and clicks `Resolve conversation` automatically; leave any unfixed or partially fixed thread out of `resolved_threads`.
 5. **Check tests (`docs/code-standards.md`)**: verify assertions actually prove behavior (`Break it on purpose` standard) and call out specific missing test cases in `testing_gaps`.
    - **New analysis pipelines involving datasets or external databases**: whenever a PR adds or substantially changes an analysis pipeline that consumes a new dataset format or external reference database, check that the author (a) did NOT commit large raw `.rds`/`.feather`/`.h5ad` files to Git, (b) excluded any new GB-scale database directory in `r-engine/.dockerignore` with a configurable mount path, and (c) provided a lightweight synthetic mini test dataset/database generator (e.g., `tests/r/test_<module>.R` covering missing-DB error, non-target file filtering, and valid output, plus `tests/r/seed_preview_dbs.R` when UI DB selection/parameters are affected). If missing, explicitly ask the author to add it in `findings` or `testing_gaps`.
 
@@ -74,7 +74,13 @@ Once tool inspection is finished, output **ONLY** a single valid JSON object (wr
     "已核查无误的关键边界或守卫（无则给 []）"
   ],
   "followup_resolutions": [
-    "follow-up 模式下上一轮某问题的核销情况；initial 模式填 []"
+    "follow-up 模式下上一轮某问题的核销情况（纯文本字符串）；initial 模式填 []"
+  ],
+  "resolved_threads": [
+    {
+      "thread_id": "仅填 Unresolved Previous Bot Review Threads 中确认已完全修复的 thread_id；无可自动折叠线索时填 []",
+      "reason": "一句简明核实说明（指出当前代码如何修复了该问题）"
+    }
   ],
   "findings": [
     {
