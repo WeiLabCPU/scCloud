@@ -6,6 +6,7 @@
 import React, { useState, useEffect, useMemo, useCallback, useRef } from "react";
 import { createPortal } from "react-dom";
 import { submitTask, getTask, apiFetch, updateTaskResult, type Task, getAuthToken} from "../lib/api";
+import { annotationFrequencies, type FreqTableRow } from "../lib/annotation-frequencies";
 import DeckScatterPlot, { type ScatterData } from "./charts/DeckScatterPlot";
 import GeneExpressionPopup from "./GeneExpressionPopup";
 
@@ -102,52 +103,6 @@ function safeScatter(raw: unknown): ScatterData | undefined {
   };
 }
 
-interface FreqTableRow {
-  CellType: string;
-  Sample?: string;
-  Freq?: number;
-  n?: number;
-  pct?: number;
-}
-
-/** 根据重命名映射更新 freq_table：替换 CellType 并合并同名样本 */
-function renameFreqTable(
-  freqTable: FreqTableRow[],
-  renameMap: Record<string, string>
-): FreqTableRow[] {
-  if (!freqTable.length || !Object.keys(renameMap).length) return freqTable;
-  const renamed = freqTable.map(r => ({
-    ...r,
-    CellType: renameMap[r.CellType ?? ""] ?? r.CellType,
-  }));
-
-  const merged: Record<string, Record<string, { Freq: number; n: number; pct: number; count: number }>> = {};
-  for (const r of renamed) {
-    const ct = r.CellType ?? "";
-    const s = r.Sample ?? "";
-    if (!merged[ct]) merged[ct] = {};
-    if (!merged[ct][s]) merged[ct][s] = { Freq: 0, n: 0, pct: 0, count: 0 };
-    merged[ct][s].Freq += r.Freq ?? 0;
-    merged[ct][s].n += r.n ?? 0;
-    merged[ct][s].pct += r.pct ?? 0;
-    merged[ct][s].count += 1;
-  }
-
-  const result: FreqTableRow[] = [];
-  for (const [ct, sMap] of Object.entries(merged)) {
-    for (const [s, agg] of Object.entries(sMap)) {
-      result.push({
-        CellType: ct,
-        Sample: s,
-        Freq: agg.Freq,
-        n: agg.n,
-        pct: agg.count > 0 ? agg.pct : undefined,
-      });
-    }
-  }
-  return result;
-}
-
 export default function AnnotateResult({
   data,
   task,
@@ -171,7 +126,12 @@ export default function AnnotateResult({
       markers: normalizeMarkers(row.markers),
     }))
   );
-  const [freqTable, setFreqTable] = useState<FreqTableRow[]>(annotateData?.freq_table ?? []);
+  // 历史项目可能保存了按旧名称合并的占比，打开时用逐细胞数据重新计算。
+  const initialFreq = useMemo(() =>
+    annotationFrequencies(rawScatter?.celltype, rawScatter?.sample, annotateData?.freq_table, stats?.cells)
+      ?? annotateData?.freq_table ?? [],
+    [rawScatter, annotateData?.freq_table, stats?.cells]);
+  const [freqTable, setFreqTable] = useState(initialFreq);
 
   // 当原始数据变化时重置本地状态
   useEffect(() => {
@@ -182,8 +142,8 @@ export default function AnnotateResult({
         markers: normalizeMarkers(row.markers),
       }))
     );
-    setFreqTable(annotateData?.freq_table ?? []);
-  }, [rawScatter, annotateData?.marker_table, annotateData?.freq_table]);
+    setFreqTable(initialFreq);
+  }, [rawScatter, annotateData?.marker_table, initialFreq]);
 
   // 编辑中的 annotation_result 值
   const [editedResults, setEditedResults] = useState<Record<string, string>>({});
@@ -210,6 +170,35 @@ export default function AnnotateResult({
 
   const displayScatter = localScatter ?? rawScatter;
 
+  const [freqPage, setFreqPage] = useState(0);
+  const saveAnnotations = useCallback(async (resolve: (cluster: string, type: string) => string) => {
+    if (!displayScatter || !annotateData?.scatter_data) {
+      throw new Error("缺少逐细胞数据，无法重新计算样本占比");
+    }
+    const rows = markerTable.map(row => ({
+      ...row, celltype: resolve(row.cluster_id, row.celltype),
+    }));
+    const labels = new Map(rows.map(row => [row.cluster_id, row.celltype]));
+    const celltype = displayScatter.cluster.map((id, i) =>
+      labels.get(id) ?? resolve(id, displayScatter.celltype?.[i] ?? ""));
+    const frequencies = annotationFrequencies(celltype, displayScatter.sample, freqTable, stats?.cells);
+    if (!frequencies) {
+      throw new Error("细胞类型或样本数据不完整，无法重新计算样本占比");
+    }
+    const cellTypes = new Set(celltype).size;
+    await updateTaskResult(taskId, {
+      marker_table: rows,
+      scatter_data: { ...annotateData.scatter_data, celltype },
+      freq_table: frequencies,
+      ...(stats && { stats: { ...stats, cell_types: cellTypes } }),
+    });
+    setLocalScatter({ ...displayScatter, celltype });
+    setMarkerTable(rows);
+    setFreqTable(frequencies);
+    setFreqPage(0);
+    window.dispatchEvent(new CustomEvent("annotation-updated"));
+  }, [annotateData?.scatter_data, displayScatter, freqTable, markerTable, stats, taskId]);
+
   const handleAnnotateFileUpload = useCallback(async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
@@ -224,7 +213,7 @@ export default function AnnotateResult({
       const clusterIdx = headers.indexOf("cluster_id") >= 0 ? headers.indexOf("cluster_id") : headers.indexOf("cluster");
       const celltypeIdx = headers.indexOf("celltype");
       if (clusterIdx < 0) throw new Error("缺少 cluster 列（需含 cluster 或 cluster_id, celltype 列）");
-      const mapping: Record<string, string> = {};
+      const mapping: Record<string, string> = Object.create(null);
       for (let i = 1; i < lines.length; i++) {
         const cols = lines[i].split(sep);
         const cid = cols[clusterIdx]?.trim();
@@ -233,41 +222,7 @@ export default function AnnotateResult({
       }
       const count = Object.keys(mapping).length;
       if (count === 0) throw new Error("未解析到有效的注释数据");
-      // 更新 markerTable
-      const newTable = markerTable.map((row: MarkerTableRow) =>
-        mapping[row.cluster_id] ? { ...row, celltype: mapping[row.cluster_id] } : row
-      );
-      setMarkerTable(newTable);
-      // 同步更新占比表
-      const renameMap: Record<string, string> = {};
-      for (const row of markerTable) {
-        const newName = mapping[row.cluster_id];
-        if (newName && newName !== row.celltype) {
-          renameMap[row.celltype] = newName;
-        }
-      }
-      const newFreqTable = renameFreqTable(freqTable, renameMap);
-      setFreqTable(newFreqTable);
-      // 更新 scatter_data celltype
-      let updatedCelltype: string[] | undefined;
-      const scatter = displayScatter;
-      if (scatter?.celltype && scatter?.cluster) {
-        updatedCelltype = scatter.celltype.map((ct: string, i: number) => {
-          const cid = scatter.cluster[i];
-          return mapping[cid] || ct;
-        });
-        setLocalScatter({ ...scatter, celltype: updatedCelltype });
-      }
-      // 持久化
-      const updatePayload: Record<string, unknown> = { marker_table: newTable };
-      if (updatedCelltype && annotateData?.scatter_data) {
-        updatePayload.scatter_data = { ...(annotateData.scatter_data as Record<string, unknown>), celltype: updatedCelltype };
-      }
-      if (newFreqTable.length > 0) {
-        updatePayload.freq_table = newFreqTable;
-      }
-      await updateTaskResult(taskId, updatePayload);
-      window.dispatchEvent(new CustomEvent("annotation-updated"));
+      await saveAnnotations((id, type) => mapping[id] || type);
       setUploadAnnotateMsg(`成功更新 ${count} 个聚类的注释`);
     } catch (err) {
       setUploadAnnotateMsg(err instanceof Error ? err.message : "上传失败");
@@ -275,7 +230,7 @@ export default function AnnotateResult({
       setUploadAnnotating(false);
       if (fileInputRef.current) fileInputRef.current.value = "";
     }
-  }, [markerTable, displayScatter, taskId, annotateData?.scatter_data, freqTable]);
+  }, [saveAnnotations]);
 
   // ── 基因表达弹窗状态（hover 或点击查询触发） ──
   const [activeGene, setActiveGene] = useState<string | null>(null);
@@ -337,7 +292,7 @@ export default function AnnotateResult({
 
   // 当前 celltype 对应的原始注释集合（用于占比表显示修改来源）
   const celltypeOriginals = useMemo(() => {
-    const map: Record<string, Set<string>> = {};
+    const map: Record<string, Set<string>> = Object.create(null);
     for (const row of markerTable) {
       const orig = row.original_celltype || row.celltype;
       if (!map[row.celltype]) map[row.celltype] = new Set();
@@ -345,26 +300,21 @@ export default function AnnotateResult({
     }
     return map;
   }, [markerTable]);
-  const [freqPage, setFreqPage] = useState(0);
   const freqPageSize = 15;
   const { freqHeaders, freqRows } = useMemo(() => {
-    if (!freqRaw.length) return { freqHeaders: [] as string[], freqRows: [] as { celltype: string; [k: string]: string | number }[] };
     const samples = Array.from(new Set(freqRaw.map(r => r.Sample ?? "").filter(Boolean)));
-    const ctMap: Record<string, Record<string, number>> = {};
-    for (const r of freqRaw) {
-      const ct = r.CellType ?? "";
-      const s = r.Sample ?? "";
-      const f = r.Freq ?? 0;
-      if (!ctMap[ct]) ctMap[ct] = {};
-      ctMap[ct][s] = f;
+    const ctMap = new Map<string, Map<string, number>>();
+    for (const { CellType, Sample, Freq } of freqRaw) {
+      if (!ctMap.has(CellType)) ctMap.set(CellType, new Map());
+      ctMap.get(CellType)!.set(Sample, Freq);
     }
-    const rows = Object.entries(ctMap).map(([ct, sMap]) => {
-      const row: { celltype: string; [k: string]: string | number } = { celltype: ct };
-      for (const s of samples) {
-        row[s] = sMap[s] !== undefined ? (sMap[s] * 100).toFixed(2) + "%" : "—";
-      }
-      return row;
-    });
+    const rows = Array.from(ctMap, ([celltype, values]) => ({
+      celltype,
+      percentages: samples.map(sample => {
+        const value = values.get(sample);
+        return value == null ? "—" : (value * 100).toFixed(2) + "%";
+      }),
+    }));
     return { freqHeaders: samples, freqRows: rows };
   }, [freqRaw]);
   const freqTotalPages = Math.ceil(freqRows.length / freqPageSize);
@@ -385,68 +335,13 @@ export default function AnnotateResult({
     setMerging(true);
     setMergeError(null);
 
-    // 构建 merge_map: celltype -> target
-    const merge_map: Record<string, string> = {};
     const target = mergeTargetName.trim();
-
-    // tableHighlightType 为 null 时(点 UMAP 图例/点选择), selectedForMerge 里是 celltype 名
-    // (deckMergeIdKey 默认 "celltype"), 应走 celltype 分支; 只有显式 "cluster" 才按簇 id 映射。
-    // 用显式 allowlist(celltype/null) 而非 !== "cluster", 防日后新增第三种类型时误落 celltype 分支。
-    if (tableHighlightType === "celltype" || tableHighlightType === null) {
-      for (const ct of selectedForMerge) {
-        merge_map[ct] = target;
-      }
-    } else {
-      for (const cid of selectedForMerge) {
-        const row = markerTable.find(r => r.cluster_id === cid);
-        if (row) merge_map[row.celltype] = target;
-      }
-    }
-
     try {
-      // 1. 更新 scatter_data.celltype 数组
-      const scatter = displayScatter;
-      let newScatter: ScatterData | undefined;
-      if (scatter) {
-        const newCelltype = [...(scatter.celltype ?? [])];
-        for (let i = 0; i < newCelltype.length; i++) {
-          if (merge_map[newCelltype[i]]) {
-            newCelltype[i] = merge_map[newCelltype[i]];
-          }
-        }
-        newScatter = { ...scatter, celltype: newCelltype };
-        setLocalScatter(newScatter);
-      }
-
-      // 2. 更新 markerTable（只更新 celltype，保留 original_celltype 不变）
-      const newMarkerTable = markerTable.map(row =>
-        merge_map[row.celltype]
-          ? { ...row, celltype: merge_map[row.celltype] }
-          : row
-      );
-      setMarkerTable(newMarkerTable);
-
-      // 3. 同步更新占比表
-      const newFreqTable = renameFreqTable(freqTable, merge_map);
-      setFreqTable(newFreqTable);
-
-      // 4. 持久化到后端
-      const updatePayload: Record<string, unknown> = {
-        marker_table: newMarkerTable,
-      };
-      if (newScatter) {
-        updatePayload.scatter_data = {
-          ...annotateData?.scatter_data,
-          celltype: newScatter.celltype,
-        };
-      }
-      if (newFreqTable.length > 0) {
-        updatePayload.freq_table = newFreqTable;
-      }
-      await updateTaskResult(taskId, updatePayload);
-      window.dispatchEvent(new CustomEvent("annotation-updated"));
-
-      // 4. 重置合并状态
+      // 选中簇时仅修改该簇，选中图例或类型时修改该类型的全部簇。
+      await saveAnnotations((id, type) => {
+        const key = tableHighlightType === "cluster" ? id : type;
+        return selectedForMerge.has(key) ? target : type;
+      });
       setSelectedForMerge(new Set());
       setMergeTargetName("");
       setMergeMode(false);
@@ -455,7 +350,7 @@ export default function AnnotateResult({
     } finally {
       setMerging(false);
     }
-  }, [selectedForMerge, mergeTargetName, tableHighlightType, markerTable, displayScatter, taskId, annotateData?.scatter_data, freqTable]);
+  }, [selectedForMerge, mergeTargetName, tableHighlightType, saveAnnotations]);
 
   const toggleMergeSelection = useCallback((id: string, type?: "cluster" | "celltype") => {
     if (type) {
@@ -508,72 +403,26 @@ export default function AnnotateResult({
     if (savingResults || Object.keys(editedResults).length === 0) return;
 
     // 构建 merge_map: cluster_id -> new_celltype
-    const clusterRename: Record<string, string> = {};
+    const clusterRename: Record<string, string> = Object.create(null);
     for (const [cid, newName] of Object.entries(editedResults)) {
       if (newName.trim()) clusterRename[cid] = newName.trim();
     }
 
     if (Object.keys(clusterRename).length === 0) return;
 
-    // 预计算新散点与表数据，待服务端保存成功后再提交本地状态
-    let newScatter: ScatterData | undefined;
-    const scatter = displayScatter;
-    if (scatter) {
-      const newCelltype = [...(scatter.celltype ?? [])];
-      for (let i = 0; i < newCelltype.length; i++) {
-        const cid = scatter.cluster[i];
-        if (clusterRename[cid]) {
-          newCelltype[i] = clusterRename[cid];
-        }
-      }
-      newScatter = { ...scatter, celltype: newCelltype };
-    }
-
-    const newMarkerTable = markerTable.map(row =>
-      clusterRename[row.cluster_id]
-        ? { ...row, celltype: clusterRename[row.cluster_id] }
-        : row
-    );
-
-    const renameMap: Record<string, string> = {};
-    for (const row of markerTable) {
-      const newName = clusterRename[row.cluster_id];
-      if (newName && newName !== row.celltype) {
-        renameMap[row.celltype] = newName;
-      }
-    }
-    const newFreqTable = renameFreqTable(freqTable, renameMap);
-
     setSavingResultsState(true);
     setSaveError(null);
     try {
-      const updatePayload: Record<string, unknown> = {
-        marker_table: newMarkerTable,
-      };
-      if (newScatter) {
-        updatePayload.scatter_data = {
-          ...annotateData?.scatter_data,
-          celltype: newScatter.celltype,
-        };
-      }
-      if (newFreqTable.length > 0) {
-        updatePayload.freq_table = newFreqTable;
-      }
-      await updateTaskResult(taskId, updatePayload);
-
-      if (newScatter) setLocalScatter(newScatter);
-      setMarkerTable(newMarkerTable);
-      setFreqTable(newFreqTable);
+      await saveAnnotations((id, type) => clusterRename[id] || type);
       setEditedResults({});
       setMergeMode(false);
-      window.dispatchEvent(new CustomEvent("annotation-updated"));
     } catch (e) {
       console.error("保存注释结果失败:", e);
       setSaveError(e instanceof Error ? e.message : "保存注释结果失败，请检查网络或重试");
     } finally {
       setSavingResultsState(false);
     }
-  }, [savingResults, editedResults, displayScatter, markerTable, taskId, annotateData?.scatter_data, freqTable]);
+  }, [savingResults, editedResults, saveAnnotations]);
 
   return (
     <div className="space-y-4">
@@ -589,7 +438,7 @@ export default function AnnotateResult({
           <span>
             细胞类型数：
             <strong style={{ color: "var(--clr-amber)", fontSize: "1rem" }}>
-              {markerTable.length || (stats.cell_types ?? "—")}
+              {freqRows.length || (stats.cell_types ?? "—")}
             </strong>
           </span>
           <span>
@@ -1167,7 +1016,7 @@ export default function AnnotateResult({
                   if (originals.size === 1 && originals.has(r.celltype)) return "";
                   return Array.from(originals).join("; ");
                 })(),
-                ...freqHeaders.map(s => r[s]),
+                ...r.percentages,
               ]);
               const csv = [
                 header.map(escapeCsvCell).join(","),
@@ -1229,9 +1078,9 @@ export default function AnnotateResult({
                         return Array.from(originals).join(", ");
                       })()}
                     </td>
-                    {freqHeaders.map(s => (
+                    {freqHeaders.map((s, i) => (
                       <td key={s} className="px-3 py-1.5 text-right" style={{ color: "var(--clr-text-muted)", fontVariantNumeric: "tabular-nums" }}>
-                        {row[s]}
+                        {row.percentages[i]}
                       </td>
                     ))}
                   </tr>
