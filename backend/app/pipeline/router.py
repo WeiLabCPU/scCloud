@@ -14,7 +14,7 @@ from sqlalchemy.orm import Session
 from app.db.models import Pipeline, Task, get_db, User
 from app.auth.deps import get_current_user
 from app.pipeline.executor import run_pipeline
-from app.utils.r_bridge import call_r_engine
+from app.utils.r_bridge import call_r_engine, normalize_cell_type_params
 
 logger = logging.getLogger(__name__)
 
@@ -323,7 +323,10 @@ async def resume_pipeline_endpoint(
         # 合并 Phase 2 参数到 pipeline.params
         current_params = dict(pipeline.params or {})
         for step, step_params in params_update.items():
-            current_params[step] = step_params
+            try:
+                current_params[step] = normalize_cell_type_params(step, step_params)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
         current_params["enabled_steps"] = enabled_steps
         pipeline.params = current_params
 
