@@ -68,10 +68,6 @@ LABEL org.opencontainers.image.source="https://github.com/WeiLabCPU/scCloud"
 
 批量任务至少有一种细胞类型成功时保留可用结果。部分成功时，结果 JSON 的 `status` 为 `partial`，`failures` 按细胞类型给出原因，前端在结果页显示提示。任务执行状态仍为已完成，便于查看和下载结果。全部失败时，R 接口报错，任务标记为失败。
 
-使用 [出图测试](../tests/r/test_wgcna_plots.R) 检查单模块绘图区占比、多模块网格、kME、表达点图和相关性热图。hdWGCNA 在单模块时返回一张 ggplot，多模块时返回图列表，按有效模块数排版，单张图直接绘制。画布宽高随 UMAP 坐标范围调整，保留等比例坐标与图例。kME 排名图单模块时放大基因名，多模块时随行列数扩大画布；长边达到 8000 像素时等比例缩小图形与文字。PDF 页宽高比与 PNG 一致。
-
-前端运行后，在仓库根目录执行 `BASE_URL=http://127.0.0.1:3000 node --test frontend/tests/wgcna-result.test.cjs`，端口按实际环境调整。该[浏览器测试](../frontend/tests/wgcna-result.test.cjs) 复用 `.github/ui-preview` 的 Playwright 和 Chromium，模拟接口响应并点击结果页，覆盖部分失败、单模块提示、空图表和空文件、原有双列展示、图片放大与窄屏布局。
-
 ## R 引擎镜像
 
 默认 [`r-engine/Dockerfile`](../r-engine/Dockerfile) 采用**基于不可变 digest 底座的分层构建**，无需宿主机 `r-library/`，支持本地与 GitHub Actions（`r-engine-ci.yml`、`docker-publish.yml`）直接构建和发布：
