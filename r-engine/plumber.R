@@ -3352,6 +3352,7 @@ function(req) {
     }
     interestTypes <- list(interestType)
   }
+  interestTypes <- unique(unlist(interestTypes, use.names = FALSE))
   minFraction <- params$min_fraction %||% 0.05
   sft_threshold <- params$sft_threshold %||% 0.8
   ModuleScore <- params$module_score %||% "Seurat"
@@ -3406,7 +3407,7 @@ function(req) {
       output_files <- list.files(outdir, full.names = TRUE, pattern = "[.](png|pdf|csv|rds)$")
       for (f in output_files) {
         bname <- basename(f)
-        bname_clean <- sub(paste0("^", ct, "_?"), "", bname)
+        bname_clean <- substring(bname, nchar(ct) + 2L)
         suffix <- gsub("\\.(png|pdf|csv|rds)$", "", paste0(ct, "_", bname_clean))
         suffix <- gsub("[^a-zA-Z0-9_.-]", "_", suffix)
         ext <- if (grepl("\\.png$", f)) "png"
@@ -3415,7 +3416,7 @@ function(req) {
                else "rds"
         fname <- make_output_name(project_path, "12", "wgcna", suffix, ext)
         fname_full <- file.path(project_path, fname)
-        file.copy(f, fname_full, overwrite = TRUE)
+        if (!file.copy(f, fname_full, overwrite = TRUE)) stop("无法归档 WGCNA 文件 ", bname)
         if (grepl("\\.(png|pdf)$", fname)) {
           all_plot_paths[[fname]] <- fname_full
         } else if (grepl("\\.(csv|rds)$", fname)) {
@@ -3424,12 +3425,13 @@ function(req) {
       }
       all_stats[[ct]] <- list(
         soft_power = result$soft_power,
-        n_modules = length(setdiff(colnames(result$MEs), "grey")),
+        n_modules = result$n_modules,
+        harmonized = result$harmonized,
         n_hub_genes = nrow(result$hub_genes)
       )
       obj_name <- make_output_name(project_path, "12", "wgcna", ct, "rds")
       obj_path <- file.path(project_path, obj_name)
-      tryCatch(saveRDS(result$seurat_obj_scored, obj_path), error = function(e) NULL)
+      saveRDS(result$seurat_obj_scored, obj_path)
       all_data_paths[[paste0(ct, "_obj")]] <- obj_path
     }
   }
@@ -3465,7 +3467,7 @@ function(req) {
 
   result_json <- file.path(project_path, "wgcna_result.json")
   result_data <- list(
-    status = "success",
+    status = if (length(failures)) "partial" else "success",
     outdir = base_outdir,
     plot_paths = all_plot_paths,
     data_paths = all_data_paths,
@@ -3475,13 +3477,6 @@ function(req) {
   write_json_atomic(result_data, result_json, auto_unbox = TRUE, pretty = TRUE)
 
   gc(verbose = FALSE)
-  list(
-    status = "success",
-    result_path = result_json,
-    outdir = base_outdir,
-    plot_paths = all_plot_paths,
-    data_paths = all_data_paths,
-    stats = all_stats,
-    failures = as.list(failures)
-  )
+  result_data$result_path <- result_json
+  result_data
 }
