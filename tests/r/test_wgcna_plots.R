@@ -1,0 +1,78 @@
+# Render real ggplot/patchwork panels without needing a Seurat dataset.
+suppressPackageStartupMessages({ library(ggplot2); library(patchwork) })
+for (expr in as.list(parse("r-engine/R/data_summary.R"))) {
+  if (is.call(expr) && identical(expr[[1]], as.name("<-")) &&
+      as.character(expr[[2]])[1] %in% c("wgcna_plot_grid", "wgcna_panel_size", "save_wgcna_module_plots")) eval(expr)
+}
+for (n in 1:10) {
+  grid <- wgcna_plot_grid(n)
+  stopifnot(grid$cols == c(1, 2, 3, 2, 3, 3, 4, 4, 4, 4)[n],
+            grid$rows == ceiling(n / grid$cols))
+}
+
+wide <- cbind(c(-2, 2), c(-1, 1))
+stopifnot(identical(wgcna_panel_size(wide, 1), c(1010, 540)),
+          identical(wgcna_panel_size(wide[, 2:1], 1), c(560, 990)),
+          identical(wgcna_panel_size(wide * 0, 1), c(1010, 990)))
+
+setClass("PlotInput", slots = c(meta.data = "data.frame"))
+obj <- new("PlotInput", meta.data = data.frame(CellType = "B cells"))
+panel <- ggplot() + theme_void() +
+  theme(panel.background = element_rect(fill = "navy", colour = NA), aspect.ratio = 1,
+        plot.margin = margin(5, 5, 5, 5))
+Embeddings <- function(obj, reduction) {
+  stopifnot(reduction == "umap")
+  cbind(c(-1, 1), c(-1, 1))
+}
+ModuleFeaturePlot <- function(obj, module_names, ...) {
+  if (length(module_names) == 1) panel else rep(list(panel), length(module_names))
+}
+GetModules <- function(obj) data.frame(module = factor(mods))
+PlotKMEs <- function(obj, ncol, ...) {
+  stopifnot(ncol == if (n == 1) 1 else 3)
+  wrap_plots(rep(list(panel), n), ncol = ncol)
+}
+ModuleCorrelogram <- function(...) print(panel)
+DotPlot <- function(...) ggplot()
+RotatedAxis <- function() theme_void()
+out <- tempfile()
+dir.create(out)
+for (n in c(1, 5)) {
+  mods <- paste0("M", seq_len(n))
+  save_wgcna_module_plots(obj, out, "B", mods, "MEs")
+  read_plot <- function(key) png::readPNG(file.path(out, paste0("B_modules_", key, ".png")), native = TRUE)
+  img <- read_plot("MEs")
+  if (n == 1) {
+    # A correctly sized canvas alone is insufficient: the actual panel must fill it.
+    stopifnot(nrow(img) == 990, ncol(img) == 1010, mean(img == img[500, 500]) > 0.8,
+              img[500, 500] != img[1, 1], !file.exists(file.path(out, "B_modules_cor.png")))
+  } else {
+    stopifnot(ncol(img) == 3 * 810, nrow(img) == 2 * 790, mean(img == img[400, 400]) > 0.65,
+              nrow(read_plot("cor")) == ncol(read_plot("cor")))
+  }
+  kme <- read_plot("kME")
+  stopifnot(ncol(kme) == if (n == 1) 1000 else 3000,
+            nrow(kme) == if (n == 1) 950 else 1480,
+            nrow(read_plot("MEs_DotPlot")) == max(620, 360 + 85 * n))
+}
+unlink(out, recursive = TRUE)
+cat("WGCNA panel layout and occupied image area passed\n")
+
+# Exercise the cap without allocating a 64-megapixel raster in CI.
+# Physical panel dimensions must survive the drop in resolution.
+n <- 101L
+mods <- paste0("M", seq_len(n))
+png <- function(filename, width, height, res) {
+  if (endsWith(filename, "_kME.png")) {
+    stopifnot(width == 8000, height == 7893, res == 142,
+              abs(width / res / 9 - 1000 / 160) < 0.02,
+              abs(height / res / 12 - 740 / 160) < 0.02)
+  }
+  grDevices::pdf(NULL, width = width / res, height = height / res)
+}
+PlotKMEs <- function(obj, ncol, ...) {
+  stopifnot(ncol == 9L, wgcna_plot_grid(n)$rows == 12L)
+  panel
+}
+save_wgcna_module_plots(obj, tempdir(), "Large", mods, "MEs")
+cat("WGCNA large-grid scaling passed\n")

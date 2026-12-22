@@ -5,7 +5,8 @@ summary_code <- as.list(parse("r-engine/R/data_summary.R"))
 for (expr in c(plumber, summary_code)) {
   if (is.call(expr) && identical(expr[[1]], as.name("<-")) &&
       as.character(expr[[2]])[1] %in% c("make_output_name", "write_json_atomic",
-        "find_matching_columns", "select_soft_power_threshold", "wgcna_modules", "RunWGCNA")) eval(expr)
+        "find_matching_columns", "select_soft_power_threshold", "wgcna_modules",
+        "wgcna_plot_grid", "wgcna_panel_size", "save_wgcna_module_plots", "RunWGCNA")) eval(expr)
 }
 routes <- Filter(function(x) is.call(x) && identical(x[[1]], as.name("function")) &&
                    any(grepl("RunWGCNA(", deparse(x), fixed = TRUE)), plumber)
@@ -29,8 +30,12 @@ GetPowerTable <- function(...) data.frame(Power = 6, SFT.R.sq = 0.9)
 GetHubGenes <- function(...) data.frame(gene = "g1")
 GetModules <- function(...) data.frame(module = factor(c(expected, "grey"),
                                                        levels = c(expected, "grey", "unused")))
+SetModules <- function(obj, members) {
+  stopifnot(identical(levels(members$module), c(expected, "grey")))
+  obj
+}
 png <- dev.off <- PlotDendrogram <- ggsave <- function(...) invisible(NULL)
-PlotSoftPowers <- PlotKMEs <- wrap_plots <- function(...) NULL
+PlotSoftPowers <- PlotKMEs <- function(...) NULL
 coord_flip <- RotatedAxis <- scale_color_gradient2 <- function(...) 0
 
 # A wrong default must fail even if both kinds of eigengenes exist.
@@ -52,10 +57,18 @@ ModuleCorrelogram <- function(obj, features = "hMEs", ...) {
   stopifnot(length(expected) > 1L, identical(features, if (multi) "hMEs" else "MEs"))
   heatmaps <<- heatmaps + 1L
 }
+Embeddings <- function(obj, reduction) {
+  stopifnot(reduction == "umap")
+  cbind(c(-1, 1), c(-1, 1))
+}
 ModuleFeaturePlot <- function(obj, features = "hMEs", module_names, ...) {
   stopifnot(identical(module_names, expected))
   stopifnot(identical(features, if (multi) "hMEs" else "MEs"))
-  list()
+  if (length(expected) == 1L) structure(list(1, 2, 3, 4), class = "ggplot") else as.list(expected)
+}
+wrap_plots <- function(plots, ncol) {
+  if (!is.null(plots)) stopifnot(length(plots) == length(expected), ncol == length(expected))
+  NULL
 }
 DotPlot <- function(obj, features, ...) {
   stopifnot(identical(features, expected), identical(obj@meta.data$blue, if (multi) 2:3 else 1:2))
