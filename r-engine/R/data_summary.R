@@ -1034,6 +1034,77 @@ select_soft_power_threshold <- function(power_table, sft_threshold = 0.8) {
   return(selected)
 }
 
+# Keep the panel size stable as rows are added. Limit raster size for large networks.
+wgcna_plot_grid <- function(n) {
+  stopifnot(n >= 1L)
+  cols <- if (n <= 3L) n else if (n == 4L) 2L else if (n <= 6L) 3L else
+    max(4L, as.integer(ceiling(sqrt(0.8 * n))))
+  list(cols = cols, rows = ceiling(n / cols))
+}
+
+# ModuleFeaturePlot uses coord_fixed(). Size the device to the same UMAP
+# extent, reserving space for the legend and title without stretching the data.
+wgcna_panel_size <- function(umap, n) {
+  span <- vapply(1:2, function(i) diff(range(umap[, i], finite = TRUE)), numeric(1))
+  if (any(!is.finite(span)) || any(span <= 0)) span <- c(1, 1)
+  longest <- if (n == 1L) 900 else 700
+  round(pmax(0.4, span / max(span)) * longest + c(110, 90))
+}
+
+save_wgcna_module_plots <- function(seurat_obj, outdir, interestType, mods, me_features, dot_features) {
+  n <- length(mods)
+  grid <- wgcna_plot_grid(n)
+  draw_png <- function(suffix, width, height, draw) {
+    size <- c(width, height)
+    # Scale text and margins with the device when a large grid hits the pixel cap.
+    scale <- min(1, 8000 / max(size))
+    size <- round(size * scale)
+    png(file.path(outdir, paste0(interestType, "_modules_", suffix, ".png")),
+        width = size[1], height = size[2], res = max(1, round(160 * scale)))
+    on.exit(dev.off())
+    force(draw)
+  }
+
+  # PlotKMEs uses factor levels, including unused ones. Keep the plotted
+  # modules in sync with the grid without changing the saved object.
+  members <- GetModules(seurat_obj)
+  observed <- setdiff(levels(members$module), "grey")
+  kme_obj <- seurat_obj
+  if (!setequal(observed, mods)) {
+    members$module <- factor(members$module, levels = c(mods, "grey"))
+    kme_obj <- SetModules(kme_obj, members)
+  }
+  # Give a single ranking a full-height panel. Each additional row gets its
+  # own canvas space so gene labels do not compete with the next module.
+  draw_png("kME", 1000 * grid$cols, if (n == 1L) 950 else 740 * grid$rows,
+           print(PlotKMEs(kme_obj, ncol = grid$cols, text_size = if (n == 1L) 4 else 3.5)))
+
+  plots <- ModuleFeaturePlot(seurat_obj, module_names = mods, features = me_features,
+                             order_points = TRUE)
+  # hdWGCNA returns a ggplot for one module and a list for multiple modules.
+  # length(ggplot) counts internal fields, not panels.
+  if (inherits(plots, "ggplot")) plots <- list(plots)
+  if (length(plots) != n) stop("模块特征图数量与有效模块数不一致")
+  panel <- wgcna_panel_size(Embeddings(seurat_obj, "umap"), n)
+  # Preserve the legacy plot keys consumed by the result viewer for both modes.
+  draw_png("hMEs", panel[1] * grid$cols, panel[2] * grid$rows,
+           print(if (n == 1L) plots[[1L]] else wrap_plots(plots, ncol = grid$cols)))
+
+  if (n >= 2L) {
+    side <- min(3200, max(1200, 85 * n))
+    draw_png("cor", side, side,
+             ModuleCorrelogram(seurat_obj, features = me_features,
+                               tl.cex = max(0.55, min(1, 24 / n))))
+  }
+
+  types <- unique(seurat_obj@meta.data$CellType)
+  dots <- DotPlot(seurat_obj, features = dot_features, group.by = "CellType") +
+    coord_flip() + RotatedAxis() +
+    scale_color_gradient2(low = "blue", mid = "grey95", high = "red")
+  draw_png("hMEs_DotPlot", max(1000, 600 + 120 * length(types)),
+           max(620, 360 + 85 * n), print(dots))
+}
+
 RunWGCNA <- function(seurat_obj, outdir, minFraction = 0.05, interestType,
                     sft_threshold = 0.8, ModuleScore = "Seurat", k = 25,
                     max_shared = 10, min_cells = 100, n_hubs = 10,
@@ -1110,11 +1181,6 @@ RunWGCNA <- function(seurat_obj, outdir, minFraction = 0.05, interestType,
   seurat_obj <- ModuleConnectivity(seurat_obj, group.by = "CellType",
                                      group_name = interestType, harmonized = use_harmony)
   seurat_obj <- ResetModuleNames(seurat_obj, new_name = paste0(interestType, "-M"))
-  p <- PlotKMEs(seurat_obj, ncol = 4)
-  png(file.path(outdir, paste0(interestType, "_modules_kME.png")),
-      width = 1500, height = 800, res = 100)
-  print(p)
-  dev.off()
   modules <- GetModules(seurat_obj)
   Result$module_assignment <- modules
   hub_df <- GetHubGenes(seurat_obj, n_hubs = n_hubs)
@@ -1126,29 +1192,14 @@ RunWGCNA <- function(seurat_obj, outdir, minFraction = 0.05, interestType,
   Result$seurat_obj_scored <- seurat_obj
 
   send_msg(90, "生成可视化...")
-  # Preserve the legacy plot keys consumed by the result viewer for both modes.
-  plot_list <- ModuleFeaturePlot(seurat_obj, features = me_features, order = TRUE)
-  if(length(plot_list) > 0) {
-    png(file.path(outdir, paste0(interestType, "_modules_hMEs.png")),
-        width = 1200, height = 800, res = 100)
-    print(wrap_plots(plot_list, ncol = 4))
-    dev.off()
-  }
-  png(file.path(outdir, paste0(interestType, "_modules_cor.png")),
-      width = 1200, height = 1200, res = 100)
-  ModuleCorrelogram(seurat_obj, features = me_features)
-  dev.off()
-
-  mods <- colnames(active_MEs)
-  mods <- mods[mods != "grey"]
+  # DotPlot uses the original columns saved before ResetModuleNames. Feature
+  # plots and kME rankings use the renamed modules in the current object.
+  dot_features <- setdiff(colnames(active_MEs), "grey")
   seurat_obj@meta.data <- cbind(seurat_obj@meta.data, active_MEs)
-  if(length(mods) > 0) {
-    p1 <- DotPlot(seurat_obj, features = mods, group.by = "CellType")
-    p1 <- p1 + coord_flip() + RotatedAxis() +
-           scale_color_gradient2(high = "red", mid = "grey95", low = "blue")
-    ggsave(file.path(outdir, paste0(interestType, "_modules_hMEs_DotPlot.png")),
-           plot = p1, width = 9, height = max(6, length(mods) * 0.3),
-           units = "in", dpi = 300)
+  plot_mods <- unique(as.character(modules$module))
+  plot_mods <- plot_mods[!is.na(plot_mods) & nzchar(plot_mods) & plot_mods != "grey"]
+  if (length(plot_mods) > 0L) {
+    save_wgcna_module_plots(seurat_obj, outdir, interestType, plot_mods, me_features, dot_features)
   }
 
   send_msg(95, "保存结果...")

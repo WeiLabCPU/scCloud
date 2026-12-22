@@ -3448,11 +3448,12 @@ function(req) {
       png_path <- all_plot_paths[[fname]]
       if (grepl("[.]png$", png_path)) {
         pdf_path <- sub("[.]png$", ".pdf", png_path)
-        img <- tryCatch(readPNG(png_path), error = function(e) NULL)
+        img <- tryCatch(readPNG(png_path, native = TRUE), error = function(e) NULL)
         if (!is.null(img)) {
-          pdf(pdf_path)
-          grid::grid.raster(img)
-          dev.off()
+          # Match the PDF page to the PNG, including wide multi-module grids.
+          inches <- dim(img)[2:1] / max(dim(img)[1:2]) * 10
+          pdf(pdf_path, width = inches[1], height = inches[2])
+          tryCatch(grid::grid.raster(img), finally = dev.off())
           pdf_fname <- sub("[.]png$", ".pdf", fname)
           all_plot_paths[[pdf_fname]] <- pdf_path
           all_plot_paths[[fname]] <- NULL
