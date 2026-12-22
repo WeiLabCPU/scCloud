@@ -23,13 +23,12 @@ SetupForWGCNA <- function(obj, wgcna_name, ...) {
 MetacellsByGroups <- NormalizeMetacells <- SetDatExpr <- TestSoftPowers <-
   ConstructNetwork <- ScaleData <- ResetModuleNames <- ModuleExprScore <- function(obj, ...) obj
 GetPowerTable <- function(...) data.frame(Power = 6, SFT.R.sq = 0.9)
-GetModules <- function(...) data.frame(module = factor(c("B-M1", "B-M1", "grey")))
+GetModules <- function(...) data.frame(module = factor(c(rep(expected_mods, each = 2), "grey")))
 GetHubGenes <- function(...) data.frame(gene = "g1")
-Embeddings <- function(...) cbind(1:2, 1:2)
-# Feed the real route small landscape and portrait PNGs instead of full plots.
-png <- function(filename, ...) {
-  portrait <- endsWith(filename, "_modules_kME.png")
-  grDevices::png(filename, width = if (portrait) 40 else 80, height = if (portrait) 80 else 40)
+Embeddings <- function(...) cbind(1:2, c(0, 2)) # Portrait UMAP for a single module.
+# Retain each chart's production aspect ratio on a smaller test device.
+png <- function(filename, width, height, ...) {
+  grDevices::png(filename, width = width / 10, height = height / 10)
   grid::grid.rect()
 }
 PlotDendrogram <- ggsave <- function(...) invisible(NULL)
@@ -43,20 +42,25 @@ ModuleEigengenes <- function(obj, group.by.vars = NULL) {
 }
 GetMEs <- function(obj, harmonized) {
   stopifnot(!harmonized || multi)
-  data.frame(blue = if (harmonized) 2:3 else 1:2, grey = 0)
+  mes <- data.frame(blue = if (harmonized) 2:3 else 1:2, grey = 0)
+  if (n_modules > 1L) mes$red <- -mes$blue
+  mes
 }
 ModuleConnectivity <- function(obj, harmonized = TRUE, ...) {
   stopifnot(identical(harmonized, multi))
   obj
 }
-ModuleCorrelogram <- function(...) stop("No correlation for a single module")
+ModuleCorrelogram <- function(obj, features, ...) {
+  stopifnot(n_modules > 1L, identical(features, if (multi) "hMEs" else "MEs"))
+}
 wgcna_feature_plots <- function(obj, mods, me_features) {
-  stopifnot(identical(mods, "B-M1"))
+  stopifnot(identical(mods, expected_mods))
   stopifnot(identical(me_features, if (multi) "hMEs" else "MEs"))
-  list(0)
+  rep(list(0), length(mods))
 }
 DotPlot <- function(obj, features, ...) {
-  stopifnot(identical(features, "blue"), identical(obj@meta.data$blue, if (multi) 2:3 else 1:2))
+  stopifnot(identical(features, c("blue", "red")[seq_len(n_modules)]),
+            identical(obj@meta.data$blue, if (multi) 2:3 else 1:2))
   0
 }
 
@@ -74,7 +78,8 @@ pdf_ratio <- function(path) {
   (bounds[3] - bounds[1]) / (bounds[4] - bounds[2])
 }
 wd <- getwd()
-for (multi in c(FALSE, TRUE)) {
+for (multi in c(FALSE, TRUE)) for (n_modules in 1:2) {
+  expected_mods <- paste0("B-M", seq_len(n_modules))
   project <- tempfile("wgcna-")
   dir.create(project)
   samples <- factor(c("A", if (multi) "B" else "A"), levels = c("A", "B"))
@@ -88,20 +93,25 @@ for (multi in c(FALSE, TRUE)) {
   result <- run(c("missing", "B cells"), if (multi) "pdf" else "png")
   saved <- jsonlite::read_json(result_file)
   paths <- unlist(result$data_paths)
-  stopifnot(identical(getwd(), wd), saved$stats[["B cells"]]$n_modules == 1,
+  stopifnot(identical(getwd(), wd), saved$stats[["B cells"]]$n_modules == n_modules,
             saved$failures$missing == "no matching cells",
             all(file.exists(paths)), any(endsWith(paths, "_modules_MEs.rds")),
             any(endsWith(paths, "_modules_hMEs.rds")) == multi)
   if (multi) {
     pdfs <- unlist(saved$plot_paths)
-    stopifnot(length(pdfs) > 0L, all(endsWith(pdfs, ".pdf")), all(file.exists(pdfs)))
-    for (suffix in c("_modules_kME", "_modules_hMEs")) {
+    suffixes <- c("_SoftPower", "_Dendrogram", "_modules_kME", "_modules_hMEs",
+                  "_modules_hMEs_DotPlot", if (n_modules > 1L) "_modules_cor")
+    stopifnot(length(pdfs) == length(suffixes), all(endsWith(pdfs, ".pdf")), all(file.exists(pdfs)))
+    for (suffix in suffixes) {
       original <- file.path(saved$outdir, "B_cells", paste0("B cells", suffix, ".png"))
       img <- png::readPNG(original, native = TRUE)
       page <- pdfs[endsWith(pdfs, paste0(suffix, ".pdf"))]
-      stopifnot(length(page) == 1L, abs(pdf_ratio(page) - ncol(img) / nrow(img)) < 0.005)
+      stopifnot(length(page) == 1L)
+      if (abs(pdf_ratio(page) - ncol(img) / nrow(img)) >= 0.005) {
+        stop("PNG/PDF aspect ratio mismatch: ", suffix)
+      }
     }
-    cat("WGCNA landscape and portrait PNG/PDF ratios passed\n")
+    cat("WGCNA PNG/PDF ratios passed for", n_modules, "module(s):", suffixes, "\n")
   }
   unlink(project, recursive = TRUE)
 }
