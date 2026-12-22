@@ -5,7 +5,7 @@ summary_code <- as.list(parse("r-engine/R/data_summary.R"))
 for (expr in c(plumber, summary_code)) {
   if (is.call(expr) && identical(expr[[1]], as.name("<-")) &&
       as.character(expr[[2]])[1] %in% c("make_output_name", "write_json_atomic",
-        "find_matching_columns", "select_soft_power_threshold", "RunWGCNA")) eval(expr)
+        "find_matching_columns", "select_soft_power_threshold", "wgcna_modules", "RunWGCNA")) eval(expr)
 }
 routes <- Filter(function(x) is.call(x) && identical(x[[1]], as.name("function")) &&
                    any(grepl("RunWGCNA(", deparse(x), fixed = TRUE)), plumber)
@@ -20,9 +20,15 @@ SetupForWGCNA <- function(obj, wgcna_name, ...) {
   obj
 }
 MetacellsByGroups <- NormalizeMetacells <- SetDatExpr <- TestSoftPowers <-
-  ConstructNetwork <- ScaleData <- ResetModuleNames <- ModuleExprScore <- function(obj, ...) obj
+  ConstructNetwork <- ScaleData <- ResetModuleNames <- function(obj, ...) obj
+score_wgcna_modules <- function(obj, modules, mods, ...) {
+  stopifnot(identical(mods, expected))
+  obj
+}
 GetPowerTable <- function(...) data.frame(Power = 6, SFT.R.sq = 0.9)
-GetModules <- GetHubGenes <- function(...) data.frame(gene = "g1")
+GetHubGenes <- function(...) data.frame(gene = "g1")
+GetModules <- function(...) data.frame(module = factor(c(expected, "grey"),
+                                                       levels = c(expected, "grey", "unused")))
 png <- dev.off <- PlotDendrogram <- ggsave <- function(...) invisible(NULL)
 PlotSoftPowers <- PlotKMEs <- wrap_plots <- function(...) NULL
 coord_flip <- RotatedAxis <- scale_color_gradient2 <- function(...) 0
@@ -34,25 +40,34 @@ ModuleEigengenes <- function(obj, group.by.vars = NULL) {
 }
 GetMEs <- function(obj, harmonized) {
   stopifnot(!harmonized || multi)
-  data.frame(blue = if (harmonized) 2:3 else 1:2, grey = 0)
+  x <- data.frame(blue = if (harmonized) 2:3 else 1:2, grey = 0)
+  if ("red" %in% expected) x$red <- 3:4
+  x
 }
 ModuleConnectivity <- function(obj, harmonized = TRUE, ...) {
   stopifnot(identical(harmonized, multi))
   obj
 }
-ModuleFeaturePlot <- ModuleCorrelogram <- function(obj, features = "hMEs", ...) {
+ModuleCorrelogram <- function(obj, features = "hMEs", ...) {
+  stopifnot(length(expected) > 1L, identical(features, if (multi) "hMEs" else "MEs"))
+  heatmaps <<- heatmaps + 1L
+}
+ModuleFeaturePlot <- function(obj, features = "hMEs", module_names, ...) {
+  stopifnot(identical(module_names, expected))
   stopifnot(identical(features, if (multi) "hMEs" else "MEs"))
   list()
 }
 DotPlot <- function(obj, features, ...) {
-  stopifnot(identical(features, "blue"), identical(obj@meta.data$blue, if (multi) 2:3 else 1:2))
+  stopifnot(identical(features, expected), identical(obj@meta.data$blue, if (multi) 2:3 else 1:2))
   0
 }
 
 run <- function(types) route(list(postBody = jsonlite::toJSON(
   list(project_path = project, params = list(interest_types = types)), auto_unbox = TRUE)))
 wd <- getwd()
-for (multi in c(FALSE, TRUE)) {
+# Sample count controls Harmony, independently of the module count.
+for (multi in c(FALSE, TRUE)) for (expected in list("blue", c("blue", "red"))) {
+  heatmaps <- 0L
   project <- tempfile("wgcna-")
   dir.create(project)
   samples <- factor(c("A", if (multi) "B" else "A"), levels = c("A", "B"))
@@ -63,13 +78,23 @@ for (multi in c(FALSE, TRUE)) {
   stopifnot(grepl("[missing] no matching cells", err, fixed = TRUE),
             grepl("[absent] no matching cells", err, fixed = TRUE),
             !file.exists(result_file), identical(getwd(), wd))
-  result <- run(c("missing", "B cells"))
+  result <- run(c("missing", "B cells", "B cells"))
   saved <- jsonlite::read_json(result_file)
   paths <- unlist(result$data_paths)
-  stopifnot(identical(getwd(), wd), saved$stats[["B cells"]]$n_modules == 1,
+  stopifnot(identical(getwd(), wd), saved$status == "partial",
+            saved$stats[["B cells"]]$n_modules == length(expected),
+            identical(saved$stats[["B cells"]]$harmonized, multi),
+            heatmaps == as.integer(length(expected) > 1L),
             saved$failures$missing == "no matching cells",
             all(file.exists(paths)), any(endsWith(paths, "_modules_MEs.rds")),
             any(endsWith(paths, "_modules_hMEs.rds")) == multi)
+  stopifnot(run("B cells")$status == "success")
+  if (!multi) {
+    obj@meta.data$Sample <- c("A", "   ")
+    saveRDS(obj, file.path(project, "seurat_annotated.rds"))
+    err <- tryCatch(run("B cells"), error = conditionMessage)
+    stopifnot(grepl("Sample 列包含缺失或空白样本名", err, fixed = TRUE))
+  }
   unlink(project, recursive = TRUE)
 }
 cat("WGCNA single/multiple samples and failure reporting passed\n")

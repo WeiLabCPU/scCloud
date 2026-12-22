@@ -62,6 +62,12 @@ LABEL org.opencontainers.image.source="https://github.com/WeiLabCPU/scCloud"
 
 不要在 main 上手改 `version.txt` 与 release-please 抢跑。未合 Release PR 就不算发过版。
 
+## WGCNA 结果验收
+
+使用 [WGCNA 流程测试](../tests/r/test_wgcna.R) 覆盖样本数和模块数的四种组合，并运行 [评分测试](../tests/r/test_wgcna_scores.R) 核对 Seurat 和 UCell 结果。有效模块按实际分配的模块名去重，排除缺失值、空名和 `grey`。只有一个模块时仍按所选方法评分并导出，仅跳过模块间相关性热图。没有有效模块时，该细胞类型分析失败。单样本时，跳过 Harmony 批次校正，使用并导出 MEs，不生成 hMEs 文件。
+
+批量任务至少有一种细胞类型成功时保留可用结果。部分成功时，结果 JSON 的 `status` 为 `partial`，`failures` 按细胞类型给出原因，前端在结果页显示提示。任务执行状态仍为已完成，便于查看和下载结果。全部失败时，R 接口报错，任务标记为失败。
+
 ## R 引擎镜像
 
 默认 [`r-engine/Dockerfile`](../r-engine/Dockerfile) 采用**基于不可变 digest 底座的分层构建**，无需宿主机 `r-library/`，支持本地与 GitHub Actions（`r-engine-ci.yml`、`docker-publish.yml`）直接构建和发布：

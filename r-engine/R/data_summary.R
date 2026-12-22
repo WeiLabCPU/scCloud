@@ -1034,6 +1034,43 @@ select_soft_power_threshold <- function(power_table, sft_threshold = 0.8) {
   return(selected)
 }
 
+# Count assigned modules, not unused factor levels or unassigned genes.
+wgcna_modules <- function(modules) {
+  mods <- setdiff(as.character(modules$module), c(NA_character_, "", "grey"))
+  if (!length(mods)) stop("未识别到有效共表达模块，请检查数据或调整分析参数")
+  mods
+}
+
+score_wgcna_modules <- function(obj, modules, mods, n_genes, method) {
+  if (length(mods) > 1L) {
+    return(hdWGCNA::ModuleExprScore(obj, n_genes = n_genes, method = method))
+  }
+
+  # hdWGCNA 0.3.3 drops a one-column score frame twice. Keep its kME
+  # ranking (including ties), scoring engines and SetModuleScores contract.
+  members <- modules[modules$module %in% mods, , drop = FALSE]
+  kme <- paste0("kME_", mods)
+  genes <- dplyr::slice_max(members, order_by = .data[[kme]], n = n_genes,
+                            with_ties = TRUE, na_rm = TRUE)$gene_name
+  if (!length(genes)) stop("模块没有可用于评分的基因")
+  features <- setNames(list(as.character(genes)), mods)
+  # Avoid overwriting an existing Feature1 or <module>_UCell in input metadata.
+  score_name <- "scCloudWGCNAScore"
+  while (any(endsWith(colnames(obj[[]]), score_name)) ||
+         paste0(score_name, "1") %in% colnames(obj[[]])) {
+    score_name <- paste0(score_name, "X")
+  }
+  scored <- switch(method,
+    Seurat = Seurat::AddModuleScore(obj, features = features, name = score_name),
+    UCell = UCell::AddModuleScore_UCell(obj, features = features, name = score_name),
+    stop("不支持的模块评分方法"))
+  added <- setdiff(colnames(scored[[]]), colnames(obj[[]]))
+  if (length(added) != 1L) stop("未生成唯一的模块评分列，请检查已有评分列名")
+  scores <- scored[[]][, added, drop = FALSE]
+  colnames(scores) <- mods
+  hdWGCNA::SetModuleScores(obj, scores)
+}
+
 RunWGCNA <- function(seurat_obj, outdir, minFraction = 0.05, interestType,
                     sft_threshold = 0.8, ModuleScore = "Seurat", k = 25,
                     max_shared = 10, min_cells = 100, n_hubs = 10,
@@ -1091,7 +1128,7 @@ RunWGCNA <- function(seurat_obj, outdir, minFraction = 0.05, interestType,
       width = 900, height = 600, res = 100)
   PlotDendrogram(seurat_obj, main = paste0(interestType, " Dendrogram"))
   dev.off()
-  Result$modules <- seurat_obj@misc[[interestType]]$wgcna_modules
+  wgcna_modules(GetModules(seurat_obj))  # Fail before eigengenes if all genes are grey.
 
   send_msg(65, "计算模块特征基因...")
   seurat_obj <- ScaleData(seurat_obj, features = VariableFeatures(seurat_obj))
@@ -1099,57 +1136,58 @@ RunWGCNA <- function(seurat_obj, outdir, minFraction = 0.05, interestType,
   samples <- seurat_obj@meta.data$Sample
   if (anyNA(samples) || any(!nzchar(trimws(samples)))) stop("Sample 列包含缺失或空白样本名")
   use_harmony <- length(unique(samples)) > 1L
+  Result$harmonized <- use_harmony
   me_features <- if (use_harmony) "hMEs" else "MEs"
   seurat_obj <- ModuleEigengenes(seurat_obj, group.by.vars = if (use_harmony) "Sample" else NULL)
-  MEs <- GetMEs(seurat_obj, harmonized = FALSE)
-  Result$MEs <- MEs
-  if (use_harmony) Result$hMEs <- GetMEs(seurat_obj, harmonized = TRUE)
-  active_MEs <- if (use_harmony) Result$hMEs else MEs
 
   send_msg(75, "计算模块连通性...")
   seurat_obj <- ModuleConnectivity(seurat_obj, group.by = "CellType",
                                      group_name = interestType, harmonized = use_harmony)
   seurat_obj <- ResetModuleNames(seurat_obj, new_name = paste0(interestType, "-M"))
-  p <- PlotKMEs(seurat_obj, ncol = 4)
+  # Read eigengenes after renaming so score, CSV and RDS columns agree.
+  modules <- GetModules(seurat_obj)
+  mods <- wgcna_modules(modules)
+  Result$n_modules <- length(mods)
+  Result$modules <- modules
+  MEs <- GetMEs(seurat_obj, harmonized = FALSE)
+  Result$MEs <- MEs
+  if (use_harmony) Result$hMEs <- GetMEs(seurat_obj, harmonized = TRUE)
+  active_MEs <- if (use_harmony) Result$hMEs else MEs
+
+  p <- PlotKMEs(seurat_obj, ncol = min(4L, length(mods)))
   png(file.path(outdir, paste0(interestType, "_modules_kME.png")),
       width = 1500, height = 800, res = 100)
   print(p)
   dev.off()
-  modules <- GetModules(seurat_obj)
   Result$module_assignment <- modules
   hub_df <- GetHubGenes(seurat_obj, n_hubs = n_hubs)
   Result$hub_genes <- hub_df
 
   send_msg(85, "模块评分...")
-  seurat_obj <- ModuleExprScore(seurat_obj, n_genes = n_genes_score,
-                                   method = ModuleScore)
+  seurat_obj <- score_wgcna_modules(seurat_obj, modules, mods, n_genes_score, ModuleScore)
   Result$seurat_obj_scored <- seurat_obj
 
   send_msg(90, "生成可视化...")
-  # Preserve the legacy plot keys consumed by the result viewer for both modes.
-  plot_list <- ModuleFeaturePlot(seurat_obj, features = me_features, order = TRUE)
+  plot_list <- ModuleFeaturePlot(seurat_obj, module_names = mods, features = me_features, order_points = TRUE)
   if(length(plot_list) > 0) {
-    png(file.path(outdir, paste0(interestType, "_modules_hMEs.png")),
+    png(file.path(outdir, paste0(interestType, "_modules_", me_features, ".png")),
         width = 1200, height = 800, res = 100)
-    print(wrap_plots(plot_list, ncol = 4))
+    print(wrap_plots(plot_list, ncol = min(4L, length(plot_list))))
     dev.off()
   }
-  png(file.path(outdir, paste0(interestType, "_modules_cor.png")),
-      width = 1200, height = 1200, res = 100)
-  ModuleCorrelogram(seurat_obj, features = me_features)
-  dev.off()
-
-  mods <- colnames(active_MEs)
-  mods <- mods[mods != "grey"]
-  seurat_obj@meta.data <- cbind(seurat_obj@meta.data, active_MEs)
-  if(length(mods) > 0) {
-    p1 <- DotPlot(seurat_obj, features = mods, group.by = "CellType")
-    p1 <- p1 + coord_flip() + RotatedAxis() +
-           scale_color_gradient2(high = "red", mid = "grey95", low = "blue")
-    ggsave(file.path(outdir, paste0(interestType, "_modules_hMEs_DotPlot.png")),
-           plot = p1, width = 9, height = max(6, length(mods) * 0.3),
-           units = "in", dpi = 300)
+  if (length(mods) >= 2L) {
+    png(file.path(outdir, paste0(interestType, "_modules_cor.png")),
+        width = 1200, height = 1200, res = 100)
+    tryCatch(ModuleCorrelogram(seurat_obj, features = me_features), finally = dev.off())
   }
+
+  seurat_obj@meta.data <- cbind(seurat_obj@meta.data, active_MEs)
+  p1 <- DotPlot(seurat_obj, features = mods, group.by = "CellType")
+  p1 <- p1 + coord_flip() + RotatedAxis() +
+         scale_color_gradient2(high = "red", mid = "grey95", low = "blue")
+  ggsave(file.path(outdir, paste0(interestType, "_modules_", me_features, "_DotPlot.png")),
+         plot = p1, width = 9, height = max(6, length(mods) * 0.3),
+         units = "in", dpi = 300)
 
   send_msg(95, "保存结果...")
   if (use_harmony) {
