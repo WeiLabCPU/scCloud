@@ -1036,7 +1036,8 @@ select_soft_power_threshold <- function(power_table, sft_threshold = 0.8) {
 
 # Count assigned modules, not unused factor levels or unassigned genes.
 wgcna_modules <- function(modules) {
-  mods <- setdiff(as.character(modules$module), c(NA_character_, "", "grey"))
+  names_by_gene <- as.character(modules$module)
+  mods <- unique(names_by_gene[!is.na(names_by_gene) & nzchar(names_by_gene) & names_by_gene != "grey"])
   if (!length(mods)) stop("未识别到有效共表达模块，请检查数据或调整分析参数")
   mods
 }

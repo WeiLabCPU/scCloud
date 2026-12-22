@@ -27,8 +27,12 @@ score_wgcna_modules <- function(obj, modules, mods, ...) {
 }
 GetPowerTable <- function(...) data.frame(Power = 6, SFT.R.sq = 0.9)
 GetHubGenes <- function(...) data.frame(gene = "g1")
-GetModules <- function(...) data.frame(module = factor(c(expected, "grey"),
-                                                       levels = c(expected, "grey", "unused")))
+# Real assignment tables have one row per gene, including repeated module names.
+GetModules <- function(...) {
+  assigned <- c(rep(expected, each = 3L), "grey", NA_character_, "")
+  data.frame(gene_name = paste0("g", seq_along(assigned)),
+             module = factor(assigned, levels = c(rev(expected), "grey", "", "unused")))
+}
 png <- dev.off <- PlotDendrogram <- ggsave <- function(...) invisible(NULL)
 PlotSoftPowers <- PlotKMEs <- wrap_plots <- function(...) NULL
 coord_flip <- RotatedAxis <- scale_color_gradient2 <- function(...) 0
