@@ -1051,6 +1051,16 @@ wgcna_panel_size <- function(umap, n) {
   round(pmax(0.4, span / max(span)) * longest + c(110, 90))
 }
 
+wgcna_feature_plots <- function(seurat_obj, mods, me_features) {
+  # Use hdWGCNA's full argument name; "order" relies on R partial matching.
+  plots <- hdWGCNA::ModuleFeaturePlot(seurat_obj, module_names = mods,
+                                      features = me_features, order_points = TRUE)
+  # hdWGCNA returns a ggplot for one module and a list for multiple modules.
+  if (inherits(plots, "ggplot")) plots <- list(plots)
+  if (length(plots) != length(mods)) stop("模块特征图数量与有效模块数不一致")
+  plots
+}
+
 save_wgcna_module_plots <- function(seurat_obj, outdir, interestType, mods, me_features, dot_features) {
   n <- length(mods)
   grid <- wgcna_plot_grid(n)
@@ -1079,12 +1089,7 @@ save_wgcna_module_plots <- function(seurat_obj, outdir, interestType, mods, me_f
   draw_png("kME", 1000 * grid$cols, if (n == 1L) 950 else 740 * grid$rows,
            print(PlotKMEs(kme_obj, ncol = grid$cols, text_size = if (n == 1L) 4 else 3.5)))
 
-  plots <- ModuleFeaturePlot(seurat_obj, module_names = mods, features = me_features,
-                             order_points = TRUE)
-  # hdWGCNA returns a ggplot for one module and a list for multiple modules.
-  # length(ggplot) counts internal fields, not panels.
-  if (inherits(plots, "ggplot")) plots <- list(plots)
-  if (length(plots) != n) stop("模块特征图数量与有效模块数不一致")
+  plots <- wgcna_feature_plots(seurat_obj, mods, me_features)
   panel <- wgcna_panel_size(Embeddings(seurat_obj, "umap"), n)
   # Preserve the legacy plot keys consumed by the result viewer for both modes.
   draw_png("hMEs", panel[1] * grid$cols, panel[2] * grid$rows,

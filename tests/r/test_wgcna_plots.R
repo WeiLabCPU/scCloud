@@ -1,9 +1,38 @@
-# Render real ggplot/patchwork panels without needing a Seurat dataset.
-suppressPackageStartupMessages({ library(ggplot2); library(patchwork) })
+# Exercise the production hdWGCNA call with a tiny, precomputed UMAP.
+suppressPackageStartupMessages({ library(ggplot2); library(patchwork); library(hdWGCNA) })
 for (expr in as.list(parse("r-engine/R/data_summary.R"))) {
   if (is.call(expr) && identical(expr[[1]], as.name("<-")) &&
-      as.character(expr[[2]])[1] %in% c("wgcna_plot_grid", "wgcna_panel_size", "save_wgcna_module_plots")) eval(expr)
+      as.character(expr[[2]])[1] %in% c("wgcna_plot_grid", "wgcna_panel_size",
+        "wgcna_feature_plots", "save_wgcna_module_plots")) eval(expr)
 }
+cells <- paste0("cell", 1:4)
+genes <- paste0("g", 1:3)
+seu <- SeuratObject::CreateSeuratObject(matrix(1L, 3, 4, dimnames = list(genes, cells)))
+umap <- cbind(UMAP_1 = 1:4, UMAP_2 = c(2, 1, 4, 3))
+rownames(umap) <- cells
+seu[["umap"]] <- SeuratObject::CreateDimReducObject(embeddings = umap, key = "UMAP_", assay = "RNA")
+seu@misc$active_wgcna <- "test"
+seu@misc$test <- list()
+seu <- SetModules(seu, data.frame(gene_name = genes, module = factor(c("M1", "M2", "M3")),
+                                  color = c("red", "blue", "green")))
+mes <- data.frame(M1 = c(2, -2, 1, -1), M2 = c(-1, 1, -2, 2), M3 = 1:4, row.names = cells)
+seu <- SetMEs(seu, mes, harmonized = FALSE)
+seu <- SetMEs(seu, -mes, harmonized = TRUE)
+for (mode in c("MEs", "hMEs")) {
+  requested <- if (mode == "MEs") "M2" else c("M2", "M1")
+  plots <- wgcna_feature_plots(seu, requested, mode)
+  stopifnot(length(plots) == length(requested))
+  for (i in seq_along(requested)) {
+    mod <- requested[i]
+    values <- if (mode == "MEs") mes[[mod]] else -mes[[mod]]
+    # The x coordinates identify the original cells after low-to-high sorting.
+    x <- ggplot_build(plots[[i]])$data[[1]]$x
+    stopifnot(identical(plots[[i]]$labels$title, mod), identical(as.numeric(x), as.numeric(order(values))))
+  }
+}
+cat("hdWGCNA", as.character(packageVersion("hdWGCNA")), "module selection and point ordering passed\n")
+
+# Use opaque panels for deterministic image area checks, including large grids.
 for (n in 1:10) {
   grid <- wgcna_plot_grid(n)
   stopifnot(grid$cols == c(1, 2, 3, 2, 3, 3, 4, 4, 4, 4)[n],
@@ -24,9 +53,7 @@ Embeddings <- function(obj, reduction) {
   stopifnot(reduction == "umap")
   cbind(c(-1, 1), c(-1, 1))
 }
-ModuleFeaturePlot <- function(obj, module_names, ...) {
-  if (length(module_names) == 1) panel else rep(list(panel), length(module_names))
-}
+wgcna_feature_plots <- function(obj, mods, me_features) rep(list(panel), length(mods))
 GetModules <- function(obj) data.frame(module = factor(mods))
 PlotKMEs <- function(obj, ncol, ...) {
   stopifnot(ncol == if (n == 1) 1 else 3)
