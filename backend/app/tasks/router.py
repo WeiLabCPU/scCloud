@@ -326,8 +326,14 @@ async def submit_task(
     # 权威预约在 call_r_engine 执行时做; 这里只为提交即时反馈弹窗。
     from app.utils import admission
     from app.config import get_settings as _get_settings
+    try:
+        _inputs = admission.input_paths_from_params(req.params) if req.step == "qc" else None
+        if _inputs is not None:
+            admission.validate_input_paths(project.storage_path, _inputs)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     if current_user.role != "admin":
-        _ok, _code, _msg = await admission.precheck(req.step, project.storage_path, _get_settings())
+        _ok, _code, _msg = await admission.precheck(req.step, project.storage_path, _get_settings(), input_paths=_inputs)
         if not _ok:
             raise HTTPException(status_code=_code, detail=_msg)
 

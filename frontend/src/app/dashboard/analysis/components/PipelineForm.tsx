@@ -124,7 +124,23 @@ export default function PipelineForm({ projectId, projectSpecies, token, onSubmi
 
   const { sampleRows, singleSampleNames } = buildUploadSamplePlan(uploadedFiles);
 
+  const submitController = useRef<AbortController | null>(null);
+  const resetSubmission = () => {
+    submitController.current?.abort();
+    submitController.current = null;
+    setError(null);
+    setLoading(false);
+  };
+  useEffect(() => {
+    resetSubmission();
+    return () => {
+      submitController.current?.abort();
+      submitController.current = null;
+    };
+  }, [projectId, uploadedFiles]);
+
   const updateUploadedFiles = (next: UploadedFile[]) => {
+    resetSubmission();
     const nextRows = buildUploadSamplePlan(next).sampleRows;
     onSampleGroupsChange(remapUploadSampleGroups(sampleRows, nextRows, sampleGroups));
     onUploadedFilesChange(next);
@@ -199,6 +215,9 @@ export default function PipelineForm({ projectId, projectSpecies, token, onSubmi
       return;
     }
 
+    submitController.current?.abort();
+    const controller = new AbortController();
+    submitController.current = controller;
     setLoading(true);
     setError(null);
     setShowHistory(false);
@@ -225,14 +244,21 @@ export default function PipelineForm({ projectId, projectSpecies, token, onSubmi
         data.params.annotate.markers_table = annoFile.data;
       }
 
-      const response = await createPipeline(token, data);
+      const response = await createPipeline(token, data, controller.signal);
+      if (controller.signal.aborted || submitController.current !== controller) return;
       if (!response || !response.pipeline_id) {
         throw new Error("Server returned invalid response");
       }
       onSubmit(response.pipeline_id);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to create pipeline");
-      setLoading(false);
+      if (!controller.signal.aborted && submitController.current === controller) {
+        setError(err instanceof Error ? err.message : "Failed to create pipeline");
+      }
+    } finally {
+      if (submitController.current === controller) {
+        submitController.current = null;
+        setLoading(false);
+      }
     }
   };
 

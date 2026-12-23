@@ -243,7 +243,8 @@ async def _run_via_queue(
     from app.db.models import User as _U
     _adm = db.query(_U).filter(_U.id == task.user_id).first()
     _is_admin = _adm and _adm.role == "admin"
-    weight = admission.estimate_weight_gb(endpoint, payload.get("project_path"))
+    inputs = admission.input_paths_from_params(payload.get("params", {})) if endpoint == "qc" else None
+    weight = admission.estimate_weight_gb(endpoint, payload.get("project_path"), input_paths=inputs)
     if not _is_admin and weight > settings.worker_mem_cap_gb:
         raise Exception(
             f"数据过大：{endpoint} 预计需 ~{weight:.0f}GB, 超过单任务内存上限 "

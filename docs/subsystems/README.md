@@ -39,6 +39,7 @@
 - **真值源码**：
   - 编排与 WS：[`backend/app/tasks/router.py`](../../backend/app/tasks/router.py)、[`backend/app/pipeline/executor.py`](../../backend/app/pipeline/executor.py)、[`backend/app/ws/router.py`](../../backend/app/ws/router.py)
   - R 桥接、准入与进度同步：[`backend/app/utils/r_bridge.py`](../../backend/app/utils/r_bridge.py)、[`backend/app/utils/admission.py`](../../backend/app/utils/admission.py)、[`backend/app/utils/progress_syncer.py`](../../backend/app/utils/progress_syncer.py)
+- 全流程预检和 QC 入队按本次选择的输入文件估算，忽略历史结果及未选择的上传文件。解析计数按文件大小和修改时间校验版本，换文件即重新判定；未更换输入的后续步骤继续使用已完成 QC 的统计。
 - **关键约束**：秒级只读重绘必须归入 `QUICK_STEPS`（走 `r_engine_quick_url`）；重任务队列长等待后更新 DB 须新建短寿命 Session（`_finalize_task(..., skip_if_cancelled=True)`），防止覆盖用户主动 `cancelled` 状态。
 
 ### 子系统 E：R 单细胞计算引擎与可中止 Worker

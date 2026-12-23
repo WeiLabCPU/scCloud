@@ -121,24 +121,29 @@ async def create_pipeline(
         from app.db.models import Project as _Project
         from app.utils import admission
         from app.config import get_settings as _get_settings
-        _proj = db.query(_Project).filter(_Project.id == project_id).first()
+        _proj = db.query(_Project).filter(_Project.id == project_id, _Project.user_id == user.id).first()
+        if not _proj:
+            raise HTTPException(status_code=404, detail="项目不存在")
+        try:
+            _inputs = None if data.get("skip_phase1") else admission.input_paths_from_params(params.get("qc", {}))
+            if _inputs is not None:
+                admission.validate_input_paths(_proj.storage_path, _inputs)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         if _proj and _proj.storage_path:
             _settings = _get_settings()
             _enabled = set(params.get("enabled_steps", [])) | {"qc", "normalize", "reduce", "cluster", "annotate"}
             # 前端按各样本细胞数求和传入(全流程首次提交无结果 json 可读)。
             # 注意: total_cells 来自客户端、不可信; 这条 400 仅为提示性早拒, 真正的硬约束是
-            # 503 动态预算 + worker 容器 64g cgroup(估小了顶多任务自己 OOM 失败, 不伤系统)。
+            # 503 动态预算 + worker 容器 cgroup(估小了顶多任务自己 OOM 失败, 不伤系统)。
             _total_cells = data.get("total_cells")
             for _st in _enabled:
-                _w = admission.estimate_weight_gb(_st, _proj.storage_path, n_cells=_total_cells)
+                _w = admission.estimate_weight_gb(_st, _proj.storage_path, n_cells=_total_cells, input_paths=_inputs)
                 if _w > _settings.worker_mem_cap_gb:
                     raise HTTPException(
                         status_code=400,
                         detail=(f"数据过大：全流程 {_st} 步骤预计需 ~{_w:.0f}GB, 超过单任务内存上限 "
                                 f"{_settings.worker_mem_cap_gb}GB。请拆分数据或联系管理员调大上限。"))
-
-        # 检查项目权限（简化版本，实际应该更复杂）
-        # 这里假设 user_id 等于当前 token 的 user_id
 
         # 配额检查（仅 super/admin）
         if user.total_quota and user.used_quota >= user.total_quota:

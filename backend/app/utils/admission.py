@@ -26,6 +26,7 @@ import glob
 import json
 import logging
 import os
+import tempfile
 
 logger = logging.getLogger(__name__)
 
@@ -127,18 +128,69 @@ _WC = {
 _WC_DEFAULT = 0.5
 
 
-def _input_mb(project_path: str) -> float:
-    """用上传的原始数据大小(MB)作为数据规模(细胞数)的代理。退化用项目目录里最大 rds。"""
+_INPUT_EXTENSIONS = {".rds", ".h5ad", ".h5seurat", ".h5", ".rdata", ".loom", ".csv", ".tsv", ".txt"}
+
+
+def input_paths_from_params(params: dict) -> list[str] | None:
+    """None 表示沿用已完成步骤，显式文件选择则只评估本次输入。"""
+    paths = params.get("rds_file_paths")
+    if paths is not None:
+        if not isinstance(paths, list) or not paths:
+            raise ValueError("请选择有效的数据文件")
+        return paths
+    path = params.get("rds_file_path")
+    return [path] if path is not None else None
+
+
+def validate_input_paths(project_path: str, paths: list[str]) -> None:
+    from app.utils.storage_paths import is_path_within
+    if not paths or any(not isinstance(p, str) or not p or
+                        not is_path_within(p, project_path) or not os.path.isfile(p) or
+                        os.path.splitext(p)[1].lower() not in _INPUT_EXTENSIONS for p in paths):
+        raise ValueError("所选数据文件不存在或不属于当前项目，请重新选择")
+
+
+def _input_files(project_path: str) -> list[str]:
+    return [p for p in glob.glob(os.path.join(project_path, "_uploaded", "*"))
+            if os.path.isfile(p) and os.path.splitext(p)[1].lower() in _INPUT_EXTENSIONS]
+
+
+def _input_mb(project_path: str, input_paths: list[str] | None = None) -> float:
+    """显式输入按本次文件求和，旧任务保持项目目录回退。"""
+    if input_paths is not None:
+        return sum(os.path.getsize(p) for p in input_paths) / 1e6
     try:
-        up = glob.glob(os.path.join(project_path, "_uploaded", "*"))
-        cands = [f for f in up if os.path.isfile(f)]
-        if not cands:
-            cands = glob.glob(os.path.join(project_path, "*.rds"))
-        if not cands:
-            return 50.0
-        return max(os.path.getsize(f) for f in cands) / 1e6
-    except Exception:
+        cands = _input_files(project_path) or glob.glob(os.path.join(project_path, "*.rds"))
+        return max(os.path.getsize(f) for f in cands) / 1e6 if cands else 50.0
+    except OSError:
         return 50.0
+
+
+def _input_signature(path: str) -> dict:
+    st = os.stat(path)
+    return {"size": st.st_size, "mtime_ns": st.st_mtime_ns}
+
+
+def cache_input_cell_count(path: str, n_cells: int, signature: dict | None = None) -> None:
+    """解析成功的计数绑定到具体文件版本，缓存写入失败不影响解析结果。"""
+    temporary = None
+    try:
+        current = _input_signature(path)
+        if n_cells <= 0 or (signature is not None and signature != current):
+            return
+        with tempfile.NamedTemporaryFile(mode="w", prefix=".scc-count-", suffix=".json",
+                                         dir=os.path.dirname(path), delete=False) as f:
+            temporary = f.name
+            json.dump({**current, "n_obs": n_cells}, f)
+        os.replace(temporary, path + ".scc_cell_count.json")
+    except OSError:
+        logger.warning("无法缓存输入文件细胞数 %s", path, exc_info=True)
+    finally:
+        if temporary and os.path.exists(temporary):
+            try:
+                os.unlink(temporary)
+            except OSError:
+                logger.warning("无法清理细胞数缓存临时文件 %s", temporary, exc_info=True)
 
 
 def _n_cells(project_path: str) -> int | None:
@@ -167,60 +219,52 @@ def _n_cells(project_path: str) -> int | None:
 
 
 
-def _n_cells_from_input(project_path: str) -> int | None:
-    """Read n_obs from uploaded h5ad as the trusted server-side cell count.
-
-    Priority:
-    1. A cached `.scc_cell_count.json` written during upload/by an engine.
-    2. Parse the h5ad directly if anndata is available (backend may not have it).
-    This makes first-run projects use the cell-count formula instead of the
-    file-size formula, avoiding huge overestimation on large but sparse h5ads.
-    """
-    up_dir = os.path.join(project_path, "_uploaded")
-    cache = os.path.join(up_dir, ".scc_cell_count.json")
-    try:
-        with open(cache) as f:
-            n = int((json.load(f) or {}).get("n_obs", 0))
-        if n > 0:
-            return n
-    except Exception:
-        pass
-
-    try:
-        import anndata
-        cands = [f for f in glob.glob(os.path.join(up_dir, "*"))
-                 if os.path.isfile(f) and f.endswith(".h5ad")]
-        if not cands:
-            return None
-        h5ad_path = max(cands, key=os.path.getsize)
-        ad = anndata.read_h5ad(h5ad_path, backed="r")
-        n = int(ad.n_obs)
+def _n_cells_from_input(project_path: str, input_paths: list[str] | None = None) -> int | None:
+    """只使用文件版本匹配的解析计数；忽略旧的项目级无来源缓存。"""
+    paths = _input_files(project_path) if input_paths is None else input_paths
+    if not paths:
+        return None
+    total = 0
+    for path in paths:
+        signature = _input_signature(path)
+        n = None
         try:
-            ad.file.close()
-        except Exception:
+            with open(path + ".scc_cell_count.json") as f:
+                data = json.load(f)
+            if isinstance(data, dict) and all(data.get(k) == v for k, v in signature.items()):
+                n = _safe_int(data.get("n_obs"))
+        except (OSError, ValueError, TypeError):
             pass
-        if n > 0:
+        if not n and path.lower().endswith(".h5ad"):
             try:
-                with open(cache, "w") as f:
-                    json.dump({"n_obs": n}, f)
+                import anndata
+                data = anndata.read_h5ad(path, backed="r")
+                try:
+                    n = int(data.n_obs)
+                finally:
+                    data.file.close()
+                cache_input_cell_count(path, n, signature)
             except Exception:
-                pass
-            return n
-    except Exception:
-        pass
-    return None
+                logger.debug("无法读取 H5AD 细胞数 %s", path, exc_info=True)
+        if not n:
+            return None
+        total += n
+    return total
+
 
 def _safe_int(v) -> int | None:
     """容错把 JSON 来的数字(可能 float/str/None)转正整数, 否则 None。"""
     try:
         return int(v) if v is not None and float(v) > 0 else None
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
 
 
-def estimate_weight_gb(step: str, project_path: str | None, n_cells: int | None = None) -> float:
+def estimate_weight_gb(step: str, project_path: str | None, n_cells: int | None = None,
+                       input_paths: list[str] | None = None) -> float:
     """估算某步骤峰值内存(GB)。
-    - 服务端从结果 json 读到的细胞数可信 → 直接用细胞公式;
+    - 显式选择了输入文件 → 忽略历史结果及其他上传文件，只读取这些文件的版本化计数;
+    - 未选择新输入时，服务端从结果 json 读到的细胞数可信 → 直接用细胞公式;
     - 全流程首次提交若能从上传 h5ad 解析出 n_obs → 也直接用细胞公式;
     - 只有客户端传入的 n_cells(不可信) → 取'细胞估算'与'文件MB估算'的较大者,
       防客户端报小绕过 400(文件MB由上传文件实测、客户端改不了);
@@ -229,15 +273,20 @@ def estimate_weight_gb(step: str, project_path: str | None, n_cells: int | None 
         per1k = _WC.get(step, _WC_DEFAULT)
         return (_WC_BASE + per1k * cells / 1000.0) * _SAFETY
 
-    server_cells = (_n_cells(project_path) or _n_cells_from_input(project_path)) if project_path else None
+    if input_paths is not None:
+        validate_input_paths(project_path, input_paths)
+        server_cells = _n_cells_from_input(project_path, input_paths)
+    else:
+        server_cells = (_n_cells(project_path) or _n_cells_from_input(project_path)) if project_path else None
     client_cells = _safe_int(n_cells)
 
     if server_cells and server_cells > 0:
-        cells = max(server_cells, client_cells or 0)
+        # 新输入的服务端解析结果是当前文件的真值，旧页面的计数不能覆盖它。
+        cells = server_cells if input_paths is not None else max(server_cells, client_cells or 0)
         return round(max(2.0, _cell_w(cells)), 1)
 
     base, slope = _W.get(step, _DEFAULT)
-    mb = _input_mb(project_path) if project_path else 50.0
+    mb = (_input_mb(project_path, input_paths) if input_paths is not None else _input_mb(project_path)) if project_path else 50.0
     w_file = (base + slope * mb) * _SAFETY
     if client_cells:
         return round(max(2.0, _cell_w(client_cells), w_file), 1)
@@ -287,11 +336,12 @@ async def current_reserved_gb(r) -> float:
         return 0.0
 
 
-async def precheck(step: str, project_path: str | None, settings) -> tuple[bool, int, str]:
+async def precheck(step: str, project_path: str | None, settings,
+                   input_paths: list[str] | None = None) -> tuple[bool, int, str]:
     """提交时建议性预检(不预约, 仅快速失败给前端弹窗)。返回 (ok, http_code, msg)。"""
     if step in ("plot_markers", "cellchat_pathway", "scenic_regulon"):  # quick 步骤不走预算
         return True, 0, ""
-    weight = estimate_weight_gb(step, project_path)
+    weight = estimate_weight_gb(step, project_path, input_paths=input_paths)
     if weight > settings.worker_mem_cap_gb:
         return False, 400, (f"数据过大：该步骤预计需 ~{weight:.0f}GB, 超过单任务内存上限 "
                             f"{settings.worker_mem_cap_gb}GB。请拆分数据或联系管理员调大上限。")

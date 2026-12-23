@@ -369,7 +369,7 @@ async def inspect_file(
     tmp_path = os.path.join(tmp_dir, f"{uuid.uuid4().hex}{ext}")
     await asyncio.to_thread(_merge_chunks, chunk_dir, tmp_path, size)
     try:
-        return await _inspect_response(tmp_path, original_filename)
+        return await _inspect_response(tmp_path, original_filename, cache_count=False)
     finally:
         if os.path.exists(tmp_path):
             os.unlink(tmp_path)
@@ -491,8 +491,10 @@ async def inspect_file_by_path(
     return await _inspect_response(file_path, filename)
 
 
-async def _inspect_response(file_path: str, filename: str) -> InspectResponse:
+async def _inspect_response(file_path: str, filename: str, cache_count: bool = True) -> InspectResponse:
+    from app.utils import admission
     try:
+        signature = admission._input_signature(file_path)
         data = await _call_r_engine_inspect(file_path, filename)
 
         def unwrap(val):
@@ -509,7 +511,7 @@ async def _inspect_response(file_path: str, filename: str) -> InspectResponse:
             for s in raw_samples
         ]
 
-        return InspectResponse(
+        result = InspectResponse(
             filename=unwrap(data["filename"]),
             # 滚动部署兜底: r-engine 未更新(响应无 n_cells/n_genes)时回退到旧字段, 避免 KeyError→500。
             # 过渡期注意: h5ad 旧 n_rows 恰=细胞数(正确), 但 RDS/Loom 旧 n_rows=基因数(仍贴反),
@@ -525,6 +527,9 @@ async def _inspect_response(file_path: str, filename: str) -> InspectResponse:
             samples=samples,
             ensembl_version=unwrap(data.get("ensembl_version", "unknown")),
         )
+        if cache_count:
+            admission.cache_input_cell_count(file_path, result.n_cells, signature)
+        return result
     except httpx.TimeoutException as exc:
         raise HTTPException(status_code=504, detail="解析超时，请稍后重试") from exc
     except Exception as exc:
