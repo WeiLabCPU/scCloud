@@ -4,6 +4,7 @@
  */
 "use client";
 
+import { formatUploadSize } from "../lib/upload-info";
 import React, { useEffect, useState } from "react";
 import { createPortal } from "react-dom";
 import { listProjectFiles, inspectFileByPath, type ProjectFile, type InspectResult } from "../lib/api";
@@ -153,7 +154,7 @@ export default function ProjectFilesModal({
                         )}
                       </td>
                       <td className="px-2 text-xs truncate max-w-[280px]" style={{ height: "32px", verticalAlign: "middle", color: "var(--clr-text)" }} title={f.filename}>{f.filename}</td>
-                      <td className="px-2 text-xs text-right whitespace-nowrap" style={{ height: "32px", verticalAlign: "middle", color: "var(--clr-text-muted)", fontFamily: "var(--font-mono)" }}>{f.size_mb} MB</td>
+                      <td className="px-2 text-xs text-right whitespace-nowrap" style={{ height: "32px", verticalAlign: "middle", color: "var(--clr-text-muted)", fontFamily: "var(--font-mono)" }}>{formatUploadSize(f.size_mb)}</td>
                     </tr>
                   );
                 })}

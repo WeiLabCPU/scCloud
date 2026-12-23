@@ -280,6 +280,42 @@ class TestBackendTmpStorage(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(Path(complete_resp.path).read_bytes(), b"hello world")
         self.assertFalse(os.path.exists(expected_chunk_dir))
 
+    async def test_invalid_upload_cannot_publish_or_overwrite_a_file(self):
+        user, project = self._create_user_and_project()
+        with self.assertRaises(HTTPException):
+            await init_upload("empty.h5ad", 0, user)
+        dest = Path(project.storage_path) / "_uploaded"
+        dest.mkdir()
+        old = dest / "12345678_sample.h5ad"
+        old.write_bytes(b"old")
+        for parts in ({0: b"ab", 2: b"cd"}, {0: b"abc"}, {0: b"ab", 1: b"c"}):
+            upload = await init_upload("sample.h5ad", 4, user)
+            for index, data in parts.items():
+                await upload_chunk(upload.upload_id, index, UploadFile(io.BytesIO(data)), user)
+            with self.assertRaises(HTTPException) as err:
+                await complete_upload(upload.upload_id, project.id, None, user)
+            self.assertEqual(err.exception.status_code, 400)
+            self.assertEqual(list(dest.iterdir()), [old])
+            self.assertEqual(old.read_bytes(), b"old")
+
+    async def test_inspect_size_and_retry_do_not_depend_on_r_rounding(self):
+        user, project = self._create_user_and_project()
+        upload = await init_upload("small.h5ad", 4, user)
+        await upload_chunk(upload.upload_id, 0, UploadFile(io.BytesIO(b"data")), user)
+        result = await complete_upload(upload.upload_id, project.id, None, user)
+        self.assertEqual(result.size_mb * 1024**2, 4)
+        from app.upload.router import inspect_file_by_path
+        with patch("app.upload.router._call_r_engine_inspect", side_effect=RuntimeError("bad file")):
+            with self.assertRaises(HTTPException) as err:
+                await inspect_file_by_path(result.path, user)
+            self.assertEqual(err.exception.status_code, 422)
+        info = dict(filename="small.h5ad", n_rows=12, n_cols=8, genes=["A"],
+                    gene_ids=["N/A"], file_size_mb=0)
+        with patch("app.upload.router._call_r_engine_inspect", return_value=info):
+            parsed = await inspect_file_by_path(result.path, user)
+            self.assertEqual((parsed.n_cells, parsed.n_genes), (12, 8))
+            self.assertEqual(parsed.file_size_mb, result.size_mb)
+
     def test_cleanup_stale_tmp_prunes_old_and_keeps_fresh(self) -> None:
         settings = get_settings()
         export_dir = Path(settings.export_tmp_dir)

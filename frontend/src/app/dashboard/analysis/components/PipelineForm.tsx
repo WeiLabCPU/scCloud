@@ -143,8 +143,8 @@ export default function PipelineForm({ projectId, projectSpecies, token, onSubmi
         filePath: f.path,
         sampleName: s.name,
         cellCount: s.cell_count,
-        geneCount: f.n_genes ?? f.n_cols ?? 0,
-        fileSizeMb: f.file_size_mb ?? 0,
+        geneCount: f.n_genes ?? f.n_cols,
+        fileSizeMb: f.file_size_mb,
         ensemblVersion: f.ensembl_version ?? "unknown",
       }));
     }
@@ -152,10 +152,10 @@ export default function PipelineForm({ projectId, projectSpecies, token, onSubmi
     return [{
       fileName: f.name,
       filePath: f.path,
-      sampleName: f.name.replace(/\.(rds|h5ad|h5seurat)$/i, ""),
-      cellCount: f.n_cells ?? f.n_rows ?? 0,
-      geneCount: f.n_genes ?? f.n_cols ?? 0,
-      fileSizeMb: f.file_size_mb ?? 0,
+      sampleName: f.name.replace(/\.(rds|h5ad|h5seurat|rdata|loom|h5)$/i, ""),
+      cellCount: f.n_cells ?? f.n_rows,
+      geneCount: f.n_genes ?? f.n_cols,
+      fileSizeMb: f.file_size_mb,
       ensemblVersion: f.ensembl_version ?? "unknown",
     }];
   });

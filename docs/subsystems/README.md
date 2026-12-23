@@ -28,6 +28,8 @@
 - **真值源码**：
   - 上传、转换与数据集路由：[`backend/app/upload/router.py`](../../backend/app/upload/router.py)、[`backend/app/convert/router.py`](../../backend/app/convert/router.py)、[`backend/app/datasets/router.py`](../../backend/app/datasets/router.py)
   - 数据集目录与内置资产：[`backend/app/datasets/catalog.json`](../../backend/app/datasets/catalog.json)、[`r-engine/data/datasets`](../../r-engine/data/datasets)
+  - 文件确认与解析由 [上传弹窗](../../frontend/src/app/components/FileUploadModal.tsx)、[R 读取器](../../r-engine/plumber.R) 和 [AnnData 读取脚本](../../r-engine/R/read_anndata.py) 共同处理。H5AD、RDS 保留原文件，10X H5、H5Seurat、RData 和 Loom 转为 RDS。上传时显示原文件大小，从项目重新选择时显示磁盘文件大小。解析成功后才能确认，解析失败可按路径重试。
+  - [R 引擎镜像](../../r-engine/Dockerfile) 和 Worker 共用 [Python 依赖](../../r-engine/requirements-upload.txt)，并检查 hdf5r 和 SeuratDisk 能否加载。修改依赖需重建两个服务，使用 [六格式回归测试](../../tests/r/test_upload_formats.R) 验证矩阵方向及数据。
 - **关键约束**：分片暂存与 inspect 合并目录必须落在 `settings.upload_chunk_dir` / `settings.inspect_tmp_dir`；内置小型 `.rds` 须确保 Dockerfile 纳入镜像并保留只读挂载分发路径。
 
 ### 子系统 D：任务编排、内存准入与 R 双通道桥接

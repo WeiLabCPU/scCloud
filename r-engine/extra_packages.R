@@ -11,13 +11,14 @@
 #   BIOC_PACKAGES <- c("ComplexHeatmap")
 #   GITHUB_PACKAGES <- c(SomePkg = "owner/repo@<commit_sha>")
 
-CRAN_PACKAGES <- character()
+CRAN_PACKAGES <- c("hdf5r")
 BIOC_PACKAGES <- character()
 GITHUB_PACKAGES <- character()
 
 # Core packages that must remain loadable in every published r-engine image.
 REQUIRED_BASE_PACKAGES <- c(
   "Seurat",
+  "SeuratDisk",
   "plumber",
   "redux",
   "Matrix",

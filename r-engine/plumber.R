@@ -165,6 +165,32 @@ function() {
 # 文件解析（上传后 inspect）
 # ======================================================================
 
+# 独立 Python 进程在退出时释放 AnnData 和 HDF5 句柄。
+# 临时矩阵放在输入所在的共享卷，不占容器 /tmp。上传目录可能只读，QC 可指定项目目录。
+read_anndata_input <- function(path, format, work_dir, inspect = FALSE) {
+  tmp <- tempfile("anndata-", tmpdir = work_dir)
+  if (!dir.create(tmp, mode = "0700")) stop("无法创建解析临时目录")
+  on.exit(unlink(tmp, recursive = TRUE), add = TRUE)
+  args <- c("/app/R/read_anndata.py", path, format, tmp, if (inspect) "inspect" else "import")
+  status <- system2("python3", shQuote(args),
+                    env = c("PYTHONPATH=/opt/upload-python", "OPENBLAS_NUM_THREADS=1", "OMP_NUM_THREADS=1"))
+  if (status != 0L) stop("无法解析 ", toupper(format), " 文件，请检查表达矩阵和元数据")
+  if (inspect) return(jsonlite::read_json(file.path(tmp, "info.json"), simplifyVector = FALSE))
+
+  counts <- as(Matrix::readMM(file.path(tmp, "matrix.mtx")), "CsparseMatrix")
+  genes <- jsonlite::read_json(file.path(tmp, "genes.json"), simplifyVector = TRUE)
+  meta <- read.csv(file.path(tmp, "obs.csv"), check.names = FALSE, row.names = 1,
+                   colClasses = "character", na.strings = "")
+  for (key in setdiff(names(meta), "Sample")) meta[[key]] <- type.convert(meta[[key]], as.is = TRUE)
+  dimnames(counts) <- list(make.unique(genes), rownames(meta))
+  Seurat::CreateSeuratObject(counts = counts, meta.data = meta)
+}
+
+upload_sample_name <- function(path) {
+  stem <- tools::file_path_sans_ext(basename(path))
+  sub("^[[:xdigit:]]{8}_", "", stem)
+}
+
 #* 解析上传的 RDS/H5AD 文件，返回维度、基因名和元数据列
 #* @post /inspect
 function(req) {
@@ -176,26 +202,8 @@ function(req) {
 
   ext <- tolower(tools::file_ext(file_path))
 
-  if (ext %in% c("rds", "h5seurat", "rdata")) {
-    # 读取 Seurat 对象
-    if (ext == "rds" || ext == "h5seurat") {
-      obj <- readRDS(file_path)
-    } else {
-      # rdata: load 取第一个 Seurat 对象
-      env <- new.env(parent = emptyenv())
-      load(file_path, envir = env)
-      obj_names <- ls(env)
-      seurat_names <- Filter(function(n) inherits(env[[n]], "Seurat"), obj_names)
-      if (length(seurat_names) == 0) {
-        stop("RDATA 文件中未找到 Seurat 对象，请确保文件包含 Seurat 对象或转换为 RDS 格式后重新上传")
-      }
-      if (length(seurat_names) > 1) {
-        stop(sprintf("RDATA 文件包含多个 Seurat 对象（%s），请转换为 RDS 格式后重新上传",
-                      paste(seurat_names, collapse = ", ")))
-      }
-      obj <- env[[seurat_names[1]]]
-    }
-
+  if (ext %in% c("rds", "h5seurat", "rdata", "h5")) {
+    obj <- read_upload_object(file_path, ext)
     # Seurat 对象通用处理 (基因 × 细胞: 行=基因, 列=细胞)
     n_cells <- ncol(obj)
     n_genes <- nrow(obj)
@@ -231,157 +239,20 @@ function(req) {
       }
     }
 
-  } else if (ext == "loom") {
-    if (!requireNamespace("reticulate", quietly = TRUE)) {
-      stop("缺少 reticulate 包，无法读取 Loom 文件")
-    }
-    anndata <- reticulate::import("anndata")
-    adata <- anndata$read_loom(file_path)
-
-    n_cells <- as.integer(adata$n_obs)
-    n_genes <- as.integer(adata$n_vars)
-    genes <- as.character(reticulate::py_to_r(adata$var_names$to_list()))
-
-    gene_ids <- tryCatch({
-      var_df <- reticulate::py_to_r(adata$var)
-      if ("gene_ids" %in% colnames(var_df)) {
-        as.character(var_df$gene_ids)
-      } else if ("ensembl_id" %in% colnames(var_df)) {
-        as.character(var_df$ensembl_id)
-      } else {
-        rep("N/A", length(genes))
-      }
-    }, error = function(e) {
-      rep("N/A", length(genes))
-    })
-
-    # 用 Python 端提取 obs 数据，避免 reticulate 转换 DataFrame view 失败
-    py$adata <- adata
-    reticulate::py_run_string("
-obs_cols = list(adata.obs.columns)
-sample_counts = {}
-if 'Sample' in adata.obs.columns:
-    for s in adata.obs['Sample'].unique():
-        sample_counts[s] = int((adata.obs['Sample'] == s).sum())
-")
-    meta_cols <- as.character(py$obs_cols)
-
-    # 检测样本列表
-    samples <- list()
-    if (length(py$sample_counts) > 0) {
-      for (s in names(py$sample_counts)) {
-        samples[[length(samples) + 1]] <- list(
-          name = jsonlite::unbox(s),
-          cell_count = jsonlite::unbox(as.integer(py$sample_counts[[s]]))
-        )
-      }
-    }
-
-    # 基因 ID 类型推断
-    id_type_info <- detect_gene_id_type(genes)
-    gene_id_type <- id_type_info$id_type
-    ensembl_version <- switch(gene_id_type,
-      ensembl = {
-        if (id_type_info$species == "mouse") "Ensembl Gene ID (Mouse)"
-        else "Ensembl Gene ID (Human)"
-      },
-      entrez  = "Entrez Gene ID",
-      refseq  = "RefSeq ID",
-      uniprot = "UniProt ID",
-      "symbol"
-    )
-
-    conversion_preview <- NULL
-    tryCatch({
-      id_type_info <- detect_gene_id_type(genes)
-      if (id_type_info$id_type != "symbol") {
-        sample_ids <- head(genes, 50)
-        keytype <- switch(id_type_info$id_type,
-          ensembl = "ENSEMBL", entrez = "ENTREZID",
-          refseq = "REFSEQ", uniprot = "UNIPROT"
-        )
-        org_db <- if (id_type_info$species == "mouse") org.Mm.eg.db::org.Mm.eg.db else org.Hs.eg.db::org.Hs.eg.db
-        mapped <- AnnotationDbi::select(
-          org_db, keys = sub("\\.[0-9]+$", "", sample_ids),
-          columns = "SYMBOL", keytype = keytype
-        )
-        n_mapped <- sum(!is.na(mapped$SYMBOL))
-        conversion_preview <- list(
-          id_type = jsonlite::unbox(id_type_info$id_type),
-          total_sampled = jsonlite::unbox(length(sample_ids)),
-          mapped = jsonlite::unbox(n_mapped),
-          ratio = jsonlite::unbox(round(n_mapped / length(sample_ids), 2))
-        )
-      }
-    }, error = function(e) {})
-
-    return(list(
-      filename = jsonlite::unbox(filename),
-      n_cells = jsonlite::unbox(as.integer(n_cells)),
-      n_genes = jsonlite::unbox(as.integer(n_genes)),
-      # 兼容旧字段: 统一为 n_rows=细胞数, n_cols=基因数 (注意与 Seurat 内部 nrow=基因/ncol=细胞
-      # 相反, 此处对齐的是前端"行=细胞/列=基因"显示约定; 新代码请直接用 n_cells/n_genes)
-      n_rows = jsonlite::unbox(as.integer(n_cells)),
-      n_cols = jsonlite::unbox(as.integer(n_genes)),
-      genes = head(genes, 100),
-      gene_ids = head(gene_ids, 100),
-      file_size_mb = jsonlite::unbox(round(file.size(file_path) / 1024 / 1024, 2)),
-      metadata_columns = meta_cols,
-      samples = samples,
-      ensembl_version = jsonlite::unbox(ensembl_version),
-      gene_id_type = jsonlite::unbox(gene_id_type),
-      conversion_preview = conversion_preview
+  } else if (ext %in% c("h5ad", "loom")) {
+    info <- read_anndata_input(file_path, ext, tempdir(), inspect = TRUE)
+    n_cells <- info$n_cells
+    n_genes <- info$n_genes
+    genes <- as.character(unlist(info$genes))
+    gene_ids <- if (is.null(info$gene_ids)) rep("N/A", length(genes)) else as.character(unlist(info$gene_ids))
+    meta_cols <- as.character(unlist(info$metadata_columns))
+    samples <- lapply(info$samples, function(item) list(
+      name = jsonlite::unbox(item$name), cell_count = jsonlite::unbox(item$cell_count)
     ))
-
-  } else if (ext == "h5ad") {
-    if (!requireNamespace("reticulate", quietly = TRUE)) {
-      stop("缺少 reticulate 包，无法读取 H5AD 文件")
-    }
-    anndata <- reticulate::import("anndata")
-    adata <- anndata$read_h5ad(file_path)
-
-    n_cells <- as.integer(adata$n_obs)
-    n_genes <- as.integer(adata$n_vars)
-    genes <- as.character(reticulate::py_to_r(adata$var_names$to_list()))
-
-    gene_ids <- tryCatch({
-      var_df <- reticulate::py_to_r(adata$var)
-      if ("gene_ids" %in% colnames(var_df)) {
-        as.character(var_df$gene_ids)
-      } else if ("ensembl_id" %in% colnames(var_df)) {
-        as.character(var_df$ensembl_id)
-      } else {
-        rep("N/A", length(genes))
-      }
-    }, error = function(e) {
-      rep("N/A", length(genes))
-    })
-
-    # 用 Python 端提取 obs 数据，避免 reticulate 转换 DataFrame view 失败
-    py$adata <- adata
-    reticulate::py_run_string("
-obs_cols = list(adata.obs.columns)
-sample_counts = {}
-if 'Sample' in adata.obs.columns:
-    for s in adata.obs['Sample'].unique():
-        sample_counts[s] = int((adata.obs['Sample'] == s).sum())
-")
-    meta_cols <- as.character(py$obs_cols)
-
-    # 检测样本列表
-    samples <- list()
-    if (length(py$sample_counts) > 0) {
-      for (s in names(py$sample_counts)) {
-        samples[[length(samples) + 1]] <- list(
-          name = jsonlite::unbox(s),
-          cell_count = jsonlite::unbox(as.integer(py$sample_counts[[s]]))
-        )
-      }
-    }
-
   } else {
     stop(paste("不支持的文件格式:", ext))
   }
+  if (!n_cells || !n_genes) stop("表达矩阵为空")
 
   # 基因 ID 类型推断
   id_type_info <- detect_gene_id_type(genes)
@@ -432,7 +303,7 @@ if 'Sample' in adata.obs.columns:
     n_cols = jsonlite::unbox(as.integer(n_genes)),
     genes = head(genes, 100),
     gene_ids = head(gene_ids, 100),
-    file_size_mb = jsonlite::unbox(round(file.size(file_path) / 1024 / 1024, 2)),
+    file_size_mb = jsonlite::unbox(file.size(file_path) / 1024 / 1024),
     metadata_columns = meta_cols,
     samples = samples,
     ensembl_version = jsonlite::unbox(ensembl_version),
@@ -505,17 +376,15 @@ function(req) {
       fp <- rds_file_paths[[i]]
       if (!file.exists(fp)) stop(paste0("文件不存在: ", fp))
       ext_i <- tolower(tools::file_ext(fp))
-      obj <- if (ext_i == "rds") readRDS(fp) else convert_to_rds(fp, ext_i)
-      sname <- sub("\\.(rds|h5ad|h5|h5seurat|rdata)$", "", basename(fp), ignore.case = TRUE)
-      # 如果文件内没有 Sample 列或只有一个样本，用文件名作 Sample
-      if (!"Sample" %in% colnames(obj@meta.data) || length(unique(obj$Sample)) <= 1) {
-        obj$Sample <- sname
-      }
-      seurat_list[[sname]] <- obj
+      obj <- read_upload_object(fp, ext_i, project_path)
+      sname <- upload_sample_name(fp)
+      if (!"Sample" %in% colnames(obj@meta.data)) obj$Sample <- sname
+      # 同名不同格式也必须合并，不能用文件名作键覆盖先前的对象。
+      seurat_list[[i]] <- obj
       sample_names <- c(sample_names, sname)
     }
     exp <- merge(seurat_list[[1]], y = seurat_list[-1],
-                 add.cell.ids = names(seurat_list),
+                 add.cell.ids = make.unique(sample_names),
                  project = "Merged_MultiSample")
     rds_file_path <- rds_file_paths[[1]]  # 用于后续 _groups.json 路径回退
     load_file <- rds_file_paths[[1]]
@@ -554,7 +423,7 @@ function(req) {
   infer_sample_values <- function(obj, fallback_name = NULL) {
     if ("Sample" %in% colnames(obj@meta.data)) {
       vals <- as.character(obj@meta.data$Sample)
-      if (length(unique(vals)) > 1) return(vals)
+      if (all(!is.na(vals) & nzchar(vals))) return(vals)
     }
     for (col in c("sample_id", "donor_id", "orig.ident")) {
       if (col %in% colnames(obj@meta.data)) {
@@ -568,7 +437,7 @@ function(req) {
     return(colnames(obj))
   }
 
-  fallback_sname <- sub("\\.(rds|h5ad|h5|h5seurat|rdata)$", "", basename(load_file), ignore.case = TRUE)
+  fallback_sname <- upload_sample_name(load_file)
   exp$Sample <- infer_sample_values(exp, fallback_sname)
 
   # --- 样本分组信息处理 ---
@@ -2229,222 +2098,20 @@ function(req) {
 # ======================================================================
 
 #* 将外部格式转换为 Seurat RDS (导入方向)
-#* @param input_path 输入文件路径
-#* @param input_format 输入格式 (h5ad / h5 / csv / tsv / rds / rdata / loom)
-#* @param output_path 输出 RDS 路径
-#* @return 转换结果统计
-convert_to_rds <- function(input_path, input_format, output_path) {
+# inspect、单文件转换和多文件 QC 共用对象读取逻辑。
+read_upload_object <- function(input_path, input_format, work_dir = dirname(input_path)) {
   if (!file.exists(input_path)) stop(paste("文件不存在:", input_path))
-
   obj <- switch(input_format,
-    # ---- H5AD (AnnData / Scanpy) ----
-    h5ad = {
-      if (!requireNamespace("reticulate", quietly = TRUE)) {
-        stop("缺少 reticulate 包")
-      }
-      anndata <- reticulate::import("anndata")
-      adata <- anndata$read_h5ad(input_path)
-
-      # 在 Python 端导出为 10X MTX 格式到临时目录，然后用 Read10X 读取
-      # 这完全避免了 reticulate 转换 scipy sparse / pandas view 的问题
-      mtx_dir <- file.path(dirname(output_path), paste0("_mtx_tmp_", basename(output_path)))
-      dir.create(mtx_dir, showWarnings = FALSE, recursive = TRUE)
-
-      py$adata <- adata
-      py$mtx_dir <- mtx_dir
-      py_run_string("
-import scipy.sparse as sp
-import scipy.io
-import numpy as np
-import os
-
-# 获取表达矩阵 (cells x genes)
-X = adata.X if hasattr(adata, 'X') and adata.X is not None else adata.raw.X
-# 转置: anndata (cells x genes) -> MTX (genes x cells)
-X = X.T
-if sp.issparse(X):
-    X = X.tocsc()
-else:
-    X = sp.csc_matrix(X if isinstance(X, np.ndarray) else np.array(X))
-
-# 写入 MTX
-scipy.io.mmwrite(os.path.join(mtx_dir, 'matrix.mtx'), X)
-
-# 写入 barcodes (cells)
-with open(os.path.join(mtx_dir, 'barcodes.tsv'), 'w') as f:
-    for n in adata.obs_names:
-        f.write(str(n) + '\\n')
-
-# 写入 features (genes)
-with open(os.path.join(mtx_dir, 'features.tsv'), 'w') as f:
-    for n in adata.var_names:
-        f.write(str(n) + '\\t' + str(n) + '\\tGene Expression\\n')
-
-# 导出 .obs 元数据
-obs_df = adata.obs.copy()
-# 只保留字符串/数值列，跳过复杂类型
-safe_cols = []
-for col in obs_df.columns:
-    if obs_df[col].dtype in ('object', 'category', 'int64', 'float64', 'int32', 'float32', 'bool'):
-        safe_cols.append(col)
-obs_df = obs_df[safe_cols]
-obs_df.to_csv(os.path.join(mtx_dir, 'metadata.csv'))
-has_metadata = len(safe_cols) > 0
-
-mtx_ok = True
-")
-
-      if (!isTRUE(py$mtx_ok)) stop("MTX 导出失败")
-
-      # 先读取 obs 元数据（gzip 之前）
-      meta_csv <- file.path(mtx_dir, "metadata.csv")
-      obs_meta <- NULL
-      if (file.exists(meta_csv)) {
-        obs_meta <- read.csv(meta_csv, row.names = 1)
-      }
-
-      # 压缩 MTX 文件 (Seurat::Read10X 需要 .gz 文件)
-      for (fn in c("matrix.mtx", "barcodes.tsv", "features.tsv")) {
-        src <- file.path(mtx_dir, fn)
-        if (file.exists(src)) {
-          R.utils::gzip(src, destname = paste0(src, ".gz"), overwrite = TRUE)
-          file.remove(src)
-        }
-      }
-
-      # 使用 Read10X 读取（最可靠的方式）
-      matrix_data <- Seurat::Read10X(data.dir = mtx_dir)
-
-      # 去重基因名
-      if (requireNamespace("Matrix", quietly = TRUE)) {
-        matrix_data <- Matrix::Matrix(as.matrix(matrix_data), sparse = TRUE)
-      }
-      colnames(matrix_data) <- make.unique(colnames(matrix_data))
-
-      obj <- Seurat::CreateSeuratObject(counts = matrix_data)
-
-      # 逐列添加 .obs 元数据（已在 gzip 前读取）
-      if (!is.null(obs_meta)) {
-        for (col_name in colnames(obs_meta)) {
-          vals <- obs_meta[[col_name]]
-          names(vals) <- rownames(obs_meta)
-          common <- intersect(colnames(obj), names(vals))
-          if (length(common) > 0) {
-            obj[[col_name]] <- vals[common]
-          }
-        }
-      }
-
-      # 清理临时目录
-      unlink(mtx_dir, recursive = TRUE)
-
-      obj
-    },
-
-    # ---- 10X CellRanger H5 ----
+    h5ad =, loom = read_anndata_input(input_path, input_format, work_dir),
     h5 = {
       mat <- Seurat::Read10X_h5(input_path)
+      if (is.list(mat)) {
+        if (is.null(mat[["Gene Expression"]])) stop("10X H5 缺少 Gene Expression 矩阵")
+        mat <- mat[["Gene Expression"]]
+      }
       Seurat::CreateSeuratObject(counts = mat)
     },
-
-    # ---- H5Seurat (Seurat v5 原生 HDF5) ----
-    h5seurat = {
-      if (!requireNamespace("reticulate", quietly = TRUE)) {
-        stop("缺少 reticulate 包")
-      }
-      anndata <- reticulate::import("anndata")
-      tryCatch({
-        adata <- anndata$read_h5ad(input_path)
-
-        mtx_dir <- file.path(dirname(output_path), paste0("_mtx_tmp_", basename(output_path)))
-        dir.create(mtx_dir, showWarnings = FALSE, recursive = TRUE)
-
-        py$adata <- adata
-        py$mtx_dir <- mtx_dir
-        py_run_string("
-import scipy.sparse as sp
-import scipy.io
-import numpy as np
-import os
-
-X = adata.X if hasattr(adata, 'X') and adata.X is not None else (adata.raw.X if hasattr(adata, 'raw') and adata.raw is not None else None)
-if X is None:
-    raise RuntimeError('无法读取表达矩阵')
-
-# 转置: anndata (cells x genes) -> MTX (genes x cells)
-X = X.T
-if sp.issparse(X):
-    X = X.tocsc()
-else:
-    X = sp.csc_matrix(X if isinstance(X, np.ndarray) else np.array(X))
-
-scipy.io.mmwrite(os.path.join(mtx_dir, 'matrix.mtx'), X)
-
-with open(os.path.join(mtx_dir, 'barcodes.tsv'), 'w') as f:
-    for n in adata.obs_names:
-        f.write(str(n) + '\\n')
-
-with open(os.path.join(mtx_dir, 'features.tsv'), 'w') as f:
-    for n in adata.var_names:
-        f.write(str(n) + '\\t' + str(n) + '\\tGene Expression\\n')
-
-obs_df = adata.obs.copy()
-safe_cols = []
-for col in obs_df.columns:
-    if obs_df[col].dtype in ('object', 'category', 'int64', 'float64', 'int32', 'float32', 'bool'):
-        safe_cols.append(col)
-obs_df = obs_df[safe_cols]
-obs_df.to_csv(os.path.join(mtx_dir, 'metadata.csv'))
-has_metadata = len(safe_cols) > 0
-
-mtx_ok = True
-")
-
-        if (!isTRUE(py$mtx_ok)) stop("MTX 导出失败")
-
-        # 先读取 obs 元数据（gzip 之前）
-        meta_csv <- file.path(mtx_dir, "metadata.csv")
-        obs_meta <- NULL
-        if (file.exists(meta_csv)) {
-          obs_meta <- read.csv(meta_csv, row.names = 1)
-        }
-
-        # 压缩 MTX 文件
-        for (fn in c("matrix.mtx", "barcodes.tsv", "features.tsv")) {
-          src <- file.path(mtx_dir, fn)
-          if (file.exists(src)) {
-            R.utils::gzip(src, destname = paste0(src, ".gz"), overwrite = TRUE)
-            file.remove(src)
-          }
-        }
-
-        matrix_data <- Seurat::Read10X(data.dir = mtx_dir)
-
-        if (requireNamespace("Matrix", quietly = TRUE)) {
-          matrix_data <- Matrix::Matrix(as.matrix(matrix_data), sparse = TRUE)
-        }
-        colnames(matrix_data) <- make.unique(colnames(matrix_data))
-
-        obj <- Seurat::CreateSeuratObject(counts = matrix_data)
-
-        if (!is.null(obs_meta)) {
-          for (col_name in colnames(obs_meta)) {
-            vals <- obs_meta[[col_name]]
-            names(vals) <- rownames(obs_meta)
-            common <- intersect(colnames(obj), names(vals))
-            if (length(common) > 0) {
-              obj[[col_name]] <- vals[common]
-            }
-          }
-        }
-
-        unlink(mtx_dir, recursive = TRUE)
-
-        obj
-      }, error = function(e) {
-        stop("H5Seurat 文件读取失败: ", e$message, ". 请先将文件转换为 RDS 格式后重新上传。")
-      })
-    },
+    h5seurat = SeuratDisk::LoadH5Seurat(input_path, verbose = FALSE),
 
     # ---- CSV 表达矩阵 (基因×细胞) ----
     csv = {
@@ -2480,46 +2147,15 @@ mtx_ok = True
       env[[seurat_names[1]]]
     },
 
-    # ---- Loom ----
-    loom = {
-      if (!requireNamespace("reticulate", quietly = TRUE)) {
-        stop("缺少 reticulate 包，无法读取 Loom 文件")
-      }
-      anndata <- reticulate::import("anndata")
-      adata <- anndata$read_loom(input_path)
-
-      counts <- reticulate::py_to_r(adata$X)
-      if (inherits(counts, "dgCMatrix")) counts <- as.matrix(counts)
-
-      tryCatch({
-        rownames(counts) <- as.character(reticulate::py_to_r(adata$var_names))
-      }, error = function(e) {})
-      tryCatch({
-        colnames(counts) <- as.character(reticulate::py_to_r(adata$obs_names))
-      }, error = function(e) {})
-
-      if (requireNamespace("Matrix", quietly = TRUE)) {
-        counts <- Matrix::Matrix(counts, sparse = TRUE)
-      }
-
-      obj <- Seurat::CreateSeuratObject(counts = counts)
-
-      # 从 obs 中提取 metadata
-      tryCatch({
-        obs_df <- reticulate::py_to_r(adata$obs)
-        for (col_name in colnames(obs_df)) {
-          if (!col_name %in% colnames(obj@meta.data)) {
-            obj@meta.data[[col_name]] <- obs_df[[col_name]]
-          }
-        }
-      }, error = function(e) {})
-
-      obj
-    },
-
     stop(paste("不支持的输入格式:", input_format))
   )
 
+  if (!inherits(obj, "Seurat") || !ncol(obj) || !nrow(obj)) stop("需要非空 Seurat 对象")
+  obj
+}
+
+convert_to_rds <- function(input_path, input_format, output_path) {
+  obj <- read_upload_object(input_path, input_format, dirname(output_path))
   # --- 非 Symbol 基因 ID → Gene Symbol 自动转换 ---
   id_info <- detect_gene_id_type(rownames(obj))
   if (id_info$id_type != "symbol") {
@@ -2529,13 +2165,16 @@ mtx_ok = True
   }
 
   # 保存为 RDS
-  saveRDS(obj, output_path)
+  tmp <- tempfile(".convert-", tmpdir = dirname(output_path))
+  on.exit(unlink(tmp), add = TRUE)
+  saveRDS(obj, tmp)
+  if (!file.rename(tmp, output_path)) stop("无法保存转换后的 RDS")
 
   list(
-    status = "success",
-    cells = ncol(obj),
-    genes = nrow(obj),
-    file_size_mb = round(file.size(output_path) / 1024 / 1024, 2),
+    status = jsonlite::unbox("success"),
+    cells = jsonlite::unbox(ncol(obj)),
+    genes = jsonlite::unbox(nrow(obj)),
+    file_size_mb = jsonlite::unbox(file.size(output_path) / 1024 / 1024),
     id_converted = !is.null(obj@misc$gene_id_map)
   )
 }

@@ -20,11 +20,16 @@ WORKDIR /app
 
 # ===== 系统运行库：inferCNV / rjags 依赖 JAGS =====
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends jags \
+    && apt-get install -y --no-install-recommends jags libhdf5-dev patch python3-pip python3-dev \
     && rm -rf /var/lib/apt/lists/* \
     && ln -sfn /usr/lib/x86_64-linux-gnu/JAGS /usr/local/JAGS \
     && ln -sfn /usr/lib/x86_64-linux-gnu/JAGS /usr/local/lib/JAGS \
     && ldconfig
+
+# H5AD 和 Loom 使用独立的 Python 进程，不依赖 R 进程中的 libpython。
+COPY requirements-upload.txt /app/
+RUN python3 -m pip install --no-cache-dir --target=/opt/upload-python -r /app/requirements-upload.txt \
+    && PYTHONPATH=/opt/upload-python python3 -c "import anndata, loompy"
 
 # ===== 增量 R 包（需要新增系统 apt 依赖时可在此层之前追加 apt-get install）=====
 ARG CRAN_MIRROR=https://cloud.r-project.org

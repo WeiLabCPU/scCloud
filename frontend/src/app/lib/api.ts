@@ -687,13 +687,21 @@ export interface InspectResult {
   ensembl_version?: string;
 }
 
-export async function inspectFileByPath(filePath: string): Promise<InspectResult> {
+export async function inspectFileByPath(filePath: string, signal?: AbortSignal): Promise<InspectResult> {
   const form = new FormData();
   form.append("file_path", filePath);
-  return apiFetch<InspectResult>("/api/upload/inspect-path", {
+  const info = await apiFetch<InspectResult>("/api/upload/inspect-path", {
     method: "POST",
     body: form,
+    signal,
   });
+  const cells = info.n_cells ?? info.n_rows;
+  const genes = info.n_genes ?? info.n_cols;
+  if (!Number.isInteger(cells) || !Number.isInteger(genes) || cells <= 0 || genes <= 0 ||
+      !Array.isArray(info.genes) || !Array.isArray(info.gene_ids)) {
+    throw new Error("未读取到有效的细胞和基因信息");
+  }
+  return info;
 }
 
 export interface ConvertImportResult {
