@@ -30,6 +30,8 @@
   - 数据集目录与内置资产：[`backend/app/datasets/catalog.json`](../../backend/app/datasets/catalog.json)、[`r-engine/data/datasets`](../../r-engine/data/datasets)
   - 文件确认与解析由 [上传弹窗](../../frontend/src/app/components/FileUploadModal.tsx)、[R 读取器](../../r-engine/plumber.R) 和 [AnnData 读取脚本](../../r-engine/R/read_anndata.py) 共同处理。H5AD、RDS 保留原文件，10X H5、H5Seurat、RData 和 Loom 转为 RDS。上传时显示原文件大小，从项目重新选择时显示磁盘文件大小。解析成功后才能确认，解析失败可按路径重试。
   - [R 引擎镜像](../../r-engine/Dockerfile) 和 Worker 共用 [Python 依赖](../../r-engine/requirements-upload.txt)，并检查 hdf5r 和 SeuratDisk 能否加载。修改依赖需重建两个服务，使用 [六格式回归测试](../../tests/r/test_upload_formats.R) 验证矩阵方向及数据。
+  - 多文件中仅含一个样本的文件按文件名区分，同名时追加序号，文件内已有多个样本时保留原始分组。[前端样本计划](../../frontend/src/app/lib/upload-info.ts) 的名称随 QC 参数 `single_sample_names` 传给 R，添加或移除文件时同步迁移用户分组，保证显示和计算一致。
+  - [增量包脚本](../../r-engine/extra_packages.R) 在独立 R 进程中探测及验证依赖，安装进程不保留被替换包的加载缓存。对应行为测试见 [包加载测试](../../tests/r/test_package_loading.R) 与 [多文件质控测试](../../tests/r/test_qc_samples.R)。
 - **关键约束**：分片暂存与 inspect 合并目录必须落在 `settings.upload_chunk_dir` / `settings.inspect_tmp_dir`；内置小型 `.rds` 须确保 Dockerfile 纳入镜像并保留只读挂载分发路径。
 
 ### 子系统 D：任务编排、内存准入与 R 双通道桥接

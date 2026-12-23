@@ -191,6 +191,32 @@ upload_sample_name <- function(path) {
   sub("^[[:xdigit:]]{8}_", "", stem)
 }
 
+# 多文件中的单样本按文件区分，多样本文件保留其原始分组。
+# 前端传入同一份命名计划，确保 sample_groups 的键与计算使用的名称一致。
+prepare_qc_samples <- function(objects, paths, single_sample_names = NULL) {
+  values <- lapply(objects, function(obj) {
+    if ("Sample" %in% colnames(obj@meta.data)) unique(as.character(obj$Sample)) else character()
+  })
+  used <- unique(unlist(values[lengths(values) > 1L], use.names = FALSE))
+  for (i in seq_along(objects)) {
+    if (length(values[[i]]) > 1L) next
+    base <- single_sample_names[[paths[[i]]]]
+    if (is.null(base)) {
+      base <- if (length(objects) == 1L && length(values[[i]]) == 1L &&
+                  !is.na(values[[i]]) && nzchar(values[[i]])) values[[i]] else upload_sample_name(paths[[i]])
+    }
+    name <- base
+    suffix <- 2L
+    while (name %in% used) {
+      name <- paste0(base, " (", suffix, ")")
+      suffix <- suffix + 1L
+    }
+    objects[[i]]$Sample <- name
+    used <- c(used, name)
+  }
+  objects
+}
+
 #* 解析上传的 RDS/H5AD 文件，返回维度、基因名和元数据列
 #* @post /inspect
 function(req) {
@@ -378,11 +404,11 @@ function(req) {
       ext_i <- tolower(tools::file_ext(fp))
       obj <- read_upload_object(fp, ext_i, project_path)
       sname <- upload_sample_name(fp)
-      if (!"Sample" %in% colnames(obj@meta.data)) obj$Sample <- sname
       # 同名不同格式也必须合并，不能用文件名作键覆盖先前的对象。
       seurat_list[[i]] <- obj
       sample_names <- c(sample_names, sname)
     }
+    seurat_list <- prepare_qc_samples(seurat_list, rds_file_paths, params$single_sample_names)
     exp <- merge(seurat_list[[1]], y = seurat_list[-1],
                  add.cell.ids = make.unique(sample_names),
                  project = "Merged_MultiSample")
@@ -416,6 +442,10 @@ function(req) {
     } else {
       exp <- readRDS(load_file)
     }
+  }
+
+  if (!multi_file_merged) {
+    exp <- prepare_qc_samples(list(exp), list(load_file), params$single_sample_names)[[1]]
   }
 
   # --- 推断并确保 Sample 列正确 ---
