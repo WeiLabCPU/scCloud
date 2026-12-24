@@ -1,6 +1,6 @@
 #!/bin/sh
 # scCloud 运维薄封装（少碰 raw compose）
-# 用法: sh ./scripts/sccloud-ops.sh {status|logs|stop|restart|up|pull|ps|promote-admin|migrate-projects-dir}
+# 用法: sh ./scripts/sccloud-ops.sh {status|logs|stop|restart|up|pull|ps|upgrade|promote-admin|migrate-projects-dir}
 
 set -u
 
@@ -196,6 +196,9 @@ case "$cmd" in
     ensure_projects_data_dir
     run_compose up -d "$@"
     ;;
+  upgrade)
+    exec sh "$PROJECT_DIR/start.sh" --upgrade "$@"
+    ;;
   migrate-projects-dir)
     force_copy=0
     if [ "${1:-}" = "--force" ]; then
@@ -255,6 +258,7 @@ case "$cmd" in
   status | ps
   logs [service]          # TAIL=200 可改
   stop | restart | up | pull
+  upgrade [start.sh 选项]         # 委托执行 sh ./start.sh --upgrade（一键安全升级）
   migrate-projects-dir [--force]  # 将旧命名卷 sccloud_projects_data 复制到 PROJECTS_DATA_DIR
   promote-admin <user>
   环境: SCCLOUD_ROOTLESS=1|0 控制是否叠加 docker-compose.rootless.yml（默认在 rootless Docker 下自动叠加）

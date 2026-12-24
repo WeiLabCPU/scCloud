@@ -16,12 +16,12 @@
 - **关键约束**：禁止绕开 `api.ts` 在组件层直接读写 `access_token` 等鉴权键；禁止依赖外网字体 CDN，须使用本地 `@fontsource/*`。
 
 ### 子系统 B：后端鉴权、配置与多租户磁盘隔离
-- **职责**：FastAPI 入口生命周期（Alembic 迁移、首启管理员初始化、卡死任务清理）、JWT 鉴权、管理员配额治理、用户目录规范化与过期数据回收。
+- **职责**：FastAPI 入口生命周期（单次强失败 Alembic 迁移、首启管理员初始化、卡死任务清理）、JWT 鉴权、管理员配额治理、用户目录规范化与过期数据回收。
 - **真值源码**：
-  - 入口与配置：[`backend/app/main.py`](../../backend/app/main.py)、[`backend/app/config.py`](../../backend/app/config.py)
+  - 入口与配置：[`backend/app/main.py`](../../backend/app/main.py)、[`backend/app/config.py`](../../backend/app/config.py)、[`backend/alembic/env.py`](../../backend/alembic/env.py)
   - 鉴权与管理路由：[`backend/app/auth/deps.py`](../../backend/app/auth/deps.py)、[`backend/app/auth/router.py`](../../backend/app/auth/router.py)、[`backend/app/admin/router.py`](../../backend/app/admin/router.py)、[`backend/app/projects/router.py`](../../backend/app/projects/router.py)
   - 路径与清理（唯一收口）：[`backend/app/utils/storage_paths.py`](../../backend/app/utils/storage_paths.py)、[`backend/app/utils/data_cleanup.py`](../../backend/app/utils/data_cleanup.py)
-- **关键约束**：目录归属校验须兼顾新目录 `users/{username}_u{id}`、游客升级前历史目录与旧版 `{id}` 目录；大文件禁止写 `/tmp`（仅 `128MB tmpfs`）。
+- **关键约束**：目录归属校验须兼顾新目录 `users/{username}_u{id}`、游客升级前历史目录与旧版 `{id}` 目录；大文件禁止写 `/tmp`（仅 `128MB tmpfs`）；数据库迁移仅在 `main.py` 单次执行且失败即中止启动，不得用 `|| true` 或吞异常掩盖，且 `alembic/env.py` 须保留宿主日志器。
 
 ### 子系统 C：分片上传、格式转换与内置数据集分发
 - **职责**：大体积单细胞数据分片上传、H5AD/10x 等格式转换与 Seurat `.rds` 校验，以及内置公开示例数据集目录检索与向用户项目导入。
