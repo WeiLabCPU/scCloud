@@ -1828,6 +1828,22 @@ fi
 ensure_projects_data_dir
 check_legacy_projects_volume_migration
 
+if [ "$DO_UPGRADE" = "1" ] && [ "$FORCE_UPGRADE" != "1" ]; then
+  web_was_running=0
+  web_st=$(svc_status web) || web_st=""
+  if echo "$web_st" | grep -qi '^Up'; then
+    web_was_running=1
+    info "暂停 web 入口并复查活跃任务（防止拉取镜像期间新提交任务被中断）..."
+    run_compose stop web || die "无法暂停 web 入口，已中止升级。"
+  fi
+  if ! (check_no_active_tasks); then
+    if [ "$web_was_running" = "1" ]; then
+      run_compose start web || warn "无法自动恢复 web 入口，请手动执行 ${COMPOSE_DISPLAY} start web"
+    fi
+    die "重建前复查发现活跃任务，已恢复 web 入口并中止升级。"
+  fi
+fi
+
 info "启动服务..."
 run_compose up -d || {
   diagnose_failure

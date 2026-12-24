@@ -368,7 +368,14 @@ if [ "${1:-}" = "compose" ]; then
             printf '%s\n' "${MOCK_DB_QUERY_ERR:-ERROR 1045 access denied}" >&2
             exit "${MOCK_DB_QUERY_RC}"
           fi
-          printf '%s\n' "${MOCK_ACTIVE_TASKS:-0}"
+          if [ -n "${MOCK_ACTIVE_TASKS_SEQ_FILE:-}" ] && [ -s "$MOCK_ACTIVE_TASKS_SEQ_FILE" ]; then
+            first_val=$(head -n 1 "$MOCK_ACTIVE_TASKS_SEQ_FILE")
+            tail -n +2 "$MOCK_ACTIVE_TASKS_SEQ_FILE" > "${MOCK_ACTIVE_TASKS_SEQ_FILE}.next"
+            mv "${MOCK_ACTIVE_TASKS_SEQ_FILE}.next" "$MOCK_ACTIVE_TASKS_SEQ_FILE"
+            printf '%s\n' "$first_val"
+          else
+            printf '%s\n' "${MOCK_ACTIVE_TASKS:-0}"
+          fi
           exit 0
           ;;
       esac
@@ -1580,6 +1587,32 @@ rc_db_override=$?
 [ "$rc_db_override" -eq 0 ] || { fail "U39" "expected explicit --force-upgrade --skip-backup to proceed, got $rc_db_override"; ok_u39=0; }
 assert_contains "U39" "$out_db_override" "服务已就绪" || ok_u39=0
 [ "$ok_u39" = "1" ] && pass "U39: 数据库未运行时 --upgrade 强制拦截，仅同时显式 --force-upgrade --skip-backup 才放行"
+
+# ---------------- U40: 拉取镜像期间新提交任务在重建前被停入口复查捕获，并自动恢复 web ----------------
+sb=$(setup_sandbox u40)
+(cd "$sb" && PATH="$sb/fake-bin:$PATH" sh ./scripts/setup-wizard.sh >/dev/null 2>&1)
+dlog="$sb/docker.log"
+seq_file="$sb/active_tasks_seq.txt"
+printf '0\n1\n' > "$seq_file"
+out_u40=$(
+  cd "$sb" && \
+  env PATH="$sb/fake-bin:$PATH" HOME="$sb/home" \
+    MOCK_DOCKER_LOG="$dlog" MOCK_ALL_LOCAL_IMAGES=1 \
+    MOCK_ACTIVE_TASKS_SEQ_FILE="$seq_file" \
+    sh ./start.sh --upgrade --skip-backup --no-git-pull 2>&1
+)
+rc_u40=$?
+ok_u40=1
+[ "$rc_u40" -ne 0 ] || { fail "U40" "expected upgrade to abort when second active-task check sees new task"; ok_u40=0; }
+assert_contains "U40" "$out_u40" "暂停 web 入口并复查活跃任务" || ok_u40=0
+assert_contains "U40" "$out_u40" "已恢复 web 入口并中止升级" || ok_u40=0
+grep -Eq '^compose .* stop web$' "$dlog" 2>/dev/null || { fail "U40" "expected compose stop web before recheck"; ok_u40=0; }
+grep -Eq '^compose .* start web$' "$dlog" 2>/dev/null || { fail "U40" "expected compose start web to restore ingress on abort"; ok_u40=0; }
+if grep -Eq '^compose .* up -d' "$dlog" 2>/dev/null; then
+  fail "U40" "must not run compose up -d after post-pull active task check fails"
+  ok_u40=0
+fi
+[ "$ok_u40" = "1" ] && pass "U40: 重建前暂停 web 并二次复查任务，遇新任务自动恢复 web 且中止重建"
 
 echo ""
 printf 'Summary: %d passed, %d failed\n' "$PASS_COUNT" "$FAIL_COUNT"
