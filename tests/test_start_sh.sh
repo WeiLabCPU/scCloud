@@ -1324,6 +1324,7 @@ esac
 snap="$sb/data/backups/last-upgrade-snapshot.env"
 [ -f "$snap" ] || { fail "U32" "last-upgrade-snapshot.env missing"; ok_u32=0; }
 grep -q '^PREV_BACKEND_IMAGE_ID=sha256:mock-' "$snap" 2>/dev/null || { fail "U32" "PREV_BACKEND_IMAGE_ID missing in snapshot"; ok_u32=0; }
+grep -Eq 'mariadb-dump .* -uroot ' "$dlog" 2>/dev/null || { fail "U32" "expected mariadb-dump to use -uroot when db-root-password is present"; ok_u32=0; }
 assert_contains "U32" "$out_ok" "升级前数据库备份完成" || ok_u32=0
 [ "$ok_u32" = "1" ] && pass "U32: --upgrade 自动导出 600 权限 SQL 备份并记录升级前镜像快照，备库失败即中止"
 

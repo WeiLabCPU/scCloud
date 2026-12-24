@@ -951,6 +951,14 @@ db_app_pass() {
   printf '%s' "${DB_PASS:-}"
 }
 
+db_root_pass() {
+  if [ -s ./secrets/db-root-password ]; then
+    tr -d '\r\n' < ./secrets/db-root-password
+    return 0
+  fi
+  printf '%s' "${DB_ROOT_PASS:-}"
+}
+
 db_service_running() {
   st=$(svc_status db) || st=""
   echo "$st" | grep -qi '^Up'
@@ -1026,8 +1034,13 @@ backup_database_before_upgrade() {
   if ! db_service_running; then
     die "数据库容器当前未运行，无法完成升级前数据库备份，已中止升级。请先恢复数据库，或确认无需备份后加 --skip-backup 继续。"
   fi
-  pass=$(db_app_pass)
-  [ -n "$pass" ] || die "无法读取数据库密码（./secrets/db-password），升级前备份失败"
+  dump_user="root"
+  dump_pass=$(db_root_pass)
+  if [ -z "$dump_pass" ]; then
+    dump_user="${DB_USER:-sccloud_app}"
+    dump_pass=$(db_app_pass)
+  fi
+  [ -n "$dump_pass" ] || die "无法读取数据库备份密码（./secrets/db-root-password 或 ./secrets/db-password），升级前备份失败"
 
   mkdir -p ./data/backups || die "无法创建备份目录 ./data/backups"
   chmod 700 ./data/backups 2>/dev/null || true
@@ -1039,8 +1052,8 @@ backup_database_before_upgrade() {
   dump_rc=0
   (
     umask 077
-    MYSQL_PWD="$pass" run_compose exec -T -e MYSQL_PWD db mariadb-dump --single-transaction --quick --routines --triggers \
-      -u"${DB_USER:-sccloud_app}" "${DB_NAME:-sccloud_v2}" > "$backup_tmp"
+    MYSQL_PWD="$dump_pass" run_compose exec -T -e MYSQL_PWD db mariadb-dump --single-transaction --quick --routines --triggers \
+      -u"${dump_user}" "${DB_NAME:-sccloud_v2}" > "$backup_tmp"
   ) || dump_rc=$?
 
   if [ "$dump_rc" != "0" ] || [ ! -s "$backup_tmp" ]; then
