@@ -1306,7 +1306,7 @@ out_ok=$(
 )
 rc_ok=$?
 [ "$rc_ok" -eq 0 ] || { fail "U32" "expected --upgrade with backup to succeed, got $rc_ok"; ok_u32=0; }
-backup_sql=$(ls "$sb"/data/backups/sccloud-*.sql 2>/dev/null | head -n 1 || true)
+backup_sql=$(find "$sb/data/backups" -maxdepth 1 -name 'sccloud-*.sql' 2>/dev/null | head -n 1 || true)
 [ -n "$backup_sql" ] && [ -s "$backup_sql" ] || { fail "U32" "expected non-empty SQL backup in ./data/backups/"; ok_u32=0; }
 # shellcheck disable=SC2012
 bk_perm=$(ls -l "$backup_sql" 2>/dev/null | awk '{print $1}')
@@ -1345,7 +1345,8 @@ if command -v git >/dev/null 2>&1; then
       MOCK_ALL_LOCAL_IMAGES=1 \
       sh ./start.sh --upgrade --skip-backup 2>&1
   )
-  [ $? -ne 0 ] || { fail "U33" "expected dirty tree to be rejected"; ok_u33=0; }
+  rc_dirty=$?
+  [ "$rc_dirty" -ne 0 ] || { fail "U33" "expected dirty tree to be rejected"; ok_u33=0; }
   assert_contains "U33" "$out_dirty" "检测到未提交的本地代码改动" || ok_u33=0
   (cd "$sb" && git checkout -- docker-compose.yml >/dev/null 2>&1)
 
@@ -1357,7 +1358,8 @@ if command -v git >/dev/null 2>&1; then
       MOCK_ALL_LOCAL_IMAGES=1 \
       sh ./start.sh --upgrade --skip-backup 2>&1
   )
-  [ $? -ne 0 ] || { fail "U33" "expected non-main branch to be rejected"; ok_u33=0; }
+  rc_branch=$?
+  [ "$rc_branch" -ne 0 ] || { fail "U33" "expected non-main branch to be rejected"; ok_u33=0; }
   assert_contains "U33" "$out_branch" "当前 Git 分支为 'feat/other'" || ok_u33=0
 
   # 3) 干净 main 正常快进拉取
@@ -1368,7 +1370,8 @@ if command -v git >/dev/null 2>&1; then
       MOCK_ALL_LOCAL_IMAGES=1 \
       sh ./start.sh --upgrade --skip-backup 2>&1
   )
-  [ $? -eq 0 ] || { fail "U33" "expected clean main upgrade to succeed"; ok_u33=0; }
+  rc_clean=$?
+  [ "$rc_clean" -eq 0 ] || { fail "U33" "expected clean main upgrade to succeed"; ok_u33=0; }
   assert_contains "U33" "$out_clean" "代码已是最新" || ok_u33=0
   [ "$ok_u33" = "1" ] && pass "U33: --upgrade 拒绝脏工作区与非 main 分支，干净 main 正常同步"
 else
