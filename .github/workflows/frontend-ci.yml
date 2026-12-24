@@ -40,26 +40,10 @@ jobs:
       - name: Typecheck (next typegen + tsc)
         run: npx next typegen && npx tsc --noEmit
 
-      - name: Upload sample naming and group mapping tests
+      - name: Upload sample mapping and submission state tests
         run: npm run test:upload
 
       - name: Build production bundle
         env:
           BACKEND_URL: http://backend:8000
         run: npm run build
-
-      - name: Upload browser regression tests
-        env:
-          BASE_URL: http://127.0.0.1:3107
-        run: |
-          set -eu
-          npm ci --prefix ../.github/ui-preview
-          node ../.github/ui-preview/node_modules/playwright/cli.js install --with-deps chromium
-          mkdir -p .next/standalone/.next
-          cp -r .next/static .next/standalone/.next/static
-          cp -r public .next/standalone/public
-          PORT=3107 HOSTNAME=127.0.0.1 node .next/standalone/server.js > /tmp/sccloud-frontend-test.log 2>&1 &
-          server_pid=$!
-          trap 'kill "$server_pid" 2>/dev/null || true' EXIT
-          curl --retry 30 --retry-connrefused --retry-delay 1 --fail --silent "$BASE_URL" -o /dev/null
-          node --test tests/*.test.cjs

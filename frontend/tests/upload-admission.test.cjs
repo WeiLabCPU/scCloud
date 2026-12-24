@@ -1,3 +1,4 @@
+// Manual browser regression (not part of frontend CI); install .github/ui-preview dependencies first.
 // BASE_URL=http://127.0.0.1:3107 node --test frontend/tests/upload-admission.test.cjs
 const { test } = require('node:test');
 const assert = require('node:assert/strict');

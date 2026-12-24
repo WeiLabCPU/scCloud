@@ -4,8 +4,9 @@
  */
 "use client";
 
-import React, { useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useReducer, useRef, useState } from "react";
 import { createPipeline, listPipelines, type Pipeline } from "../../../lib/pipeline-api";
+import { initialUploadSubmission, uploadSubmissionReducer } from "../../../lib/upload-submission";
 import { IconQuestion } from "../../../components/Icons";
 import Tooltip from "../../../components/Tooltip";
 import AddSampleDropdown from "../../../components/AddSampleDropdown";
@@ -85,8 +86,7 @@ const STATUS_MAP: Record<string, { dot: string; text: string }> = {
 };
 
 export default function PipelineForm({ projectId, projectSpecies, token, onSubmit, uploadedFiles, onUploadedFilesChange, sampleGroups, onSampleGroupsChange, onExportProject }: PipelineFormProps) {
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [{ loading, error }, dispatchSubmission] = useReducer(uploadSubmissionReducer, initialUploadSubmission);
   const [params, setParams] = useState<Record<string, Record<string, unknown>>>(() => {
     const initial = JSON.parse(JSON.stringify(DEFAULT_PARAMS)) as Record<string, Record<string, unknown>>;
     const sp = normalizeSpecies(projectSpecies);
@@ -125,19 +125,20 @@ export default function PipelineForm({ projectId, projectSpecies, token, onSubmi
   const { sampleRows, singleSampleNames } = buildUploadSamplePlan(uploadedFiles);
 
   const submitController = useRef<AbortController | null>(null);
-  const resetSubmission = () => {
+  const submitRequestId = useRef(0);
+  const resetSubmission = useCallback(() => {
     submitController.current?.abort();
     submitController.current = null;
-    setError(null);
-    setLoading(false);
-  };
+    dispatchSubmission({ type: "reset", requestId: ++submitRequestId.current });
+  }, []);
   useEffect(() => {
     resetSubmission();
     return () => {
+      ++submitRequestId.current;
       submitController.current?.abort();
       submitController.current = null;
     };
-  }, [projectId, uploadedFiles]);
+  }, [projectId, uploadedFiles, resetSubmission]);
 
   const updateUploadedFiles = (next: UploadedFile[]) => {
     resetSubmission();
@@ -211,15 +212,15 @@ export default function PipelineForm({ projectId, projectSpecies, token, onSubmi
     e.preventDefault();
 
     if (uploadedFiles.length === 0) {
-      setError("请先上传数据文件");
+      dispatchSubmission({ type: "error", requestId: submitRequestId.current, error: "请先上传数据文件" });
       return;
     }
 
     submitController.current?.abort();
     const controller = new AbortController();
     submitController.current = controller;
-    setLoading(true);
-    setError(null);
+    const requestId = ++submitRequestId.current;
+    dispatchSubmission({ type: "start", requestId });
     setShowHistory(false);
 
     try {
@@ -245,20 +246,19 @@ export default function PipelineForm({ projectId, projectSpecies, token, onSubmi
       }
 
       const response = await createPipeline(token, data, controller.signal);
-      if (controller.signal.aborted || submitController.current !== controller) return;
+      if (controller.signal.aborted || submitRequestId.current !== requestId) return;
       if (!response || !response.pipeline_id) {
         throw new Error("Server returned invalid response");
       }
       onSubmit(response.pipeline_id);
     } catch (err) {
-      if (!controller.signal.aborted && submitController.current === controller) {
-        setError(err instanceof Error ? err.message : "Failed to create pipeline");
-      }
+      dispatchSubmission({ type: "error", requestId,
+        error: err instanceof Error ? err.message : "Failed to create pipeline" });
     } finally {
       if (submitController.current === controller) {
         submitController.current = null;
-        setLoading(false);
       }
+      dispatchSubmission({ type: "finish", requestId });
     }
   };
 
@@ -760,7 +760,10 @@ export default function PipelineForm({ projectId, projectSpecies, token, onSubmi
                     }
                     if (data.length === 0) throw new Error("未解析到有效数据");
                     setAnnoFile({ name: file.name, data: data });
-                  } catch(err) { setError("注释文件解析失败: " + (err instanceof Error ? err.message : "")); }
+                  } catch(err) {
+                    dispatchSubmission({ type: "error", requestId: submitRequestId.current,
+                      error: "注释文件解析失败: " + (err instanceof Error ? err.message : "") });
+                  }
                 }} />
               </label>
               {annoFile && (
