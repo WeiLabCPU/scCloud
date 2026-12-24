@@ -1,5 +1,23 @@
 # Changelog
 
+## [1.3.0](https://github.com/WeiLabCPU/scCloud/compare/v1.2.0...v1.3.0) (2026-12-24)
+
+
+### Features
+
+* **deploy:** add one-click upgrade, GHCR mirror pull, and fail-fast DB migrations ([#169](https://github.com/WeiLabCPU/scCloud/issues/169)) ([df187e9](https://github.com/WeiLabCPU/scCloud/commit/df187e96b10d226a0af2f2f7e1b50ca528acaa00))
+
+
+### Bug Fixes
+
+* **upload:** 修复六种数据格式上传解析及多文件合并问题 ([#167](https://github.com/WeiLabCPU/scCloud/issues/167)) ([2fd990b](https://github.com/WeiLabCPU/scCloud/commit/2fd990b721ff7b49e4aa779dfa6dffd07c5df6e8))
+
+
+### Documentation
+
+* **lessons:** nightly review through df187e9 ([7856170](https://github.com/WeiLabCPU/scCloud/commit/7856170864388b50865525ccca8aa8121aaa5a8e))
+* **lessons:** nightly review through f412d0e ([13ce91d](https://github.com/WeiLabCPU/scCloud/commit/13ce91d2de85e0edb6ed1d9bf7d275167bb5931c))
+
 ## [1.2.0](https://github.com/WeiLabCPU/scCloud/compare/v1.1.0...v1.2.0) (2026-12-22)
 
 
