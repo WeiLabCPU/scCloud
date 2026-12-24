@@ -1,0 +1,89 @@
+{
+  "summary": "本次修改统一登录、注册和游客升级后的认证数据写入，并在成功认证后清除当前标签页的退出标记。工作台增加会话检查与角色同步，退出操作改为统一清理当前标签页状态后跳转。",
+  "mismatch": "",
+  "unseen": "退出标记清除、账号切换后的存储隔离和工作台跳转属于浏览器会话状态，无法仅从当前 DOM 直接观察。",
+  "comparison": true,
+  "scenes": [
+    {
+      "title": "登录页面打开认证表单",
+      "shots": [
+        {
+          "file": "01-landing-before-auth-after.png",
+          "caption": "查看公开登录页面的认证入口",
+          "width": 2560,
+          "beforeFile": "01-landing-before-auth-before.png"
+        },
+        {
+          "file": "02-login-modal-open-after.png",
+          "caption": "查看登录表单区域",
+          "width": 2560,
+          "beforeFile": "02-login-modal-open-before.png"
+        },
+        {
+          "file": "03-login-form-filled-after.png",
+          "caption": "查看已填写的登录表单",
+          "width": 2560,
+          "beforeFile": "03-login-form-filled-before.png"
+        }
+      ]
+    },
+    {
+      "title": "游客入口与账号升级表单",
+      "shots": [
+        {
+          "file": "04-guest-dashboard-after.png",
+          "caption": "查看游客工作台页面",
+          "width": 2560,
+          "beforeFile": "04-guest-dashboard-before.png"
+        },
+        {
+          "file": "05-guest-user-menu-after.png",
+          "caption": "查看用户菜单中的账号操作区域",
+          "width": 1200,
+          "beforeFile": "05-guest-user-menu-before.png"
+        },
+        {
+          "file": "06-upgrade-register-modal-after.png",
+          "caption": "查看游客升级注册表单",
+          "width": 2560,
+          "beforeFile": "06-upgrade-register-modal-before.png"
+        },
+        {
+          "file": "07-upgrade-register-filled-after.png",
+          "caption": "查看已填写的账号升级注册表单",
+          "width": 2560,
+          "beforeFile": "07-upgrade-register-filled-before.png"
+        }
+      ]
+    }
+  ],
+  "video": "preview.mp4",
+  "webp": "preview.webp",
+  "poster": "poster.png",
+  "durationSec": 41,
+  "tokenUsage": {
+    "calls": 1,
+    "reported_calls": 1,
+    "prompt_tokens": 20097,
+    "cached_tokens": 0,
+    "completion_tokens": 2554,
+    "reasoning_tokens": 1701,
+    "total_tokens": 22651,
+    "turns": [
+      {
+        "label": "plan-attempt-1",
+        "model": "gpt-5.6-luna",
+        "prompt_tokens": 20097,
+        "cached_tokens": 0,
+        "completion_tokens": 2554,
+        "reasoning_tokens": 1701,
+        "total_tokens": 22651,
+        "has_usage": true
+      }
+    ]
+  },
+  "repaired": [],
+  "errors": [],
+  "leak": false,
+  "skipped": null
+}

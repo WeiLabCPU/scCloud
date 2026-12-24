@@ -1,0 +1,139 @@
+{
+  "summary": "全流程分析表单在输入文件变化或项目切换时会重置提交状态并清除旧错误，同时取消旧的提交请求。后端预检、QC 入队和解析计数改为依据当前选择文件及其版本估算。",
+  "mismatch": "",
+  "unseen": "实时 DOM 未展示大文件被拒绝后更换小文件以及延迟响应覆盖新状态的专门场景；真实上传与请求竞态仍需在对应交互中观察。",
+  "comparison": true,
+  "scenes": [
+    {
+      "title": "分析表单中的输入文件切换",
+      "shots": [
+        {
+          "file": "01-initial-input-file-list-after.png",
+          "caption": "查看全流程分析表单中的当前输入文件列表",
+          "width": 2560,
+          "beforeFile": "01-initial-input-file-list-before.png"
+        },
+        {
+          "file": "02-after-file-removal-after.png",
+          "caption": "查看当前输入文件表格与分析表单区域",
+          "width": 2560,
+          "beforeFile": "02-after-file-removal-before.png"
+        },
+        {
+          "file": "03-project-file-picker-after.png",
+          "caption": "查看项目文件选择区域",
+          "width": 2560,
+          "beforeFile": "03-project-file-picker-before.png"
+        },
+        {
+          "file": "04-refreshed-input-form-after.png",
+          "caption": "查看当前输入文件与全流程分析表单",
+          "width": 2560,
+          "beforeFile": "04-refreshed-input-form-before.png"
+        }
+      ]
+    }
+  ],
+  "video": "preview.mp4",
+  "webp": "preview.webp",
+  "poster": "poster.png",
+  "durationSec": 17,
+  "tokenUsage": {
+    "calls": 8,
+    "reported_calls": 8,
+    "prompt_tokens": 265910,
+    "cached_tokens": 212537,
+    "completion_tokens": 6767,
+    "reasoning_tokens": 4329,
+    "total_tokens": 272677,
+    "turns": [
+      {
+        "label": "plan-attempt-1",
+        "model": "gpt-5.6-luna",
+        "prompt_tokens": 30218,
+        "cached_tokens": 0,
+        "completion_tokens": 1570,
+        "reasoning_tokens": 949,
+        "total_tokens": 31788,
+        "has_usage": true
+      },
+      {
+        "label": "repair-attempt-1-s1-r1",
+        "model": "gpt-5.6-luna",
+        "prompt_tokens": 34019,
+        "cached_tokens": 30215,
+        "completion_tokens": 415,
+        "reasoning_tokens": 153,
+        "total_tokens": 34434,
+        "has_usage": true
+      },
+      {
+        "label": "repair-attempt-1-s1-r2",
+        "model": "gpt-5.6-luna",
+        "prompt_tokens": 34028,
+        "cached_tokens": 30215,
+        "completion_tokens": 736,
+        "reasoning_tokens": 516,
+        "total_tokens": 34764,
+        "has_usage": true
+      },
+      {
+        "label": "repair-attempt-1-s1-r3",
+        "model": "gpt-5.6-luna",
+        "prompt_tokens": 33980,
+        "cached_tokens": 30215,
+        "completion_tokens": 610,
+        "reasoning_tokens": 373,
+        "total_tokens": 34590,
+        "has_usage": true
+      },
+      {
+        "label": "repair-attempt-1-s1-r4",
+        "model": "gpt-5.6-luna",
+        "prompt_tokens": 33910,
+        "cached_tokens": 30215,
+        "completion_tokens": 696,
+        "reasoning_tokens": 466,
+        "total_tokens": 34606,
+        "has_usage": true
+      },
+      {
+        "label": "plan-attempt-2",
+        "model": "gpt-5.6-luna",
+        "prompt_tokens": 30734,
+        "cached_tokens": 30215,
+        "completion_tokens": 1959,
+        "reasoning_tokens": 1353,
+        "total_tokens": 32693,
+        "has_usage": true
+      },
+      {
+        "label": "repair-attempt-2-s1-r1",
+        "model": "gpt-5.6-luna",
+        "prompt_tokens": 34524,
+        "cached_tokens": 30731,
+        "completion_tokens": 543,
+        "reasoning_tokens": 349,
+        "total_tokens": 35067,
+        "has_usage": true
+      },
+      {
+        "label": "repair-attempt-2-s1-r2",
+        "model": "gpt-5.6-luna",
+        "prompt_tokens": 34497,
+        "cached_tokens": 30731,
+        "completion_tokens": 238,
+        "reasoning_tokens": 170,
+        "total_tokens": 34735,
+        "has_usage": true
+      }
+    ]
+  },
+  "repaired": [
+    "分析表单中的输入文件切换 · click tr:has(td[title=\"demo_subset.rds\"]) button: refused dangerous click: \"移除\"",
+    "分析表单中的输入文件切换 · click button: nothing visible matches button with \"demo_subset.rds\" (0 total)"
+  ],
+  "errors": [],
+  "leak": false,
+  "skipped": null
+}

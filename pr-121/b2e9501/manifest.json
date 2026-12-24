@@ -1,0 +1,43 @@
+{
+  "summary": "SCENIC 参数页新增 GENIE3 训练细胞数和树数输入项，并将并行核数默认值调整为 16，同时更新网络推断说明文字。后端增加了相关参数转发、分片推断与进度回报逻辑。",
+  "mismatch": "PR 描述提到 genie3_cores 可在参数页独立调整，但前端差异中未新增独立的 GENIE3 核数输入，仅提供通用“并行核数”。",
+  "unseen": "GENIE3 分片进度回报、后端参数转发、AUCell 评分及 SCENIC 后续结果无法仅由当前 DOM 验证，本录制不启动耗时的 SCENIC 任务。",
+  "comparison": true,
+  "scenes": [
+    {
+      "title": "展开 SCENIC 参数区域",
+      "shots": [
+        {
+          "file": "01-completed-analysis-before-reconfigure-after.png",
+          "caption": "查看已完成流程页面",
+          "width": 2560,
+          "beforeFile": "01-completed-analysis-before-reconfigure-before.png"
+        },
+        {
+          "file": "02-phase2-configuration-page-after.png",
+          "caption": "查看后续分析模块配置区域",
+          "width": 2560,
+          "beforeFile": "02-phase2-configuration-page-before.png"
+        },
+        {
+          "file": "03-scenic-genie3-default-parameters-after.png",
+          "caption": "查看 SCENIC 参数区域",
+          "width": 2560,
+          "beforeFile": "03-scenic-genie3-default-parameters-before.png"
+        }
+      ]
+    }
+  ],
+  "video": "preview.mp4",
+  "webp": "preview.webp",
+  "poster": "poster.png",
+  "durationSec": 25,
+  "repaired": [
+    "展开 SCENIC 参数区域 · click button: nothing visible matches button with \"转录因子调控分析\" (0 total)",
+    "展开 SCENIC 参数区域 · scroll : nothing visible matches 转录因子调控分析 (0 total)",
+    "展开 SCENIC 参数区域 · scroll : nothing visible matches bottom (0 total)"
+  ],
+  "errors": [],
+  "leak": false,
+  "skipped": null
+}

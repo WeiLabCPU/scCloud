@@ -1,0 +1,128 @@
+{
+  "summary": "上传流程现在会在确认使用前完成文件解析，并提供解析失败后的直接重试入口；文件大小按 B、KB、MB 格式展示。样本表与项目文件选择流程同步支持未解析状态、多文件样本命名和分组映射。",
+  "mismatch": "",
+  "unseen": "未录制实际本地文件上传、解析失败及重新解析流程；当前种子数据和可用录制步骤中未提供稳定触发这些状态的入口。",
+  "comparison": true,
+  "scenes": [
+    {
+      "title": "参数页添加项目文件",
+      "shots": [
+        {
+          "file": "01-analysis-form-sample-table-after.png",
+          "caption": "查看全流程分析参数页中的样本表与文件大小区域",
+          "width": 2560,
+          "beforeFile": "01-analysis-form-sample-table-before.png"
+        },
+        {
+          "file": "02-add-sample-menu-after.png",
+          "caption": "查看添加样本菜单中的文件来源选项",
+          "width": 2560,
+          "beforeFile": "02-add-sample-menu-before.png"
+        },
+        {
+          "file": "03-project-files-modal-after.png",
+          "caption": "查看项目文件列表及其大小显示区域",
+          "width": 2560,
+          "beforeFile": "03-project-files-modal-before.png"
+        },
+        {
+          "file": "04-project-file-selected-after.png",
+          "caption": "查看选择项目文件后的列表状态",
+          "width": 2560,
+          "beforeFile": "04-project-file-selected-before.png"
+        },
+        {
+          "file": "05-sample-table-after-add-after.png",
+          "caption": "查看添加文件后的样本表与分组区域",
+          "width": 2560,
+          "beforeFile": "05-sample-table-after-add-before.png"
+        }
+      ]
+    },
+    {
+      "title": "打开数据文件上传窗口",
+      "shots": [
+        {
+          "file": "06-file-upload-modal-after.png",
+          "caption": "查看支持格式与文件选择区域",
+          "width": 2560,
+          "beforeFile": "06-file-upload-modal-before.png"
+        }
+      ]
+    }
+  ],
+  "video": "preview.mp4",
+  "webp": "preview.webp",
+  "poster": "poster.png",
+  "durationSec": 28,
+  "tokenUsage": {
+    "calls": 5,
+    "reported_calls": 5,
+    "prompt_tokens": 218652,
+    "cached_tokens": 163348,
+    "completion_tokens": 3032,
+    "reasoning_tokens": 1933,
+    "total_tokens": 221684,
+    "turns": [
+      {
+        "label": "plan-attempt-1",
+        "model": "gpt-5.6-luna",
+        "prompt_tokens": 40840,
+        "cached_tokens": 0,
+        "completion_tokens": 2112,
+        "reasoning_tokens": 1418,
+        "total_tokens": 42952,
+        "has_usage": true
+      },
+      {
+        "label": "repair-attempt-1-s1-r1",
+        "model": "gpt-5.6-luna",
+        "prompt_tokens": 44616,
+        "cached_tokens": 40837,
+        "completion_tokens": 312,
+        "reasoning_tokens": 98,
+        "total_tokens": 44928,
+        "has_usage": true
+      },
+      {
+        "label": "repair-attempt-1-s1-r2",
+        "model": "gpt-5.6-luna",
+        "prompt_tokens": 44384,
+        "cached_tokens": 40837,
+        "completion_tokens": 169,
+        "reasoning_tokens": 120,
+        "total_tokens": 44553,
+        "has_usage": true
+      },
+      {
+        "label": "repair-attempt-1-s2-r1",
+        "model": "gpt-5.6-luna",
+        "prompt_tokens": 44400,
+        "cached_tokens": 40837,
+        "completion_tokens": 350,
+        "reasoning_tokens": 268,
+        "total_tokens": 44750,
+        "has_usage": true
+      },
+      {
+        "label": "repair-attempt-1-s2-r2",
+        "model": "gpt-5.6-luna",
+        "prompt_tokens": 44412,
+        "cached_tokens": 40837,
+        "completion_tokens": 89,
+        "reasoning_tokens": 29,
+        "total_tokens": 44501,
+        "has_usage": true
+      }
+    ]
+  },
+  "repaired": [
+    "参数页添加项目文件 · click button: nothing visible matches button with \"添加样本\" (0 total)",
+    "参数页添加项目文件 · click button: nothing visible matches button with \"确认添加\" (0 total)",
+    "打开数据文件上传窗口 · click button: nothing visible matches button with \"添加样本\" (0 total)",
+    "打开数据文件上传窗口 · click button: nothing visible matches button with \"上传新文件\" (0 total)"
+  ],
+  "errors": [],
+  "leak": false,
+  "skipped": null
+}

@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>#150 scCloud 界面预览 · d9f2cb8</title>
+<style>
+  :root{color-scheme:light dark;--bg:#faf7f2;--fg:#1f1c18;--muted:#6b6257;--card:#fff;--line:#e4ddd3;--accent:#c86019}
+  @media(prefers-color-scheme:dark){:root{--bg:#15120f;--fg:#f4efe8;--muted:#a99f93;--card:#211c17;--line:#362e26;--accent:#e07828}}
+  body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.6 -apple-system,"Segoe UI","PingFang SC","Noto Sans CJK SC",sans-serif}
+  main{max-width:1360px;margin:0 auto;padding:28px 18px 64px}
+  h1{font-size:22px;margin:0 0 6px}
+  .meta{color:var(--muted);font-size:13px;margin:0 0 22px}
+  a{color:var(--accent)}
+  figure{margin:0 0 28px;background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px;box-shadow:0 4px 16px rgba(0,0,0,.06)}
+  video,img{display:block;width:100%;height:auto;border-radius:8px;background:#000}
+  figcaption{color:var(--muted);font-size:13px;margin-top:10px;text-align:center}
+  .warn{border-left:4px solid var(--accent);padding:10px 14px;background:var(--card);border-radius:8px;margin-bottom:20px;font-size:13px}
+  .compare-grid{display:grid;grid-template-columns:1fr 1fr;gap:12px}.compare-col{min-width:0}.compare-tag{font-size:12px;font-weight:600;color:var(--muted);margin:0 0 6px;text-align:center}@media(max-width:760px){.compare-grid{grid-template-columns:1fr}}
+</style>
+<main>
+  <h1>#150 界面与端到端流程预览</h1>
+  <p class="meta">commit d9f2cb8 · <a href="https://github.com/WeiLabCPU/scCloud/pull/150">返回 PR</a></p>
+  
+  <figure><video src="preview.mp4" controls autoplay muted playsinline poster="poster.png"></video></figure>
+  <figure><div class="compare-grid"><div class="compare-col"><div class="compare-tag">修改前（主干）</div><img src="01-dataset-catalog-before.png" alt="修改前：查看单细胞数据集目录与内置数据筛选区"></div><div class="compare-col"><div class="compare-tag">修改后（当前 PR）</div><img src="01-dataset-catalog-after.png" alt="修改后：查看单细胞数据集目录与内置数据筛选区"></div></div><figcaption>数据集目录与详情页 · 查看单细胞数据集目录与内置数据筛选区</figcaption></figure>
+  <figure><div class="compare-grid"><div class="compare-col"><div class="compare-tag">修改前（主干）</div><img src="02-dataset-detail-before.png" alt="修改前：查看内置数据集详情与分析入口"></div><div class="compare-col"><div class="compare-tag">修改后（当前 PR）</div><img src="02-dataset-detail-after.png" alt="修改后：查看内置数据集详情与分析入口"></div></div><figcaption>数据集目录与详情页 · 查看内置数据集详情与分析入口</figcaption></figure>
+  <figure><div class="compare-grid"><div class="compare-col"><div class="compare-tag">修改前（主干）</div><img src="03-dataset-analysis-entry-before.png" alt="修改前：查看直接分析后的项目页面"></div><div class="compare-col"><div class="compare-tag">修改后（当前 PR）</div><img src="03-dataset-analysis-entry-after.png" alt="修改后：查看直接分析后的项目页面"></div></div><figcaption>数据集目录与详情页 · 查看直接分析后的项目页面</figcaption></figure>
+  <figure><div class="compare-grid"><div class="compare-col"><div class="compare-tag">修改前（主干）</div><img src="04-analysis-form-before-picker-before.png" alt="修改前：查看分析表单中的样本表与数据集入口"></div><div class="compare-col"><div class="compare-tag">修改后（当前 PR）</div><img src="04-analysis-form-before-picker-after.png" alt="修改后：查看分析表单中的样本表与数据集入口"></div></div><figcaption>分析表单添加内置数据 · 查看分析表单中的样本表与数据集入口</figcaption></figure>
+  <figure><div class="compare-grid"><div class="compare-col"><div class="compare-tag">修改前（主干）</div><img src="05-builtin-dataset-picker-before.png" alt="修改前：查看内置数据集选择面板"></div><div class="compare-col"><div class="compare-tag">修改后（当前 PR）</div><img src="05-builtin-dataset-picker-after.png" alt="修改后：查看内置数据集选择面板"></div></div><figcaption>分析表单添加内置数据 · 查看内置数据集选择面板</figcaption></figure>
+  <figure><div class="compare-grid"><div class="compare-col"><div class="compare-tag">修改前（主干）</div><img src="06-builtin-dataset-added-before.png" alt="修改前：查看添加数据集后的样本表"></div><div class="compare-col"><div class="compare-tag">修改后（当前 PR）</div><img src="06-builtin-dataset-added-after.png" alt="修改后：查看添加数据集后的样本表"></div></div><figcaption>分析表单添加内置数据 · 查看添加数据集后的样本表</figcaption></figure>
+  <figure><div class="compare-grid"><div class="compare-col"><div class="compare-tag">修改前（主干）</div><img src="07-completed-analysis-diff-before.png" alt="修改前：查看已完成分析中的差异基因步骤"></div><div class="compare-col"><div class="compare-tag">修改后（当前 PR）</div><img src="07-completed-analysis-diff-after.png" alt="修改后：查看已完成分析中的差异基因步骤"></div></div><figcaption>分析结果步骤与散点图区域 · 查看已完成分析中的差异基因步骤</figcaption></figure>
+  <figure><div class="compare-grid"><div class="compare-col"><div class="compare-tag">修改前（主干）</div><img src="08-reduction-clustering-result-before.png" alt="修改前：查看降维与聚类结果区域"></div><div class="compare-col"><div class="compare-tag">修改后（当前 PR）</div><img src="08-reduction-clustering-result-after.png" alt="修改后：查看降维与聚类结果区域"></div></div><figcaption>分析结果步骤与散点图区域 · 查看降维与聚类结果区域</figcaption></figure>
+  <figure><div class="compare-grid"><div class="compare-col"><div class="compare-tag">修改前（主干）</div><img src="09-single-cluster-feature-distribution-before.png" alt="修改前：查看单簇特征分布图区域"></div><div class="compare-col"><div class="compare-tag">修改后（当前 PR）</div><img src="09-single-cluster-feature-distribution-after.png" alt="修改后：查看单簇特征分布图区域"></div></div><figcaption>分析结果步骤与散点图区域 · 查看单簇特征分布图区域</figcaption></figure>
+</main>
+</html>

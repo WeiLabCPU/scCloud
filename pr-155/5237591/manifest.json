@@ -1,0 +1,129 @@
+{
+  "summary": "本次改动统一了质控与聚类结果中的样本/分组配色，增加了紧凑可滚动图例、可滚动统计表及带图例的下载布局，并增强了单元素结果数据的前端兼容处理。同时，降维方法选项移除了 PCA。",
+  "mismatch": "",
+  "unseen": "稀疏矩阵与 Monocle 延迟物化属于后端运行行为，未纳入画面步骤；下载文件的实际内容也未在浏览器中打开核验。",
+  "comparison": true,
+  "scenes": [
+    {
+      "title": "质控结果标签页",
+      "shots": [
+        {
+          "file": "01-qc-filter-result-after.png",
+          "caption": "查看质控结果区域",
+          "width": 2560,
+          "beforeFile": "01-qc-filter-result-before.png"
+        },
+        {
+          "file": "02-qc-sample-correlation-after.png",
+          "caption": "查看样本相关性图与图例区域",
+          "width": 2560,
+          "beforeFile": "02-qc-sample-correlation-before.png"
+        },
+        {
+          "file": "03-qc-mito-table-after.png",
+          "caption": "查看样本线粒体分布表区域",
+          "width": 2560,
+          "beforeFile": "03-qc-mito-table-before.png"
+        },
+        {
+          "file": "04-qc-umi-table-after.png",
+          "caption": "查看 UMI/Gene 统计表区域",
+          "width": 2560,
+          "beforeFile": "04-qc-umi-table-before.png"
+        }
+      ]
+    },
+    {
+      "title": "聚类图结果标签页",
+      "shots": [
+        {
+          "file": "05-cluster-result-overview-after.png",
+          "caption": "查看聚类结果区域",
+          "width": 2560,
+          "beforeFile": "05-cluster-result-overview-before.png"
+        },
+        {
+          "file": "06-cluster-batch-plot-after.png",
+          "caption": "查看批次聚类图与图例区域",
+          "width": 2560,
+          "beforeFile": "06-cluster-batch-plot-before.png"
+        },
+        {
+          "file": "07-cluster-group-plot-after.png",
+          "caption": "查看分组 UMAP 图与分组图例区域",
+          "width": 2560,
+          "beforeFile": "07-cluster-group-plot-before.png"
+        }
+      ]
+    },
+    {
+      "title": "分析参数中的降维方法",
+      "shots": [
+        {
+          "file": "08-reduction-method-field-after.png",
+          "caption": "查看降维方法参数区域",
+          "width": 2560,
+          "beforeFile": "08-reduction-method-field-before.png"
+        },
+        {
+          "file": "09-reduction-method-selected-after.png",
+          "caption": "查看降维方法选择控件",
+          "width": 2560,
+          "beforeFile": "09-reduction-method-selected-before.png"
+        }
+      ]
+    }
+  ],
+  "video": "preview.mp4",
+  "webp": "preview.webp",
+  "poster": "poster.png",
+  "durationSec": 66,
+  "tokenUsage": {
+    "calls": 3,
+    "reported_calls": 3,
+    "prompt_tokens": 81668,
+    "cached_tokens": 50004,
+    "completion_tokens": 2912,
+    "reasoning_tokens": 1814,
+    "total_tokens": 84580,
+    "turns": [
+      {
+        "label": "plan-attempt-1",
+        "model": "gpt-5.6-luna",
+        "prompt_tokens": 25005,
+        "cached_tokens": 0,
+        "completion_tokens": 2230,
+        "reasoning_tokens": 1269,
+        "total_tokens": 27235,
+        "has_usage": true
+      },
+      {
+        "label": "repair-attempt-1-s2-r1",
+        "model": "gpt-5.6-luna",
+        "prompt_tokens": 27948,
+        "cached_tokens": 25002,
+        "completion_tokens": 105,
+        "reasoning_tokens": 41,
+        "total_tokens": 28053,
+        "has_usage": true
+      },
+      {
+        "label": "repair-attempt-1-s3-r1",
+        "model": "gpt-5.6-luna",
+        "prompt_tokens": 28715,
+        "cached_tokens": 25002,
+        "completion_tokens": 577,
+        "reasoning_tokens": 504,
+        "total_tokens": 29292,
+        "has_usage": true
+      }
+    ]
+  },
+  "repaired": [
+    "聚类图结果标签页 · click button: nothing visible matches button with \"分组聚类\" (0 total)",
+    "分析参数中的降维方法 · select select: locator.selectOption: Timeout 30000ms exceeded."
+  ],
+  "errors": [],
+  "leak": false,
+  "skipped": null
+}

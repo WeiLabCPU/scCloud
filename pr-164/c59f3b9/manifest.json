@@ -1,0 +1,115 @@
+{
+  "summary": "WGCNA 结果组件新增按细胞类型展示统计信息、部分完成和单模块提示，并增加图表与数据文件标签页切换；同时适配新的模块特征图文件命名。",
+  "mismatch": "",
+  "unseen": "实时 DOM 仅展示已完成的 Phase 1/2 结果，WGCNA 分析步骤当前标记为禁用，无法在本次录制中查看 WGCNA 结果、单模块提示、部分完成提示或标签页内容。",
+  "comparison": true,
+  "scenes": [
+    {
+      "title": "查看差异基因步骤",
+      "shots": [
+        {
+          "file": "01-completed-analysis-pipeline-after.png",
+          "caption": "查看已完成分析流程",
+          "width": 2560,
+          "beforeFile": "01-completed-analysis-pipeline-before.png"
+        },
+        {
+          "file": "02-differential-gene-step-after.png",
+          "caption": "查看差异基因结果区域",
+          "width": 2560,
+          "beforeFile": "02-differential-gene-step-before.png"
+        }
+      ]
+    },
+    {
+      "title": "打开后续分析配置",
+      "shots": [
+        {
+          "file": "03-follow-up-analysis-configuration-after.png",
+          "caption": "查看后续分析配置区域",
+          "width": 2560,
+          "beforeFile": "03-follow-up-analysis-configuration-before.png"
+        }
+      ]
+    }
+  ],
+  "video": "preview.mp4",
+  "webp": "preview.webp",
+  "poster": "poster.png",
+  "durationSec": 9,
+  "tokenUsage": {
+    "calls": 6,
+    "reported_calls": 6,
+    "prompt_tokens": 149260,
+    "cached_tokens": 123953,
+    "completion_tokens": 2854,
+    "reasoning_tokens": 1456,
+    "total_tokens": 152114,
+    "turns": [
+      {
+        "label": "plan-attempt-1",
+        "model": "gpt-5.6-luna",
+        "prompt_tokens": 22607,
+        "cached_tokens": 1060,
+        "completion_tokens": 1387,
+        "reasoning_tokens": 846,
+        "total_tokens": 23994,
+        "has_usage": true
+      },
+      {
+        "label": "repair-attempt-1-s2-r1",
+        "model": "gpt-5.6-luna",
+        "prompt_tokens": 25898,
+        "cached_tokens": 22604,
+        "completion_tokens": 177,
+        "reasoning_tokens": 64,
+        "total_tokens": 26075,
+        "has_usage": true
+      },
+      {
+        "label": "repair-attempt-1-s2-r2",
+        "model": "gpt-5.6-luna",
+        "prompt_tokens": 25898,
+        "cached_tokens": 25895,
+        "completion_tokens": 188,
+        "reasoning_tokens": 75,
+        "total_tokens": 26086,
+        "has_usage": true
+      },
+      {
+        "label": "repair-attempt-1-s2-r3",
+        "model": "gpt-5.6-luna",
+        "prompt_tokens": 25898,
+        "cached_tokens": 25895,
+        "completion_tokens": 193,
+        "reasoning_tokens": 80,
+        "total_tokens": 26091,
+        "has_usage": true
+      },
+      {
+        "label": "repair-attempt-1-s2-r4",
+        "model": "gpt-5.6-luna",
+        "prompt_tokens": 25898,
+        "cached_tokens": 25895,
+        "completion_tokens": 182,
+        "reasoning_tokens": 69,
+        "total_tokens": 26080,
+        "has_usage": true
+      },
+      {
+        "label": "plan-attempt-2",
+        "model": "gpt-5.6-luna",
+        "prompt_tokens": 23061,
+        "cached_tokens": 22604,
+        "completion_tokens": 727,
+        "reasoning_tokens": 322,
+        "total_tokens": 23788,
+        "has_usage": true
+      }
+    ]
+  },
+  "repaired": [],
+  "errors": [],
+  "leak": false,
+  "skipped": null
+}

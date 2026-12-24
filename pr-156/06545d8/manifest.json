@@ -1,0 +1,83 @@
+{
+  "summary": "前端为 PipelineView 的单步骤重跑增加了立即显示的进度状态，并将重跑任务与当前 Pipeline 关联以处理运行中任务。ProgressTracker 同时补充了任务取消状态的提示与收尾处理。",
+  "mismatch": "",
+  "unseen": "当前 live DOM 中的 Pipeline 已完成且没有失败或运行中的步骤，因此无法从现有状态触发「重新运行」按钮、重跑进度条或 409 冲突跟踪界面；后端自动续跑及 R/JAGS 运行时改动也无法通过当前页面直接观察。",
+  "comparison": true,
+  "scenes": [
+    {
+      "title": "分析流程中查看降维与聚类步骤",
+      "shots": [
+        {
+          "file": "01-completed-pipeline-overview-after.png",
+          "caption": "查看已完成的全流程分析区域",
+          "width": 2560,
+          "beforeFile": "01-completed-pipeline-overview-before.png"
+        },
+        {
+          "file": "02-reduce-cluster-step-after.png",
+          "caption": "查看降维与聚类步骤内容区",
+          "width": 2560,
+          "beforeFile": "02-reduce-cluster-step-before.png"
+        },
+        {
+          "file": "03-reduce-result-area-after.png",
+          "caption": "查看数据降维结果区域",
+          "width": 2560,
+          "beforeFile": "03-reduce-result-area-before.png"
+        },
+        {
+          "file": "04-cluster-result-area-after.png",
+          "caption": "查看批次聚类结果区域",
+          "width": 2560,
+          "beforeFile": "04-cluster-result-area-before.png"
+        }
+      ]
+    },
+    {
+      "title": "分析流程中查看差异基因标签页",
+      "shots": [
+        {
+          "file": "05-markers-overview-after.png",
+          "caption": "查看差异基因步骤区域",
+          "width": 2560,
+          "beforeFile": "05-markers-overview-before.png"
+        },
+        {
+          "file": "06-single-cluster-marker-distribution-after.png",
+          "caption": "查看单簇特征分布图标签页内容",
+          "width": 2560,
+          "beforeFile": "06-single-cluster-marker-distribution-before.png"
+        }
+      ]
+    }
+  ],
+  "video": "preview.mp4",
+  "webp": "preview.webp",
+  "poster": "poster.png",
+  "durationSec": 17,
+  "tokenUsage": {
+    "calls": 1,
+    "reported_calls": 1,
+    "prompt_tokens": 23241,
+    "cached_tokens": 0,
+    "completion_tokens": 1811,
+    "reasoning_tokens": 1152,
+    "total_tokens": 25052,
+    "turns": [
+      {
+        "label": "plan-attempt-1",
+        "model": "gpt-5.6-luna",
+        "prompt_tokens": 23241,
+        "cached_tokens": 0,
+        "completion_tokens": 1811,
+        "reasoning_tokens": 1152,
+        "total_tokens": 25052,
+        "has_usage": true
+      }
+    ]
+  },
+  "repaired": [],
+  "errors": [],
+  "leak": false,
+  "skipped": null
+}
