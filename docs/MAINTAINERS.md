@@ -43,7 +43,7 @@
 
 默认拉取与 CI 自动发布均使用组织命名空间 `ghcr.io/weilabcpu/...`（`sccloud-frontend`、`sccloud-backend`、`sccloud-r-engine` 均已设为 Public 并关联 `WeiLabCPU/scCloud`，支持匿名拉取）。`start.sh` 与 `scripts/setup-wizard.sh` 会将旧 `.env` 中的 `ghcr.io/zyzhou-saffron/*` 或 `ghcr.io/cangiolo/*` 自动迁移至 `ghcr.io/weilabcpu/*`。
 
-国内节点直连 GHCR 较慢时，可在 `.env` 中配置 `GHCR_MIRROR=ghcr.nju.edu.cn` 或传参 `sh ./start.sh --mirror ghcr.nju.edu.cn`（拉取后自动 `docker tag` 回 `ghcr.io/weilabcpu/*`，无需重启 `dockerd`，镜像站异常时自动回退直连）。
+国内节点直连 GHCR 较慢时，可在 `.env` 中配置 `GHCR_MIRROR`（支持逗号分隔主备多个镜像站，如 `GHCR_MIRROR=ghcr.nju.edu.cn,ghcr.1ms.run,ghcr.chenby.cn,ghcr.dockerproxy.net`）或传参 `sh ./start.sh --mirror <hosts>`（拉取后自动 `docker tag` 回 `ghcr.io/weilabcpu/*`，无需重启 `dockerd`，前序镜像站异常时按序切换并在全失败后自动回退直连）。
 
 日常线上升级请运行 `sh ./start.sh --upgrade`（或 `sh ./scripts/sccloud-ops.sh upgrade`）：脚本会依次检查当前无 `pending/running` 任务、将数据库热备到 `./data/backups/`、快进同步 `main` 代码、忽略旧离线 R 包并拉取最新镜像、记录升级前镜像快照、重启并校验 `r-engine-worker` 的 `BRPOP scc:heavyqueue` 就绪状态。后端容器启动阶段统一在 `backend/app/main.py` 单次执行 Alembic 迁移，失败直接中止启动（不再静默吞错）。
 

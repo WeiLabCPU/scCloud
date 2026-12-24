@@ -3,7 +3,7 @@
 # 用法：
 #   sh ./start.sh                   # 默认：检查环境 → 拉取预构建镜像 → 启动服务
 #   sh ./start.sh --upgrade         # 一键安全升级：查活跃任务 → 备库 → 同步 main → 拉最新镜像 → 重建并验收
-#   sh ./start.sh --mirror <host>   # 通过 GHCR 镜像站拉取并 retag（如 ghcr.nju.edu.cn），失败自动回退直连
+#   sh ./start.sh --mirror <hosts>  # 通过 GHCR 镜像站拉取并 retag（支持逗号分隔主备多个，如 ghcr.nju.edu.cn,ghcr.1ms.run），全失败自动回退直连
 #   sh ./start.sh --doctor          # 只读环境体检（不改 .env、不拉镜像、不启容器）
 #   sh ./start.sh --sync-proxy      # 将终端代理同步到 Docker daemon（sccloud-proxy.conf）并重启后启动
 #   sh ./start.sh --clear-proxy     # 清理 sccloud-proxy.conf 并重启 Docker daemon 恢复直连
@@ -80,7 +80,7 @@ while [ "$#" -gt 0 ]; do
   --force-upgrade    配合 --upgrade 使用：存在 pending/running 任务时仍强制升级
   --skip-backup      配合 --upgrade 使用：跳过升级前自动数据库备份
   --no-git-pull      配合 --upgrade 使用：跳过 git pull --ff-only（仅拉镜像与重建容器）
-  --mirror <host>    指定 GHCR 镜像站（如 ghcr.nju.edu.cn），拉取后自动 retag，失败回退直连 ghcr.io
+  --mirror <hosts>   指定 GHCR 镜像站（支持逗号分隔多个主备，如 ghcr.nju.edu.cn,ghcr.1ms.run），按序回退并在全失败后直连 ghcr.io
   --doctor           只读环境体检（Docker/Rootless/代理/镜像站/磁盘/端口/镜像），不启动服务
   --sync-proxy       将当前终端 HTTP(S)_PROXY 写入 Docker daemon（sccloud-proxy.conf）并重启后继续启动
   --clear-proxy      删除 sccloud-proxy.conf 并重启 Docker daemon，恢复直连
@@ -936,11 +936,35 @@ resolve_ghcr_mirror() {
   raw_mirror="${CALLER_GHCR_MIRROR:-${GHCR_MIRROR:-}}"
   EFFECTIVE_GHCR_MIRROR=""
   [ -n "$raw_mirror" ] || return 0
-  cleaned=$(normalize_mirror_host "$raw_mirror")
-  if ! is_valid_mirror_host "$cleaned"; then
-    die "GHCR_MIRROR 格式不合法（仅允许主机名/路径字符，不含空白或引号）：${raw_mirror}"
+  rem="$raw_mirror"
+  normalized_list=""
+  while [ -n "$rem" ]; do
+    case "$rem" in
+      *,*)
+        entry=${rem%%,*}
+        rem=${rem#*,}
+        ;;
+      *)
+        entry=$rem
+        rem=""
+        ;;
+    esac
+    entry=$(printf '%s' "$entry" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+    [ -n "$entry" ] || continue
+    cleaned=$(normalize_mirror_host "$entry")
+    if ! is_valid_mirror_host "$cleaned"; then
+      die "GHCR_MIRROR 格式不合法（仅允许主机名/路径字符，多个可用逗号分隔，不含空白或引号）：${raw_mirror}"
+    fi
+    if [ -n "$normalized_list" ]; then
+      normalized_list="${normalized_list},${cleaned}"
+    else
+      normalized_list="$cleaned"
+    fi
+  done
+  if [ -z "$normalized_list" ]; then
+    die "GHCR_MIRROR 格式不合法（不能为空项）：${raw_mirror}"
   fi
-  EFFECTIVE_GHCR_MIRROR="$cleaned"
+  EFFECTIVE_GHCR_MIRROR="$normalized_list"
 }
 
 db_app_pass() {
@@ -1232,17 +1256,32 @@ is_network_pull_error() {
 
 pull_image_with_optional_mirror() {
   img=$1
-  mirror_host=$2
+  mirror_list=$2
   case "$img" in
     ghcr.io/*)
-      if [ -n "$mirror_host" ]; then
-        mirror_ref="${mirror_host}/${img#ghcr.io/}"
-        info "通过镜像站拉取：${mirror_ref} → ${img}"
-        if run_docker pull "$mirror_ref"; then
-          run_docker tag "$mirror_ref" "$img" || return 1
-          return 0
-        fi
-        warn "镜像站 ${mirror_host} 拉取 ${mirror_ref} 失败，自动回退直连 ${img}..."
+      if [ -n "$mirror_list" ]; then
+        rem="$mirror_list"
+        while [ -n "$rem" ]; do
+          case "$rem" in
+            *,*)
+              mirror_host=${rem%%,*}
+              rem=${rem#*,}
+              ;;
+            *)
+              mirror_host=$rem
+              rem=""
+              ;;
+          esac
+          [ -n "$mirror_host" ] || continue
+          mirror_ref="${mirror_host}/${img#ghcr.io/}"
+          info "通过镜像站拉取：${mirror_ref} → ${img}"
+          if run_docker pull "$mirror_ref"; then
+            run_docker tag "$mirror_ref" "$img" || return 1
+            return 0
+          fi
+          warn "镜像站 ${mirror_host} 拉取 ${mirror_ref} 失败，尝试下一个候选源..."
+        done
+        warn "全部 GHCR 镜像站拉取失败，自动回退直连 ${img}..."
       fi
       ;;
   esac
@@ -1628,11 +1667,25 @@ run_doctor() {
 
   info "检测仓库连通性（当前终端网络视角；实际拉取取决于 Docker daemon 代理）："
   if [ -n "$EFFECTIVE_GHCR_MIRROR" ]; then
-    if check_registry_reachable "https://${EFFECTIVE_GHCR_MIRROR}/v2/"; then
-      ok "GHCR 镜像站（${EFFECTIVE_GHCR_MIRROR}）可达"
-    else
-      warn "GHCR 镜像站（${EFFECTIVE_GHCR_MIRROR}）在当前终端不可达"
-    fi
+    rem_doc="$EFFECTIVE_GHCR_MIRROR"
+    while [ -n "$rem_doc" ]; do
+      case "$rem_doc" in
+        *,*)
+          doc_mirror=${rem_doc%%,*}
+          rem_doc=${rem_doc#*,}
+          ;;
+        *)
+          doc_mirror=$rem_doc
+          rem_doc=""
+          ;;
+      esac
+      [ -n "$doc_mirror" ] || continue
+      if check_registry_reachable "https://${doc_mirror}/v2/"; then
+        ok "GHCR 镜像站（${doc_mirror}）可达"
+      else
+        warn "GHCR 镜像站（${doc_mirror}）在当前终端不可达"
+      fi
+    done
   fi
   if check_registry_reachable "https://ghcr.io/v2/"; then
     ok "GHCR（ghcr.io）可达"

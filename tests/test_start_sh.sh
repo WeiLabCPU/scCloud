@@ -1220,22 +1220,45 @@ if [ -s "$slog" ]; then
 fi
 [ "$ok_u29" = "1" ] && pass "U29: --mirror 走镜像站拉取并自动 retag，跳过已缓存基础镜像且不重启 dockerd"
 
-# ---------------- U30: 镜像站拉取失败自动回退直连 ghcr.io，非法镜像站被拦截 ----------------
+# ---------------- U30: 多镜像站按序故障转移、全失败自动回退直连 ghcr.io，且拒绝非法镜像站字符 ----------------
 sb=$(setup_sandbox u30)
 dlog="$sb/docker.log"
 dyn_imgs="$sb/dyn_images"
 base_three="nginx:alpine@sha256:db35bfc6b2951e7f8a72db5db120288c127ffaeeb4a6d4b95a26fead017d5913 mariadb:11@sha256:2439dcd7d14010ecd1ff7a4e1c5abe8e208c34fe35290744deeeaac3569043c3 redis:7-alpine@sha256:ff02b58f971e7d7d156a1267e283fcbbeee91773b6aa36c49dac28ecfe28eadf"
-out=$(
+# 1) 主镜像站失败，自动切换到备用镜像站并 retag，不走直连 ghcr.io
+out_failover=$(
   cd "$sb" && \
   env PATH="$sb/fake-bin:$PATH" HOME="$sb/home" \
     MOCK_DOCKER_LOG="$dlog" \
     MOCK_LOCAL_IMAGES="$base_three" \
     MOCK_DYNAMIC_IMAGES_FILE="$dyn_imgs" \
     MOCK_PULL_FAIL_PATTERN='^ghcr\.nju\.edu\.cn/' \
-    sh ./start.sh --mirror ghcr.nju.edu.cn 2>&1
+    sh ./start.sh --mirror "https://ghcr.nju.edu.cn/, ghcr.1ms.run" 2>&1
+)
+rc_failover=$?
+ok_u30=1
+[ "$rc_failover" -eq 0 ] || { fail "U30" "expected failover to backup mirror to succeed, got $rc_failover"; ok_u30=0; }
+assert_contains "U30" "$out_failover" "尝试下一个候选源" || ok_u30=0
+grep -Fxq 'pull ghcr.1ms.run/weilabcpu/sccloud-backend:latest' "$dlog" || { fail "U30" "backup mirror pull missing"; ok_u30=0; }
+grep -Fxq 'tag ghcr.1ms.run/weilabcpu/sccloud-backend:latest ghcr.io/weilabcpu/sccloud-backend:latest' "$dlog" || { fail "U30" "backup mirror retag missing"; ok_u30=0; }
+if grep -Fxq 'pull ghcr.io/weilabcpu/sccloud-backend:latest' "$dlog"; then
+  fail "U30" "should not fall back to direct ghcr.io when backup mirror succeeded"
+  ok_u30=0
+fi
+
+# 2) 全部镜像站均失败时，自动回退直连 ghcr.io
+: > "$dlog"
+: > "$dyn_imgs"
+out=$(
+  cd "$sb" && \
+  env PATH="$sb/fake-bin:$PATH" HOME="$sb/home" \
+    MOCK_DOCKER_LOG="$dlog" \
+    MOCK_LOCAL_IMAGES="$base_three" \
+    MOCK_DYNAMIC_IMAGES_FILE="$dyn_imgs" \
+    MOCK_PULL_FAIL_PATTERN='^(ghcr\.nju\.edu\.cn|ghcr\.1ms\.run)/' \
+    sh ./start.sh --mirror ghcr.nju.edu.cn,ghcr.1ms.run 2>&1
 )
 rc=$?
-ok_u30=1
 [ "$rc" -eq 0 ] || { fail "U30" "expected fallback to direct ghcr.io to succeed, got $rc"; ok_u30=0; }
 assert_contains "U30" "$out" "自动回退直连" || ok_u30=0
 grep -Fxq 'pull ghcr.io/weilabcpu/sccloud-backend:latest' "$dlog" || { fail "U30" "direct fallback pull missing"; ok_u30=0; }
@@ -1249,7 +1272,7 @@ bad_out=$(
 bad_rc=$?
 [ "$bad_rc" -ne 0 ] || { fail "U30" "expected invalid mirror host to be rejected"; ok_u30=0; }
 assert_contains "U30" "$bad_out" "GHCR_MIRROR 格式不合法" || ok_u30=0
-[ "$ok_u30" = "1" ] && pass "U30: 镜像站失败自动回退直连 ghcr.io，且拒绝非法镜像站字符"
+[ "$ok_u30" = "1" ] && pass "U30: 多镜像站按序故障转移、全失败自动回退直连 ghcr.io，且拒绝非法镜像站字符"
 
 # ---------------- U31: --upgrade 活跃任务安全闸门与 --force-upgrade 放行 ----------------
 sb=$(setup_sandbox u31)
