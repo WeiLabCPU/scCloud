@@ -1612,7 +1612,20 @@ if grep -Eq '^compose .* up -d' "$dlog" 2>/dev/null; then
   fail "U40" "must not run compose up -d after post-pull active task check fails"
   ok_u40=0
 fi
-[ "$ok_u40" = "1" ] && pass "U40: 重建前暂停 web 并二次复查任务，遇新任务自动恢复 web 且中止重建"
+
+: > "$dlog"
+out_u40_upfail=$(
+  cd "$sb" && \
+  env PATH="$sb/fake-bin:$PATH" HOME="$sb/home" \
+    MOCK_DOCKER_LOG="$dlog" MOCK_ALL_LOCAL_IMAGES=1 \
+    MOCK_UP_RC=1 \
+    sh ./start.sh --upgrade --skip-backup --no-git-pull 2>&1
+)
+rc_u40_upfail=$?
+[ "$rc_u40_upfail" -ne 0 ] || { fail "U40" "expected upgrade to fail when compose up -d fails"; ok_u40=0; }
+assert_contains "U40" "$out_u40_upfail" "尝试自动恢复原 web 入口" || ok_u40=0
+grep -Eq '^compose .* start web$' "$dlog" 2>/dev/null || { fail "U40" "expected compose start web when compose up -d fails"; ok_u40=0; }
+[ "$ok_u40" = "1" ] && pass "U40: 重建前暂停 web 并二次复查任务，遇新任务或 compose up 失败均自动恢复 web"
 
 echo ""
 printf 'Summary: %d passed, %d failed\n' "$PASS_COUNT" "$FAIL_COUNT"

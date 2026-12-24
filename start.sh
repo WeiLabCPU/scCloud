@@ -1828,16 +1828,16 @@ fi
 ensure_projects_data_dir
 check_legacy_projects_volume_migration
 
+web_paused_for_upgrade=0
 if [ "$DO_UPGRADE" = "1" ] && [ "$FORCE_UPGRADE" != "1" ]; then
-  web_was_running=0
   web_st=$(svc_status web) || web_st=""
   if echo "$web_st" | grep -qi '^Up'; then
-    web_was_running=1
     info "暂停 web 入口并复查活跃任务（防止拉取镜像期间新提交任务被中断）..."
     run_compose stop web || die "无法暂停 web 入口，已中止升级。"
+    web_paused_for_upgrade=1
   fi
   if ! (check_no_active_tasks); then
-    if [ "$web_was_running" = "1" ]; then
+    if [ "$web_paused_for_upgrade" = "1" ]; then
       run_compose start web || warn "无法自动恢复 web 入口，请手动执行 ${COMPOSE_DISPLAY} start web"
     fi
     die "重建前复查发现活跃任务，已恢复 web 入口并中止升级。"
@@ -1845,11 +1845,15 @@ if [ "$DO_UPGRADE" = "1" ] && [ "$FORCE_UPGRADE" != "1" ]; then
 fi
 
 info "启动服务..."
-run_compose up -d || {
+if ! run_compose up -d; then
+  if [ "$web_paused_for_upgrade" = "1" ]; then
+    warn "docker compose up 失败，尝试自动恢复原 web 入口..."
+    run_compose start web || warn "无法自动恢复 web 入口，请手动执行 ${COMPOSE_DISPLAY} start web"
+  fi
   diagnose_failure
   print_upgrade_rollback_hint
   die "docker compose up 失败"
-}
+fi
 
 info "等待服务就绪..."
 phase_start=$(now_s)
