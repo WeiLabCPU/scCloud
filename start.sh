@@ -958,13 +958,19 @@ db_service_running() {
 
 check_no_active_tasks() {
   if ! db_service_running; then
-    info "数据库容器当前未运行，跳过活跃任务检查"
-    return 0
+    if [ "$FORCE_UPGRADE" = "1" ]; then
+      warn "数据库容器当前未运行，跳过活跃任务检查（已按 --force-upgrade 强制继续）"
+      return 0
+    fi
+    die "数据库容器当前未运行，无法确认是否存在活跃任务（pending/running），已中止升级。请先恢复数据库，或确认无运行中任务后加 --force-upgrade 继续。"
   fi
   pass=$(db_app_pass)
   if [ -z "$pass" ]; then
-    warn "未读取到数据库密码（./secrets/db-password），跳过活跃任务检查"
-    return 0
+    if [ "$FORCE_UPGRADE" = "1" ]; then
+      warn "未读取到数据库密码（./secrets/db-password），跳过活跃任务检查（已按 --force-upgrade 强制继续）"
+      return 0
+    fi
+    die "未读取到数据库密码（./secrets/db-password），无法确认活跃任务状态，已中止升级（可加 --force-upgrade 强制继续）。"
   fi
   q_err_file=$(mktemp "${TMPDIR:-/tmp}/sccloud-dbq.XXXXXX")
   active_cnt=$(MYSQL_PWD="$pass" run_compose exec -T -e MYSQL_PWD db mariadb -N -B \
@@ -1018,8 +1024,7 @@ backup_database_before_upgrade() {
     return 0
   fi
   if ! db_service_running; then
-    info "数据库容器当前未运行，跳过升级前数据库备份"
-    return 0
+    die "数据库容器当前未运行，无法完成升级前数据库备份，已中止升级。请先恢复数据库，或确认无需备份后加 --skip-backup 继续。"
   fi
   pass=$(db_app_pass)
   [ -n "$pass" ] || die "无法读取数据库密码（./secrets/db-password），升级前备份失败"

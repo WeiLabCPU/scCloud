@@ -1531,6 +1531,55 @@ grep -Eq '^compose .* build$' "$dlog" 2>/dev/null || { fail "U38" "expected comp
 assert_contains "U38" "$out_build" "服务已就绪" || ok_u38=0
 [ "$ok_u38" = "1" ] && pass "U38: --upgrade --no-pull 在重建前明确拒绝，--upgrade --build 正常构建升级"
 
+# ---------------- U39: 数据库容器未运行时 --upgrade 必须拦截（不可静默跳过检查与备库） ----------------
+sb=$(setup_sandbox u39)
+(cd "$sb" && PATH="$sb/fake-bin:$PATH" sh ./scripts/setup-wizard.sh >/dev/null 2>&1)
+dlog="$sb/docker.log"
+ok_u39=1
+
+out_db_down=$(
+  cd "$sb" && \
+  env PATH="$sb/fake-bin:$PATH" HOME="$sb/home" \
+    MOCK_DOCKER_LOG="$dlog" MOCK_ALL_LOCAL_IMAGES=1 \
+    MOCK_DB_PS_STATUS="Exited (0) 3 minutes ago" \
+    sh ./start.sh --upgrade --no-git-pull 2>&1
+)
+rc_db_down=$?
+[ "$rc_db_down" -ne 0 ] || { fail "U39" "expected --upgrade to fail when db is stopped"; ok_u39=0; }
+assert_contains "U39" "$out_db_down" "无法确认是否存在活跃任务" || ok_u39=0
+if grep -Eq '^compose .* (pull|up)' "$dlog" 2>/dev/null; then
+  fail "U39" "must not pull or compose up when db is stopped"
+  ok_u39=0
+fi
+
+: > "$dlog"
+out_db_nobk=$(
+  cd "$sb" && \
+  env PATH="$sb/fake-bin:$PATH" HOME="$sb/home" \
+    MOCK_DOCKER_LOG="$dlog" MOCK_ALL_LOCAL_IMAGES=1 \
+    MOCK_DB_PS_STATUS="Exited (0) 3 minutes ago" \
+    sh ./start.sh --upgrade --force-upgrade --no-git-pull 2>&1
+)
+rc_db_nobk=$?
+[ "$rc_db_nobk" -ne 0 ] || { fail "U39" "expected --upgrade --force-upgrade without --skip-backup to fail when db is stopped"; ok_u39=0; }
+assert_contains "U39" "$out_db_nobk" "无法完成升级前数据库备份" || ok_u39=0
+if grep -Eq '^compose .* (pull|up)' "$dlog" 2>/dev/null; then
+  fail "U39" "must not pull or compose up when db backup cannot run"
+  ok_u39=0
+fi
+
+: > "$dlog"
+out_db_override=$(
+  cd "$sb" && \
+  env PATH="$sb/fake-bin:$PATH" HOME="$sb/home" \
+    MOCK_DOCKER_LOG="$dlog" MOCK_ALL_LOCAL_IMAGES=1 \
+    MOCK_DB_PS_STATUS="Exited (0) 3 minutes ago" \
+    sh ./start.sh --upgrade --force-upgrade --skip-backup --no-git-pull 2>&1
+)
+rc_db_override=$?
+[ "$rc_db_override" -eq 0 ] || { fail "U39" "expected explicit --force-upgrade --skip-backup to proceed, got $rc_db_override"; ok_u39=0; }
+[ "$ok_u39" = "1" ] && pass "U39: 数据库未运行时 --upgrade 强制拦截，仅同时显式 --force-upgrade --skip-backup 才放行"
+
 echo ""
 printf 'Summary: %d passed, %d failed\n' "$PASS_COUNT" "$FAIL_COUNT"
 [ "$FAIL_COUNT" -eq 0 ]
