@@ -172,20 +172,54 @@ if [ "${1:-}" = "inspect" ]; then
 fi
 
 if [ "${1:-}" = "image" ] && [ "${2:-}" = "inspect" ]; then
-  ref="${3:-}"
+  fmt=""
+  shift 2
+  while [ "$#" -gt 0 ]; do
+    if [ "$1" = "--format" ]; then
+      fmt="${2:-}"
+      shift 2
+    else
+      ref="$1"
+      shift
+    fi
+  done
+  ref="${ref:-}"
+  found=0
   if [ "${MOCK_ALL_LOCAL_IMAGES:-0}" = "1" ]; then
+    found=1
+  elif [ -n "${MOCK_PULL_SUCCEED_ON_PROXY_FILE:-}" ] && [ -f "$MOCK_PULL_SUCCEED_ON_PROXY_FILE" ]; then
+    found=1
+  elif [ -n "${MOCK_DYNAMIC_IMAGES_FILE:-}" ] && [ -f "$MOCK_DYNAMIC_IMAGES_FILE" ] && grep -Fxq -- "$ref" "$MOCK_DYNAMIC_IMAGES_FILE" 2>/dev/null; then
+    found=1
+  else
+    case " ${MOCK_LOCAL_IMAGES:-} " in
+      *" ${ref} "*) found=1 ;;
+    esac
+  fi
+  if [ "$found" = "1" ]; then
+    if [ -n "$fmt" ]; then
+      printf 'sha256:mock-%s\n' "$(printf '%s' "$ref" | tr '/:@' '___')"
+    fi
     exit 0
   fi
-  if [ -n "${MOCK_PULL_SUCCEED_ON_PROXY_FILE:-}" ] && [ -f "$MOCK_PULL_SUCCEED_ON_PROXY_FILE" ]; then
-    exit 0
+  exit 1
+fi
+
+if [ "${1:-}" = "pull" ]; then
+  ref="${2:-}"
+  if [ -n "${MOCK_PULL_FAIL_PATTERN:-}" ] && printf '%s' "$ref" | grep -Eq -- "$MOCK_PULL_FAIL_PATTERN"; then
+    echo "Error pulling ${ref}: dial tcp 1.2.3.4:443: i/o timeout" >&2
+    exit 1
   fi
-  if [ -n "${MOCK_DYNAMIC_IMAGES_FILE:-}" ] && [ -f "$MOCK_DYNAMIC_IMAGES_FILE" ] && grep -Fxq -- "$ref" "$MOCK_DYNAMIC_IMAGES_FILE" 2>/dev/null; then
-    exit 0
+  if [ "${MOCK_PULL_RC:-0}" != "0" ]; then
+    [ -n "${MOCK_PULL_MSG:-}" ] && printf '%s\n' "$MOCK_PULL_MSG" >&2
+    exit "${MOCK_PULL_RC}"
   fi
-  case " ${MOCK_LOCAL_IMAGES:-} " in
-    *" ${ref} "*) exit 0 ;;
-    *) exit 1 ;;
-  esac
+  if [ -n "${MOCK_DYNAMIC_IMAGES_FILE:-}" ] && [ -n "$ref" ]; then
+    printf '%s\n' "$ref" >> "$MOCK_DYNAMIC_IMAGES_FILE"
+  fi
+  echo "Pulled ${ref}"
+  exit 0
 fi
 
 if [ "${1:-}" = "load" ]; then
@@ -293,16 +327,51 @@ if [ "${1:-}" = "compose" ]; then
       case " $* " in
         *" -q "*) echo "mock-cid-1" ;;
         *"Health"*) echo "${MOCK_PS_HEALTH:-healthy}" ;;
-        *"Status"*) echo "${MOCK_PS_STATUS:-Up 5 seconds (healthy)}" ;;
+        *"Status"*)
+          case " $* " in
+            *" db "*) echo "${MOCK_DB_PS_STATUS:-${MOCK_PS_STATUS:-Up 5 seconds (healthy)}}" ;;
+            *" r-engine-worker "*) echo "${MOCK_WORKER_PS_STATUS:-${MOCK_PS_STATUS:-Up 5 seconds}}" ;;
+            *) echo "${MOCK_PS_STATUS:-Up 5 seconds (healthy)}" ;;
+          esac
+          ;;
         *) echo "sccloud-web-1 ${MOCK_PS_STATUS:-Up 5 seconds (healthy)}" ;;
       esac
       exit 0
       ;;
     logs)
-      echo "${MOCK_SVC_LOGS:-mock container log line}"
+      case " $* " in
+        *" r-engine-worker "*)
+          if [ "${MOCK_WORKER_LOGS_SET:-0}" = "1" ]; then
+            printf '%s\n' "${MOCK_WORKER_LOGS:-}"
+          else
+            echo "[worker 1] started; BRPOP scc:heavyqueue @ redis://:***@redis:6379/0"
+          fi
+          ;;
+        *)
+          echo "${MOCK_SVC_LOGS:-mock container log line}"
+          ;;
+      esac
       exit 0
       ;;
     exec)
+      case " $* " in
+        *" mariadb-dump "*)
+          if [ "${MOCK_DB_DUMP_RC:-0}" != "0" ]; then
+            echo "mariadb-dump: connection lost" >&2
+            exit "${MOCK_DB_DUMP_RC}"
+          fi
+          printf '%s\n' "${MOCK_DB_DUMP_OUTPUT:--- MariaDB dump 10.19\nCREATE TABLE users (id INT);}"
+          exit 0
+          ;;
+        *" mariadb "*)
+          if [ "${MOCK_DB_QUERY_RC:-0}" != "0" ]; then
+            printf '%s\n' "${MOCK_DB_QUERY_ERR:-ERROR 1045 access denied}" >&2
+            exit "${MOCK_DB_QUERY_RC}"
+          fi
+          printf '%s\n' "${MOCK_ACTIVE_TASKS:-0}"
+          exit 0
+          ;;
+      esac
       exit 0
       ;;
     *)
@@ -1112,6 +1181,307 @@ assert_contains "U28" "$out" "3.6GB" || ok_u28=0
 assert_contains "U28" "$out" "3.15GB" || ok_u28=0
 assert_contains "U28" "$out" "断点续传" || ok_u28=0
 [ "$ok_u28" = "1" ] && pass "U28: 首次全量拉取前明确提示 3.6GB/3.15GB 体积与断点续传说明"
+
+# ---------------- U29: --mirror 走镜像站拉取并 retag，跳过已缓存的固定基础镜像 ----------------
+sb=$(setup_sandbox u29)
+dlog="$sb/docker.log"
+slog="$sb/systemctl.log"
+dyn_imgs="$sb/dyn_images"
+base_three="nginx:alpine@sha256:db35bfc6b2951e7f8a72db5db120288c127ffaeeb4a6d4b95a26fead017d5913 mariadb:11@sha256:2439dcd7d14010ecd1ff7a4e1c5abe8e208c34fe35290744deeeaac3569043c3 redis:7-alpine@sha256:ff02b58f971e7d7d156a1267e283fcbbeee91773b6aa36c49dac28ecfe28eadf"
+out=$(
+  cd "$sb" && \
+  env PATH="$sb/fake-bin:$PATH" HOME="$sb/home" \
+    MOCK_DOCKER_LOG="$dlog" MOCK_SYSTEMCTL_LOG="$slog" \
+    MOCK_LOCAL_IMAGES="$base_three" \
+    MOCK_DYNAMIC_IMAGES_FILE="$dyn_imgs" \
+    sh ./start.sh --mirror https://ghcr.nju.edu.cn/ 2>&1
+)
+rc=$?
+ok_u29=1
+[ "$rc" -eq 0 ] || { fail "U29" "expected exit 0, got $rc"; ok_u29=0; }
+grep -Fxq 'pull ghcr.nju.edu.cn/weilabcpu/sccloud-frontend:latest' "$dlog" || { fail "U29" "frontend mirror pull missing"; ok_u29=0; }
+grep -Fxq 'tag ghcr.nju.edu.cn/weilabcpu/sccloud-frontend:latest ghcr.io/weilabcpu/sccloud-frontend:latest' "$dlog" || { fail "U29" "frontend retag missing"; ok_u29=0; }
+grep -Fxq 'pull ghcr.nju.edu.cn/weilabcpu/sccloud-backend:latest' "$dlog" || { fail "U29" "backend mirror pull missing"; ok_u29=0; }
+grep -Fxq 'pull ghcr.nju.edu.cn/weilabcpu/sccloud-r-engine:latest' "$dlog" || { fail "U29" "r-engine mirror pull missing"; ok_u29=0; }
+if grep -Eq '^compose .* pull' "$dlog" 2>/dev/null; then
+  fail "U29" "cached pinned base images should not trigger compose pull"
+  ok_u29=0
+fi
+if [ -s "$slog" ]; then
+  fail "U29" "--mirror must not restart dockerd via systemctl"
+  ok_u29=0
+fi
+[ "$ok_u29" = "1" ] && pass "U29: --mirror 走镜像站拉取并自动 retag，跳过已缓存基础镜像且不重启 dockerd"
+
+# ---------------- U30: 镜像站拉取失败自动回退直连 ghcr.io，非法镜像站被拦截 ----------------
+sb=$(setup_sandbox u30)
+dlog="$sb/docker.log"
+dyn_imgs="$sb/dyn_images"
+base_three="nginx:alpine@sha256:db35bfc6b2951e7f8a72db5db120288c127ffaeeb4a6d4b95a26fead017d5913 mariadb:11@sha256:2439dcd7d14010ecd1ff7a4e1c5abe8e208c34fe35290744deeeaac3569043c3 redis:7-alpine@sha256:ff02b58f971e7d7d156a1267e283fcbbeee91773b6aa36c49dac28ecfe28eadf"
+out=$(
+  cd "$sb" && \
+  env PATH="$sb/fake-bin:$PATH" HOME="$sb/home" \
+    MOCK_DOCKER_LOG="$dlog" \
+    MOCK_LOCAL_IMAGES="$base_three" \
+    MOCK_DYNAMIC_IMAGES_FILE="$dyn_imgs" \
+    MOCK_PULL_FAIL_PATTERN='^ghcr\.nju\.edu\.cn/' \
+    sh ./start.sh --mirror ghcr.nju.edu.cn 2>&1
+)
+rc=$?
+ok_u30=1
+[ "$rc" -eq 0 ] || { fail "U30" "expected fallback to direct ghcr.io to succeed, got $rc"; ok_u30=0; }
+assert_contains "U30" "$out" "自动回退直连" || ok_u30=0
+grep -Fxq 'pull ghcr.io/weilabcpu/sccloud-backend:latest' "$dlog" || { fail "U30" "direct fallback pull missing"; ok_u30=0; }
+
+bad_out=$(
+  cd "$sb" && \
+  env PATH="$sb/fake-bin:$PATH" HOME="$sb/home" \
+    MOCK_ALL_LOCAL_IMAGES=1 \
+    sh ./start.sh --mirror 'bad mirror;rm -rf /' 2>&1
+)
+bad_rc=$?
+[ "$bad_rc" -ne 0 ] || { fail "U30" "expected invalid mirror host to be rejected"; ok_u30=0; }
+assert_contains "U30" "$bad_out" "GHCR_MIRROR 格式不合法" || ok_u30=0
+[ "$ok_u30" = "1" ] && pass "U30: 镜像站失败自动回退直连 ghcr.io，且拒绝非法镜像站字符"
+
+# ---------------- U31: --upgrade 活跃任务安全闸门与 --force-upgrade 放行 ----------------
+sb=$(setup_sandbox u31)
+(cd "$sb" && PATH="$sb/fake-bin:$PATH" sh ./scripts/setup-wizard.sh >/dev/null 2>&1)
+dlog="$sb/docker.log"
+out_block=$(
+  cd "$sb" && \
+  env PATH="$sb/fake-bin:$PATH" HOME="$sb/home" \
+    MOCK_DOCKER_LOG="$dlog" MOCK_ALL_LOCAL_IMAGES=1 \
+    MOCK_ACTIVE_TASKS=2 \
+    sh ./start.sh --upgrade --no-git-pull 2>&1
+)
+rc_block=$?
+ok_u31=1
+[ "$rc_block" -ne 0 ] || { fail "U31" "expected --upgrade to block when active tasks > 0"; ok_u31=0; }
+assert_contains "U31" "$out_block" "检测到 2 个正在运行或排队中的任务" || ok_u31=0
+if grep -Eq '^compose .* (pull|up)' "$dlog" 2>/dev/null; then
+  fail "U31" "blocked --upgrade must not pull or restart containers"
+  ok_u31=0
+fi
+
+: > "$dlog"
+out_force=$(
+  cd "$sb" && \
+  env PATH="$sb/fake-bin:$PATH" HOME="$sb/home" \
+    MOCK_DOCKER_LOG="$dlog" MOCK_ALL_LOCAL_IMAGES=1 \
+    MOCK_ACTIVE_TASKS=2 \
+    sh ./start.sh --upgrade --force-upgrade --no-git-pull 2>&1
+)
+rc_force=$?
+[ "$rc_force" -eq 0 ] || { fail "U31" "expected --upgrade --force-upgrade to succeed, got $rc_force"; ok_u31=0; }
+assert_contains "U31" "$out_force" "已按 --force-upgrade 强制升级" || ok_u31=0
+[ "$ok_u31" = "1" ] && pass "U31: --upgrade 在存在活跃任务时安全拦截，显式 --force-upgrade 可放行"
+
+# ---------------- U32: --upgrade 自动热备数据库、保存回滚快照，且备份失败即中止 ----------------
+sb=$(setup_sandbox u32)
+(cd "$sb" && PATH="$sb/fake-bin:$PATH" sh ./scripts/setup-wizard.sh >/dev/null 2>&1)
+dlog="$sb/docker.log"
+out_fail=$(
+  cd "$sb" && \
+  env PATH="$sb/fake-bin:$PATH" HOME="$sb/home" \
+    MOCK_DOCKER_LOG="$dlog" MOCK_ALL_LOCAL_IMAGES=1 \
+    MOCK_DB_DUMP_RC=1 \
+    sh ./start.sh --upgrade --no-git-pull 2>&1
+)
+rc_fail=$?
+ok_u32=1
+[ "$rc_fail" -ne 0 ] || { fail "U32" "expected --upgrade to abort when mariadb-dump fails"; ok_u32=0; }
+assert_contains "U32" "$out_fail" "升级前数据库备份失败" || ok_u32=0
+if grep -Eq '^compose .* (pull|up)' "$dlog" 2>/dev/null; then
+  fail "U32" "must not pull/up after backup failure"
+  ok_u32=0
+fi
+
+: > "$dlog"
+out_ok=$(
+  cd "$sb" && \
+  env PATH="$sb/fake-bin:$PATH" HOME="$sb/home" \
+    MOCK_DOCKER_LOG="$dlog" MOCK_ALL_LOCAL_IMAGES=1 \
+    sh ./start.sh --upgrade --no-git-pull 2>&1
+)
+rc_ok=$?
+[ "$rc_ok" -eq 0 ] || { fail "U32" "expected --upgrade with backup to succeed, got $rc_ok"; ok_u32=0; }
+backup_sql=$(ls "$sb"/data/backups/sccloud-*.sql 2>/dev/null | head -n 1 || true)
+[ -n "$backup_sql" ] && [ -s "$backup_sql" ] || { fail "U32" "expected non-empty SQL backup in ./data/backups/"; ok_u32=0; }
+# shellcheck disable=SC2012
+bk_perm=$(ls -l "$backup_sql" 2>/dev/null | awk '{print $1}')
+case "$bk_perm" in
+  -rw-------*) ;;
+  *) fail "U32" "SQL backup perm should be 600, got $bk_perm"; ok_u32=0 ;;
+esac
+snap="$sb/data/backups/last-upgrade-snapshot.env"
+[ -f "$snap" ] || { fail "U32" "last-upgrade-snapshot.env missing"; ok_u32=0; }
+grep -q '^PREV_BACKEND_IMAGE_ID=sha256:mock-' "$snap" 2>/dev/null || { fail "U32" "PREV_BACKEND_IMAGE_ID missing in snapshot"; ok_u32=0; }
+assert_contains "U32" "$out_ok" "升级前数据库备份完成" || ok_u32=0
+[ "$ok_u32" = "1" ] && pass "U32: --upgrade 自动导出 600 权限 SQL 备份并记录升级前镜像快照，备库失败即中止"
+
+# ---------------- U33: --upgrade 拦截脏工作区/非 main 分支，干净 main 正常 fast-forward ----------------
+if command -v git >/dev/null 2>&1; then
+  sb=$(setup_sandbox u33)
+  (cd "$sb" && PATH="$sb/fake-bin:$PATH" sh ./scripts/setup-wizard.sh >/dev/null 2>&1)
+  origin_repo="$TMP_BASE/u33-origin.git"
+  git init --bare "$origin_repo" >/dev/null 2>&1
+  (
+    cd "$sb" && \
+    git init -b main >/dev/null 2>&1 && \
+    git config user.email test@example.com && \
+    git config user.name Tester && \
+    git add .env.example docker-compose.yml start.sh && \
+    git commit -m "init" >/dev/null 2>&1 && \
+    git remote add origin "$origin_repo" && \
+    git push -u origin main >/dev/null 2>&1
+  )
+  ok_u33=1
+  # 1) 脏工作区拦截
+  printf '\n# dirty\n' >> "$sb/docker-compose.yml"
+  out_dirty=$(
+    cd "$sb" && \
+    env PATH="$sb/fake-bin:$PATH" HOME="$sb/home" \
+      MOCK_ALL_LOCAL_IMAGES=1 \
+      sh ./start.sh --upgrade --skip-backup 2>&1
+  )
+  [ $? -ne 0 ] || { fail "U33" "expected dirty tree to be rejected"; ok_u33=0; }
+  assert_contains "U33" "$out_dirty" "检测到未提交的本地代码改动" || ok_u33=0
+  (cd "$sb" && git checkout -- docker-compose.yml >/dev/null 2>&1)
+
+  # 2) 非 main 分支拦截
+  (cd "$sb" && git checkout -b feat/other >/dev/null 2>&1)
+  out_branch=$(
+    cd "$sb" && \
+    env PATH="$sb/fake-bin:$PATH" HOME="$sb/home" \
+      MOCK_ALL_LOCAL_IMAGES=1 \
+      sh ./start.sh --upgrade --skip-backup 2>&1
+  )
+  [ $? -ne 0 ] || { fail "U33" "expected non-main branch to be rejected"; ok_u33=0; }
+  assert_contains "U33" "$out_branch" "当前 Git 分支为 'feat/other'" || ok_u33=0
+
+  # 3) 干净 main 正常快进拉取
+  (cd "$sb" && git checkout main >/dev/null 2>&1)
+  out_clean=$(
+    cd "$sb" && \
+    env PATH="$sb/fake-bin:$PATH" HOME="$sb/home" \
+      MOCK_ALL_LOCAL_IMAGES=1 \
+      sh ./start.sh --upgrade --skip-backup 2>&1
+  )
+  [ $? -eq 0 ] || { fail "U33" "expected clean main upgrade to succeed"; ok_u33=0; }
+  assert_contains "U33" "$out_clean" "代码已是最新" || ok_u33=0
+  [ "$ok_u33" = "1" ] && pass "U33: --upgrade 拒绝脏工作区与非 main 分支，干净 main 正常同步"
+else
+  pass "U33: (skipped - git not available)"
+fi
+
+# ---------------- U34: --upgrade 忽略过期离线 R 包且远端拉取失败时不静默用旧缓存重启 ----------------
+sb=$(setup_sandbox u34)
+(cd "$sb" && PATH="$sb/fake-bin:$PATH" sh ./scripts/setup-wizard.sh >/dev/null 2>&1)
+mkdir -p "$sb/data"
+printf 'old-r-tar' | gzip > "$sb/data/sccloud-r-engine-image.tar.gz"
+dlog="$sb/docker.log"
+out_ok=$(
+  cd "$sb" && \
+  env PATH="$sb/fake-bin:$PATH" HOME="$sb/home" \
+    MOCK_DOCKER_LOG="$dlog" MOCK_ALL_LOCAL_IMAGES=1 \
+    sh ./start.sh --upgrade --skip-backup --no-git-pull 2>&1
+)
+rc_ok=$?
+ok_u34=1
+[ "$rc_ok" -eq 0 ] || { fail "U34" "expected upgrade to succeed ignoring tar, got $rc_ok"; ok_u34=0; }
+assert_contains "U34" "$out_ok" "升级模式已自动忽略" || ok_u34=0
+if grep -q '^load$' "$dlog" 2>/dev/null; then
+  fail "U34" "--upgrade must never docker load stale offline tar"
+  ok_u34=0
+fi
+grep -Eq '^compose .* pull$' "$dlog" 2>/dev/null || { fail "U34" "--upgrade must pull all images including r-engine"; ok_u34=0; }
+
+: > "$dlog"
+out_fail=$(
+  cd "$sb" && \
+  env PATH="$sb/fake-bin:$PATH" HOME="$sb/home" \
+    MOCK_DOCKER_LOG="$dlog" MOCK_ALL_LOCAL_IMAGES=1 \
+    MOCK_PULL_RC=1 MOCK_PULL_MSG='dial tcp 1.2.3.4:443: i/o timeout' \
+    sh ./start.sh --upgrade --skip-backup --no-git-pull 2>&1
+)
+rc_fail=$?
+[ "$rc_fail" -ne 0 ] || { fail "U34" "expected --upgrade to fail when pull fails even if local cache exists"; ok_u34=0; }
+assert_contains "U34" "$out_fail" "升级模式要求远端拉取最新镜像成功" || ok_u34=0
+if grep -Eq '^compose .* up' "$dlog" 2>/dev/null; then
+  fail "U34" "--upgrade must not restart containers after pull failure"
+  ok_u34=0
+fi
+[ "$ok_u34" = "1" ] && pass "U34: --upgrade 忽略旧离线 R 包，且远端拉取失败时绝不用本地旧镜像假升级"
+
+# ---------------- U35: --upgrade 校验 r-engine-worker 就绪（失败时输出回滚提示） ----------------
+sb=$(setup_sandbox u35)
+(cd "$sb" && PATH="$sb/fake-bin:$PATH" sh ./scripts/setup-wizard.sh >/dev/null 2>&1)
+out=$(
+  cd "$sb" && \
+  env PATH="$sb/fake-bin:$PATH" HOME="$sb/home" \
+    MOCK_ALL_LOCAL_IMAGES=1 \
+    MOCK_WORKER_PS_STATUS="Exited (1) 2 seconds ago" \
+    MOCK_WORKER_LOGS_SET=1 MOCK_WORKER_LOGS="fatal: redis auth failed" \
+    sh ./start.sh --upgrade --no-git-pull 2>&1
+)
+rc=$?
+ok_u35=1
+[ "$rc" -ne 0 ] || { fail "U35" "expected --upgrade to fail when r-engine-worker exited"; ok_u35=0; }
+assert_contains "U35" "$out" "r-engine-worker 未进入 BRPOP 就绪状态" || ok_u35=0
+assert_contains "U35" "$out" "升级回滚参考" || ok_u35=0
+assert_contains "U35" "$out" "last-upgrade-snapshot.env" || ok_u35=0
+[ "$ok_u35" = "1" ] && pass "U35: --upgrade 捕获 r-engine-worker 异常退出并输出回滚参考"
+
+# ---------------- U36: 首次初始化打印默认密码，存量重启与 --upgrade 不再明文泄露密码 ----------------
+sb=$(setup_sandbox u36)
+out_fresh=$(
+  cd "$sb" && \
+  env PATH="$sb/fake-bin:$PATH" HOME="$sb/home" \
+    MOCK_ALL_LOCAL_IMAGES=1 \
+    sh ./start.sh --no-pull 2>&1
+)
+rc_fresh=$?
+ok_u36=1
+[ "$rc_fresh" -eq 0 ] || { fail "U36" "fresh start failed rc=$rc_fresh"; ok_u36=0; }
+assert_contains "U36" "$out_fresh" "密码：admin123" || ok_u36=0
+
+out_existing=$(
+  cd "$sb" && \
+  env PATH="$sb/fake-bin:$PATH" HOME="$sb/home" \
+    MOCK_ALL_LOCAL_IMAGES=1 \
+    sh ./start.sh --no-pull 2>&1
+)
+rc_existing=$?
+[ "$rc_existing" -eq 0 ] || { fail "U36" "existing restart failed rc=$rc_existing"; ok_u36=0; }
+assert_not_contains "U36" "$out_existing" "admin123" || ok_u36=0
+assert_contains "U36" "$out_existing" "沿用数据库现有账号" || ok_u36=0
+
+out_upgrade=$(
+  cd "$sb" && \
+  env PATH="$sb/fake-bin:$PATH" HOME="$sb/home" \
+    MOCK_ALL_LOCAL_IMAGES=1 \
+    sh ./start.sh --upgrade --skip-backup --no-git-pull 2>&1
+)
+rc_upgrade=$?
+[ "$rc_upgrade" -eq 0 ] || { fail "U36" "upgrade failed rc=$rc_upgrade"; ok_u36=0; }
+assert_not_contains "U36" "$out_upgrade" "admin123" || ok_u36=0
+[ "$ok_u36" = "1" ] && pass "U36: 仅首次初始化打印默认管理员密码，存量重启与 --upgrade 不再明文打印"
+
+# ---------------- U37: sccloud-ops.sh upgrade 委托给 start.sh --upgrade ----------------
+sb=$(setup_sandbox u37)
+(cd "$sb" && PATH="$sb/fake-bin:$PATH" sh ./scripts/setup-wizard.sh >/dev/null 2>&1)
+out=$(
+  cd "$sb" && \
+  env PATH="$sb/fake-bin:$PATH" HOME="$sb/home" \
+    MOCK_ALL_LOCAL_IMAGES=1 \
+    sh ./scripts/sccloud-ops.sh upgrade --skip-backup --no-git-pull 2>&1
+)
+rc=$?
+ok_u37=1
+[ "$rc" -eq 0 ] || { fail "U37" "sccloud-ops.sh upgrade failed rc=$rc"; ok_u37=0; }
+assert_contains "U37" "$out" "scCloud 一键安全升级" || ok_u37=0
+[ "$ok_u37" = "1" ] && pass "U37: sccloud-ops.sh upgrade 正确委托给 start.sh --upgrade"
 
 echo ""
 printf 'Summary: %d passed, %d failed\n' "$PASS_COUNT" "$FAIL_COUNT"

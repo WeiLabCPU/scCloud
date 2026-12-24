@@ -1,7 +1,9 @@
 #!/bin/sh
-# scCloud 一键启动脚本
+# scCloud 一键启动与升级脚本
 # 用法：
 #   sh ./start.sh                   # 默认：检查环境 → 拉取预构建镜像 → 启动服务
+#   sh ./start.sh --upgrade         # 一键安全升级：查活跃任务 → 备库 → 同步 main → 拉最新镜像 → 重建并验收
+#   sh ./start.sh --mirror <host>   # 通过 GHCR 镜像站拉取并 retag（如 ghcr.nju.edu.cn），失败自动回退直连
 #   sh ./start.sh --doctor          # 只读环境体检（不改 .env、不拉镜像、不启容器）
 #   sh ./start.sh --sync-proxy      # 将终端代理同步到 Docker daemon（sccloud-proxy.conf）并重启后启动
 #   sh ./start.sh --clear-proxy     # 清理 sccloud-proxy.conf 并重启 Docker daemon 恢复直连
@@ -37,25 +39,49 @@ CALLER_WEB_BIND="${WEB_BIND_ADDRESS:-}"
 CALLER_COMPOSE_FILE="${COMPOSE_FILE:-}"
 CALLER_ROOTLESS="${SCCLOUD_ROOTLESS:-${SCLOUD_ROOTLESS:-}}"
 CALLER_PROJECTS_DATA_DIR="${PROJECTS_DATA_DIR:-}"
+CALLER_GHCR_MIRROR="${GHCR_MIRROR:-}"
 
 DO_BUILD=0
 DO_PULL=1
 DO_DOCTOR=0
 DO_SYNC_PROXY=0
 DO_CLEAR_PROXY=0
+DO_UPGRADE=0
+FORCE_UPGRADE=0
+SKIP_BACKUP=0
+NO_GIT_PULL=0
 INSTALL_DOCKER=0
-for arg in "$@"; do
+while [ "$#" -gt 0 ]; do
+  arg=$1
+  shift
   case "$arg" in
     --build)          DO_BUILD=1; DO_PULL=0 ;;
     --no-pull)        DO_PULL=0 ;;
     --doctor)         DO_DOCTOR=1 ;;
     --sync-proxy)     DO_SYNC_PROXY=1 ;;
     --clear-proxy)    DO_CLEAR_PROXY=1 ;;
+    --upgrade)        DO_UPGRADE=1 ;;
+    --force-upgrade)  FORCE_UPGRADE=1 ;;
+    --skip-backup)    SKIP_BACKUP=1 ;;
+    --no-git-pull)    NO_GIT_PULL=1 ;;
+    --mirror)
+      [ "$#" -gt 0 ] || { echo "参数 --mirror 缺少镜像站地址（例如：--mirror ghcr.nju.edu.cn）" >&2; exit 1; }
+      CALLER_GHCR_MIRROR=$1
+      shift
+      ;;
+    --mirror=*)
+      CALLER_GHCR_MIRROR=${arg#--mirror=}
+      ;;
     --install-docker) INSTALL_DOCKER=1 ;;
     -h|--help)
       cat <<'EOF'
-用法: sh ./start.sh [--doctor|--sync-proxy|--clear-proxy|--no-pull|--build|--install-docker]
-  --doctor           只读环境体检（Docker/Rootless/代理/磁盘/端口/镜像），不启动服务
+用法: sh ./start.sh [选项]
+  --upgrade          一键安全升级（查活跃任务 → 备库 → 同步 Git → 忽略旧离线包拉最新镜像 → 重建并验证 worker）
+  --force-upgrade    配合 --upgrade 使用：存在 pending/running 任务时仍强制升级
+  --skip-backup      配合 --upgrade 使用：跳过升级前自动数据库备份
+  --no-git-pull      配合 --upgrade 使用：跳过 git pull --ff-only（仅拉镜像与重建容器）
+  --mirror <host>    指定 GHCR 镜像站（如 ghcr.nju.edu.cn），拉取后自动 retag，失败回退直连 ghcr.io
+  --doctor           只读环境体检（Docker/Rootless/代理/镜像站/磁盘/端口/镜像），不启动服务
   --sync-proxy       将当前终端 HTTP(S)_PROXY 写入 Docker daemon（sccloud-proxy.conf）并重启后继续启动
   --clear-proxy      删除 sccloud-proxy.conf 并重启 Docker daemon，恢复直连
   --no-pull          不 pull，直接使用本地已有镜像
@@ -64,7 +90,7 @@ for arg in "$@"; do
 EOF
       exit 0
       ;;
-    *) echo "未知参数：$arg（支持：--doctor / --sync-proxy / --clear-proxy / --no-pull / --build / --install-docker）" >&2; exit 1 ;;
+    *) echo "未知参数：$arg（运行 sh ./start.sh --help 查看支持选项）" >&2; exit 1 ;;
   esac
 done
 
@@ -89,6 +115,13 @@ PULL_LOG_FILE=""
 PULL_RC_FILE=""
 PROXY_MISMATCH=0
 SHELL_PROXY_DISPLAY=""
+FRESH_INIT=0
+LAST_DB_BACKUP="${SCCLOUD_LAST_DB_BACKUP:-}"
+PREV_GIT_SHA=""
+PREV_FRONTEND_IMAGE_ID=""
+PREV_BACKEND_IMAGE_ID=""
+PREV_R_ENGINE_IMAGE_ID=""
+EFFECTIVE_GHCR_MIRROR=""
 
 # shellcheck disable=SC2329
 cleanup_tmp() {
@@ -876,8 +909,248 @@ get_r_engine_image() {
   printf '%s' "${R_ENGINE_IMAGE:-$DEFAULT_R_ENGINE_IMAGE}"
 }
 
+normalize_mirror_host() {
+  raw=$1
+  raw=${raw#https://}
+  raw=${raw#http://}
+  while [ "${raw%/}" != "$raw" ]; do
+    raw=${raw%/}
+  done
+  printf '%s' "$raw"
+}
+
+is_valid_mirror_host() {
+  h=$1
+  [ -n "$h" ] || return 1
+  case "$h" in
+    *[!A-Za-z0-9._:/-]*|*..*|-*) return 1 ;;
+  esac
+  return 0
+}
+
+resolve_ghcr_mirror() {
+  raw_mirror="${CALLER_GHCR_MIRROR:-${GHCR_MIRROR:-}}"
+  EFFECTIVE_GHCR_MIRROR=""
+  [ -n "$raw_mirror" ] || return 0
+  cleaned=$(normalize_mirror_host "$raw_mirror")
+  if ! is_valid_mirror_host "$cleaned"; then
+    die "GHCR_MIRROR 格式不合法（仅允许主机名/路径字符，不含空白或引号）：${raw_mirror}"
+  fi
+  EFFECTIVE_GHCR_MIRROR="$cleaned"
+}
+
+db_app_pass() {
+  if [ -s ./secrets/db-password ]; then
+    tr -d '\r\n' < ./secrets/db-password
+    return 0
+  fi
+  printf '%s' "${DB_PASS:-}"
+}
+
+db_service_running() {
+  st=$(svc_status db) || st=""
+  echo "$st" | grep -qi '^Up'
+}
+
+check_no_active_tasks() {
+  if ! db_service_running; then
+    info "数据库容器当前未运行，跳过活跃任务检查"
+    return 0
+  fi
+  pass=$(db_app_pass)
+  if [ -z "$pass" ]; then
+    warn "未读取到数据库密码（./secrets/db-password），跳过活跃任务检查"
+    return 0
+  fi
+  q_err_file=$(mktemp "${TMPDIR:-/tmp}/sccloud-dbq.XXXXXX")
+  active_cnt=$(MYSQL_PWD="$pass" run_compose exec -T -e MYSQL_PWD db mariadb -N -B \
+    -u"${DB_USER:-sccloud_app}" "${DB_NAME:-sccloud_v2}" \
+    -e "SELECT COUNT(*) FROM tasks WHERE status IN ('pending', 'running');" 2>"$q_err_file")
+  q_rc=$?
+  q_err=$(cat "$q_err_file" 2>/dev/null || true)
+  rm -f "$q_err_file" 2>/dev/null || true
+
+  if [ "$q_rc" != "0" ]; then
+    if printf '%s' "$q_err" | grep -qi "doesn't exist"; then
+      info "数据库尚未初始化 tasks 表，跳过活跃任务检查"
+      return 0
+    fi
+    if [ "$FORCE_UPGRADE" = "1" ]; then
+      warn "查询活跃任务失败（已按 --force-upgrade 继续）：${q_err}"
+      return 0
+    fi
+    die "无法确认数据库活跃任务状态（${q_err:-exit $q_rc}），已中止升级。排查后重试或加 --force-upgrade 强制继续。"
+  fi
+
+  active_cnt=$(printf '%s' "$active_cnt" | tr -d '[:space:]')
+  case "$active_cnt" in
+    ''|*[!0-9]*)
+      if [ "$FORCE_UPGRADE" = "1" ]; then
+        warn "活跃任务查询返回异常值 '${active_cnt}'，已按 --force-upgrade 继续"
+        return 0
+      fi
+      die "活跃任务查询返回异常值 '${active_cnt}'，已中止升级（可加 --force-upgrade 强制继续）"
+      ;;
+  esac
+
+  if [ "$active_cnt" -gt 0 ]; then
+    if [ "$FORCE_UPGRADE" = "1" ]; then
+      warn "检测到 ${active_cnt} 个进行中/排队中的分析任务，已按 --force-upgrade 强制升级（重启后端会将这些任务标记为失败）"
+      return 0
+    fi
+    die "检测到 ${active_cnt} 个正在运行或排队中的任务（pending/running），已中止升级。请等待任务完成，或加 --force-upgrade 强制升级。"
+  fi
+  ok "活跃任务检查通过（当前 0 个 pending/running 任务）"
+  return 0
+}
+
+backup_database_before_upgrade() {
+  if [ "$SKIP_BACKUP" = "1" ]; then
+    info "已跳过升级前数据库备份（--skip-backup）"
+    return 0
+  fi
+  if [ -n "$LAST_DB_BACKUP" ] && [ -s "$LAST_DB_BACKUP" ]; then
+    ok "沿用本次升级已完成的数据库备份：${LAST_DB_BACKUP}"
+    return 0
+  fi
+  if ! db_service_running; then
+    info "数据库容器当前未运行，跳过升级前数据库备份"
+    return 0
+  fi
+  pass=$(db_app_pass)
+  [ -n "$pass" ] || die "无法读取数据库密码（./secrets/db-password），升级前备份失败"
+
+  mkdir -p ./data/backups || die "无法创建备份目录 ./data/backups"
+  chmod 700 ./data/backups 2>/dev/null || true
+  ts=$(date +%Y%m%d-%H%M%S)
+  backup_file="./data/backups/sccloud-${DB_NAME:-sccloud_v2}-${ts}.sql"
+  backup_tmp="${backup_file}.tmp"
+
+  info "升级前热备数据库到 ${backup_file}..."
+  dump_rc=0
+  (
+    umask 077
+    MYSQL_PWD="$pass" run_compose exec -T -e MYSQL_PWD db mariadb-dump --single-transaction --quick --routines --triggers \
+      -u"${DB_USER:-sccloud_app}" "${DB_NAME:-sccloud_v2}" > "$backup_tmp"
+  ) || dump_rc=$?
+
+  if [ "$dump_rc" != "0" ] || [ ! -s "$backup_tmp" ]; then
+    rm -f "$backup_tmp" 2>/dev/null || true
+    die "升级前数据库备份失败（exit=${dump_rc}），已中止升级（未修改代码或容器）。确认无需备份可加 --skip-backup。"
+  fi
+  chmod 600 "$backup_tmp" 2>/dev/null || true
+  mv "$backup_tmp" "$backup_file" || die "保存数据库备份文件失败：${backup_file}"
+  LAST_DB_BACKUP="$backup_file"
+  ok "升级前数据库备份完成：${LAST_DB_BACKUP}"
+  return 0
+}
+
+record_pre_upgrade_snapshot() {
+  if [ "${SCCLOUD_UPGRADE_REEXEC:-0}" = "1" ] && [ -f ./data/backups/last-upgrade-snapshot.env ]; then
+    # 沿用 re-exec 之前保存的升级前快照，避免覆盖原 Git SHA
+    # shellcheck disable=SC1091
+    . ./data/backups/last-upgrade-snapshot.env 2>/dev/null || true
+    return 0
+  fi
+  PREV_GIT_SHA=""
+  if command -v git >/dev/null 2>&1 && [ -d .git ]; then
+    PREV_GIT_SHA=$(git rev-parse --short HEAD 2>/dev/null || true)
+  fi
+  PREV_FRONTEND_IMAGE_ID=$(run_docker image inspect --format '{{.Id}}' "${FRONTEND_IMAGE:-$DEFAULT_FRONTEND_IMAGE}" 2>/dev/null || true)
+  PREV_BACKEND_IMAGE_ID=$(run_docker image inspect --format '{{.Id}}' "${BACKEND_IMAGE:-$DEFAULT_BACKEND_IMAGE}" 2>/dev/null || true)
+  PREV_R_ENGINE_IMAGE_ID=$(run_docker image inspect --format '{{.Id}}' "$(get_r_engine_image)" 2>/dev/null || true)
+
+  mkdir -p ./data/backups 2>/dev/null || true
+  chmod 700 ./data/backups 2>/dev/null || true
+  snap_file="./data/backups/last-upgrade-snapshot.env"
+  (
+    umask 077
+    cat > "$snap_file" <<EOF
+SNAPSHOT_TIME=$(date +%Y-%m-%dT%H:%M:%S%z)
+PREV_GIT_SHA=${PREV_GIT_SHA}
+PREV_FRONTEND_IMAGE_ID=${PREV_FRONTEND_IMAGE_ID}
+PREV_BACKEND_IMAGE_ID=${PREV_BACKEND_IMAGE_ID}
+PREV_R_ENGINE_IMAGE_ID=${PREV_R_ENGINE_IMAGE_ID}
+LAST_DB_BACKUP=${LAST_DB_BACKUP}
+EOF
+    chmod 600 "$snap_file" 2>/dev/null || true
+  )
+}
+
+print_upgrade_rollback_hint() {
+  [ "$DO_UPGRADE" = "1" ] || return 0
+  echo "" >&2
+  warn "========== 升级回滚参考 =========="
+  [ -n "$LAST_DB_BACKUP" ] && warn "  数据库热备：${LAST_DB_BACKUP}"
+  [ -n "$PREV_GIT_SHA" ] && warn "  升级前代码：git checkout ${PREV_GIT_SHA}"
+  [ -n "$PREV_FRONTEND_IMAGE_ID" ] && warn "  升级前 frontend 镜像：docker tag ${PREV_FRONTEND_IMAGE_ID} ${FRONTEND_IMAGE:-$DEFAULT_FRONTEND_IMAGE}"
+  [ -n "$PREV_BACKEND_IMAGE_ID" ] && warn "  升级前 backend 镜像：docker tag ${PREV_BACKEND_IMAGE_ID} ${BACKEND_IMAGE:-$DEFAULT_BACKEND_IMAGE}"
+  [ -n "$PREV_R_ENGINE_IMAGE_ID" ] && warn "  升级前 r-engine 镜像：docker tag ${PREV_R_ENGINE_IMAGE_ID} $(get_r_engine_image)"
+  warn "  回滚镜像后执行：sh ./start.sh --no-pull"
+  warn "  完整快照记录：./data/backups/last-upgrade-snapshot.env"
+  warn "=================================="
+}
+
+reexec_after_self_update() {
+  set -- --no-git-pull
+  [ "$DO_UPGRADE" = "1" ] && set -- "$@" --upgrade
+  [ "$FORCE_UPGRADE" = "1" ] && set -- "$@" --force-upgrade
+  [ "$SKIP_BACKUP" = "1" ] && set -- "$@" --skip-backup
+  [ "$DO_BUILD" = "1" ] && set -- "$@" --build
+  [ "$DO_PULL" = "0" ] && [ "$DO_BUILD" = "0" ] && set -- "$@" --no-pull
+  [ "$DO_SYNC_PROXY" = "1" ] && set -- "$@" --sync-proxy
+  [ "$INSTALL_DOCKER" = "1" ] && set -- "$@" --install-docker
+  [ -n "$CALLER_GHCR_MIRROR" ] && set -- "$@" --mirror "$CALLER_GHCR_MIRROR"
+  SCCLOUD_UPGRADE_REEXEC=1 SCCLOUD_LAST_DB_BACKUP="$LAST_DB_BACKUP" exec sh "$PROJECT_DIR/start.sh" "$@"
+}
+
+sync_git_for_upgrade() {
+  if [ "$NO_GIT_PULL" = "1" ]; then
+    info "已指定 --no-git-pull，跳过 Git 代码同步"
+    return 0
+  fi
+  if ! command -v git >/dev/null 2>&1 || [ ! -d .git ]; then
+    warn "当前目录不是 Git 仓库或缺少 git 命令，跳过代码同步"
+    return 0
+  fi
+
+  dirty=$(git status --porcelain --untracked-files=no 2>/dev/null || true)
+  if [ -n "$dirty" ]; then
+    die "检测到未提交的本地代码改动，已中止升级。请先清理改动后重试，或加 --no-git-pull 跳过代码同步。"
+  fi
+
+  target_branch="${SCCLOUD_UPGRADE_BRANCH:-main}"
+  cur_branch=$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo "")
+  if [ "$cur_branch" != "$target_branch" ]; then
+    die "当前 Git 分支为 '${cur_branch}'（期望 '${target_branch}'），已中止升级。请先切换分支，或设 SCCLOUD_UPGRADE_BRANCH=${cur_branch}，或加 --no-git-pull。"
+  fi
+
+  old_head=$(git rev-parse HEAD 2>/dev/null || echo "")
+  info "同步 Git 代码（git pull --ff-only origin ${target_branch}）..."
+  if ! git pull --ff-only origin "$target_branch"; then
+    die "git pull --ff-only origin ${target_branch} 失败，已中止升级（未重启容器）"
+  fi
+  new_head=$(git rev-parse HEAD 2>/dev/null || echo "")
+
+  if [ "$old_head" != "$new_head" ]; then
+    ok "代码已更新：$(printf '%.7s' "$old_head") → $(printf '%.7s' "$new_head")"
+    if [ "${SCCLOUD_UPGRADE_REEXEC:-0}" != "1" ] && git diff --name-only "$old_head" "$new_head" 2>/dev/null | grep -qx 'start.sh'; then
+      info "检测到 start.sh 已更新，重新加载新版脚本继续升级..."
+      reexec_after_self_update
+    fi
+  else
+    ok "代码已是最新（${target_branch} @ $(printf '%.7s' "$new_head")）"
+  fi
+  return 0
+}
+
 ensure_r_engine_image() {
   R_IMG=$(get_r_engine_image)
+
+  if [ "$DO_UPGRADE" = "1" ]; then
+    image_exists_locally "$R_IMG" && return 0
+    return 1
+  fi
 
   if image_exists_locally "$R_IMG"; then
     ok "本地已有 R 镜像：$R_IMG"
@@ -935,6 +1208,25 @@ is_network_pull_error() {
   grep -qiE 'i/o timeout|deadline exceeded|connection refused|tls handshake|unexpected eof|no such host|temporary failure in name resolution|dial tcp' "$log_file"
 }
 
+pull_image_with_optional_mirror() {
+  img=$1
+  mirror_host=$2
+  case "$img" in
+    ghcr.io/*)
+      if [ -n "$mirror_host" ]; then
+        mirror_ref="${mirror_host}/${img#ghcr.io/}"
+        info "通过镜像站拉取：${mirror_ref} → ${img}"
+        if run_docker pull "$mirror_ref"; then
+          run_docker tag "$mirror_ref" "$img" || return 1
+          return 0
+        fi
+        warn "镜像站 ${mirror_host} 拉取 ${mirror_ref} 失败，自动回退直连 ${img}..."
+      fi
+      ;;
+  esac
+  run_docker pull "$img"
+}
+
 run_pull_once() {
   pull_ok=0
   [ -n "$PULL_LOG_FILE" ] && rm -f "$PULL_LOG_FILE" 2>/dev/null || true
@@ -944,8 +1236,42 @@ run_pull_once() {
   pull_log="$PULL_LOG_FILE"
   pull_start=$(now_s)
   r_img_now=$(get_r_engine_image)
+  fe_img_now="${FRONTEND_IMAGE:-$DEFAULT_FRONTEND_IMAGE}"
+  be_img_now="${BACKEND_IMAGE:-$DEFAULT_BACKEND_IMAGE}"
 
-  if [ -f ./data/sccloud-r-engine-image.tar.gz ] && image_exists_locally "$r_img_now"; then
+  skip_r_offline=0
+  if [ "$DO_UPGRADE" = "1" ] && [ -f ./data/sccloud-r-engine-image.tar.gz ]; then
+    warn "检测到离线包 ./data/sccloud-r-engine-image.tar.gz，升级模式已自动忽略，改为从远端拉取最新 R 镜像"
+  elif [ "$DO_UPGRADE" != "1" ] && [ -f ./data/sccloud-r-engine-image.tar.gz ] && image_exists_locally "$r_img_now"; then
+    skip_r_offline=1
+  fi
+
+  if [ -n "$EFFECTIVE_GHCR_MIRROR" ]; then
+    info "使用 GHCR 镜像站 ${EFFECTIVE_GHCR_MIRROR} 拉取业务镜像（无需重启 Docker daemon）..."
+    (
+      rc=0
+      pull_image_with_optional_mirror "$fe_img_now" "$EFFECTIVE_GHCR_MIRROR" 2>&1 || rc=1
+      pull_image_with_optional_mirror "$be_img_now" "$EFFECTIVE_GHCR_MIRROR" 2>&1 || rc=1
+      if [ "$skip_r_offline" != "1" ]; then
+        pull_image_with_optional_mirror "$r_img_now" "$EFFECTIVE_GHCR_MIRROR" 2>&1 || rc=1
+      else
+        info "本地已加载离线 R 镜像包，跳过远端拉取 r-engine（3.15GB）"
+      fi
+
+      missing_base=""
+      image_exists_locally "${NGINX_IMAGE:-$DEFAULT_NGINX_IMAGE}" || missing_base="${missing_base} web"
+      image_exists_locally "${MARIADB_IMAGE:-$DEFAULT_MARIADB_IMAGE}" || missing_base="${missing_base} db"
+      image_exists_locally "${REDIS_IMAGE:-$DEFAULT_REDIS_IMAGE}" || missing_base="${missing_base} redis"
+      if [ -n "$missing_base" ]; then
+        info "拉取缺失的固定版本基础镜像：${missing_base}"
+        # shellcheck disable=SC2086
+        run_compose pull $missing_base 2>&1 || rc=1
+      else
+        info "基础镜像（web / db / redis 固定 digest）均已在本地缓存，跳过重复拉取"
+      fi
+      echo "$rc" > "$PULL_RC_FILE"
+    ) | tee "$PULL_LOG_FILE"
+  elif [ "$skip_r_offline" = "1" ]; then
     info "本地已加载离线 R 镜像包，跳过远端拉取 r-engine（3.15GB），仅拉取其余轻量组件（约 450MB）..."
     info "拉取轻量组件镜像（${COMPOSE_DISPLAY} pull web frontend backend db redis）..."
     (
@@ -956,9 +1282,9 @@ run_pull_once() {
     if ! image_exists_locally "$r_img_now"; then
       info "首次拉取全量镜像约 3.6GB（含 3.15GB R 分析引擎，最大单层 1.49GB）。"
       if [ "$IS_PODMAN" = "1" ]; then
-        info "提示：直连海外 GHCR 较慢且管道日志不会每秒刷新进度属正常现象；已完成的分层支持断点续传（若有代理可 Ctrl+C 后 export https_proxy=... 重试，或将离线包放入 ./data/sccloud-r-engine-image.tar.gz）。"
+        info "提示：直连海外 GHCR 较慢且管道日志不会每秒刷新进度属正常现象；已完成的分层支持断点续传（可使用 --mirror ghcr.nju.edu.cn 加速，或配置 https_proxy / 离线包 ./data/sccloud-r-engine-image.tar.gz）。"
       else
-        info "提示：直连海外 GHCR 较慢且管道日志不会每秒刷新进度属正常现象；已完成的分层支持断点续传（若有代理可 Ctrl+C 后执行 sh ./start.sh --sync-proxy，或将离线包放入 ./data/sccloud-r-engine-image.tar.gz）。"
+        info "提示：直连海外 GHCR 较慢且管道日志不会每秒刷新进度属正常现象；已完成的分层支持断点续传（国内推荐 --mirror ghcr.nju.edu.cn 无需重启 dockerd，或执行 --sync-proxy / 使用离线包）。"
       fi
     fi
     info "拉取预构建镜像（${COMPOSE_DISPLAY} pull）..."
@@ -1016,8 +1342,10 @@ diagnose_pull_failure() {
       print_proxy_hint
       cat >&2 <<'EOF'
 
-  [备选：国内/内网镜像源]
-  可在 .env 中将以下变量指向镜像源后重试 sh ./start.sh：
+  [备选：国内/内网镜像源（无需重启 Docker daemon）]
+  推荐直接在命令加 --mirror ghcr.nju.edu.cn，或在 .env 中写入：
+    GHCR_MIRROR=ghcr.nju.edu.cn
+  也可在 .env 中将以下变量指向自有镜像源后重试 sh ./start.sh：
     FRONTEND_IMAGE / BACKEND_IMAGE / R_ENGINE_IMAGE
     NGINX_IMAGE / MARIADB_IMAGE / REDIS_IMAGE
 EOF
@@ -1140,16 +1468,22 @@ print_access_info() {
   echo ""
   echo "健康检查：http://${health_host}:${WEB_PORT}/healthz"
   echo "项目数据目录：$(resolve_projects_data_dir)"
+  [ -n "$LAST_DB_BACKUP" ] && echo "本次升级前数据库备份：${LAST_DB_BACKUP}"
   echo ""
-  echo "默认管理员（仅空库首次启动创建）："
-  echo "  用户：${admin_user}"
-  echo "  密码：${admin_pass}"
-  echo "  请登录后立即修改密码。"
+  if [ "$FRESH_INIT" = "1" ] && [ "$DO_UPGRADE" != "1" ]; then
+    echo "默认管理员（仅空库首次启动创建）："
+    echo "  用户：${admin_user}"
+    echo "  密码：${admin_pass}"
+    echo "  请登录后立即修改密码。"
+  else
+    echo "管理员账号：沿用数据库现有账号（首次默认密码保存在 ./secrets/bootstrap-admin-password）"
+  fi
   echo ""
   echo "常用命令："
   echo "  sh ./scripts/sccloud-ops.sh status"
   echo "  sh ./scripts/sccloud-ops.sh logs"
   echo "  sh ./scripts/sccloud-ops.sh stop"
+  echo "  sh ./start.sh --upgrade"
   if [ "$WEB_BIND" = "0.0.0.0" ]; then
     echo ""
     warn "当前绑定 0.0.0.0:${WEB_PORT}。公网暴露前请加反向代理与 TLS，或改为 WEB_BIND_ADDRESS=127.0.0.1。"
@@ -1180,6 +1514,36 @@ wait_health() {
   done
   stage_end=$(now_s)
   if [ "$ok_flag" = "1" ]; then
+    printf ' ✓ (%s)\n' "$(elapsed_str "$stage_start" "$stage_end")"
+    return 0
+  fi
+  printf ' ✗\n'
+  return 1
+}
+
+wait_worker_ready() {
+  max_i=${1:-20}
+  printf '  r-engine-worker'
+  stage_start=$(now_s)
+  wk_ok=0
+  i=0
+  while [ "$i" -lt "$max_i" ]; do
+    st=$(svc_status r-engine-worker) || st=""
+    if echo "$st" | grep -qiE 'exited|failed|dead'; then
+      break
+    fi
+    if echo "$st" | grep -qi '^Up'; then
+      if run_compose logs --no-color r-engine-worker 2>/dev/null | grep -q 'BRPOP scc:heavyqueue'; then
+        wk_ok=1
+        break
+      fi
+    fi
+    printf '.'
+    sleep 2
+    i=$((i + 1))
+  done
+  stage_end=$(now_s)
+  if [ "$wk_ok" = "1" ]; then
     printf ' ✓ (%s)\n' "$(elapsed_str "$stage_start" "$stage_end")"
     return 0
   fi
@@ -1228,7 +1592,9 @@ run_doctor() {
   PROJECTS_DATA_DIR="${PROJECTS_DATA_DIR:-./data/projects}"
 
   setup_compose_mode
+  resolve_ghcr_mirror
   info "项目数据目录：$(resolve_projects_data_dir)"
+  [ -n "$EFFECTIVE_GHCR_MIRROR" ] && info "GHCR 镜像站：${EFFECTIVE_GHCR_MIRROR}"
   check_disk_space
   check_rootless_mounts
   if [ "$DOCKER_READY" = "1" ] && ! projects_data_dir_has_data "$(resolve_projects_data_dir)"; then
@@ -1239,6 +1605,13 @@ run_doctor() {
   check_docker_proxy
 
   info "检测仓库连通性（当前终端网络视角；实际拉取取决于 Docker daemon 代理）："
+  if [ -n "$EFFECTIVE_GHCR_MIRROR" ]; then
+    if check_registry_reachable "https://${EFFECTIVE_GHCR_MIRROR}/v2/"; then
+      ok "GHCR 镜像站（${EFFECTIVE_GHCR_MIRROR}）可达"
+    else
+      warn "GHCR 镜像站（${EFFECTIVE_GHCR_MIRROR}）在当前终端不可达"
+    fi
+  fi
   if check_registry_reachable "https://ghcr.io/v2/"; then
     ok "GHCR（ghcr.io）可达"
   else
@@ -1297,6 +1670,7 @@ done
 if [ "$need_wizard" = "1" ]; then
   info "运行初始化向导（.env / secrets）..."
   sh ./scripts/setup-wizard.sh || die "setup-wizard 失败"
+  FRESH_INIT=1
 fi
 
 migrate_legacy_ghcr_env
@@ -1308,6 +1682,15 @@ set +a
 
 [ -n "$CALLER_COMPOSE_FILE" ] && COMPOSE_FILE="$CALLER_COMPOSE_FILE"
 setup_compose_mode
+resolve_ghcr_mirror
+
+if [ "$DO_UPGRADE" = "1" ]; then
+  info "========== scCloud 一键安全升级 =========="
+  check_no_active_tasks
+  backup_database_before_upgrade
+  record_pre_upgrade_snapshot
+  sync_git_for_upgrade
+fi
 
 check_disk_space
 check_rootless_mounts
@@ -1391,7 +1774,7 @@ else
   pull_ok=0
   pull_log=""
   if [ "$DO_PULL" = "1" ]; then
-    if ! image_exists_locally "$(get_r_engine_image)"; then
+    if [ "$DO_UPGRADE" != "1" ] && ! image_exists_locally "$(get_r_engine_image)"; then
       ensure_r_engine_image || true
     fi
     run_pull_once
@@ -1401,8 +1784,15 @@ else
     fi
   fi
 
-  # R 镜像离线/本地兜底（本地 tag 或 data/sccloud-r-engine-image.tar.gz）
-  ensure_r_engine_image || true
+  # R 镜像离线/本地兜底（本地 tag 或 data/sccloud-r-engine-image.tar.gz；升级模式禁用）
+  if [ "$DO_UPGRADE" != "1" ]; then
+    ensure_r_engine_image || true
+  fi
+
+  if [ "$DO_UPGRADE" = "1" ] && [ "$DO_PULL" = "1" ] && [ "$pull_ok" != "1" ]; then
+    diagnose_pull_failure "$pull_log"
+    die "升级模式要求远端拉取最新镜像成功，已中止重启（旧容器未受影响）"
+  fi
 
   if images_ready; then
     if [ "$DO_PULL" = "1" ] && [ "$pull_ok" != "1" ]; then
@@ -1425,15 +1815,16 @@ check_legacy_projects_volume_migration
 info "启动服务..."
 run_compose up -d || {
   diagnose_failure
+  print_upgrade_rollback_hint
   die "docker compose up 失败"
 }
 
 info "等待服务就绪..."
 phase_start=$(now_s)
 
-wait_health db "db..." 45 || { diagnose_failure; die "db 未就绪"; }
-wait_health redis "redis..." 30 || { diagnose_failure; die "redis 未就绪"; }
-wait_health backend "backend..." 90 || { diagnose_failure; die "backend 未就绪"; }
+wait_health db "db..." 45 || { diagnose_failure; print_upgrade_rollback_hint; die "db 未就绪"; }
+wait_health redis "redis..." 30 || { diagnose_failure; print_upgrade_rollback_hint; die "redis 未就绪"; }
+wait_health backend "backend..." 90 || { diagnose_failure; print_upgrade_rollback_hint; die "backend 未就绪"; }
 
 # r-engine 启动较慢
 printf '  r-engine'
@@ -1460,6 +1851,15 @@ if [ "$re_ok" = "1" ]; then
 else
   printf ' ✗（继续检查入口；分析功能可能不可用）\n'
   warn "r-engine 未 healthy，查看：${COMPOSE_DISPLAY} logs --tail 100 r-engine"
+fi
+
+if ! wait_worker_ready 20; then
+  if [ "$DO_UPGRADE" = "1" ]; then
+    diagnose_failure
+    print_upgrade_rollback_hint
+    die "r-engine-worker 未进入 BRPOP 就绪状态"
+  fi
+  warn "r-engine-worker 未进入 BRPOP 就绪状态，重任务队列可能不可用，查看：${COMPOSE_DISPLAY} logs --tail 100 r-engine-worker"
 fi
 
 printf '  web'
@@ -1505,4 +1905,5 @@ fi
 
 printf ' ✗\n'
 diagnose_failure
+print_upgrade_rollback_hint
 die "入口健康检查超时：$HEALTH_URL"
