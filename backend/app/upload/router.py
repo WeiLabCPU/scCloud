@@ -10,12 +10,15 @@ scCloud v2 — 分片上传路由
 前端使用 File.slice() 分割文件，并行/顺序上传每一片。
 """
 
+import asyncio
 import json
+import logging
 import os
 import re
 import shutil
 import uuid
 
+import httpx
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from pydantic import BaseModel
 
@@ -45,6 +48,46 @@ def _chunk_dir_for(upload_id: str) -> str:
     if not _UPLOAD_ID_RE.match(upload_id or ""):
         raise HTTPException(status_code=400, detail="无效的 Upload ID")
     return os.path.join(_get_chunk_root(), upload_id)
+
+
+CHUNK_SIZE = 5 * 1024 * 1024
+logger = logging.getLogger(__name__)
+
+
+def _upload_meta(directory: str, user_id: int) -> tuple[str, int]:
+    try:
+        with open(os.path.join(directory, "_meta.txt"), encoding="utf-8") as f:
+            name, size, owner = f.read().splitlines()
+        if owner != str(user_id):
+            raise HTTPException(status_code=403, detail="无权访问此上传")
+        return name, int(size)
+    except (OSError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail="上传元数据丢失或无效") from exc
+
+
+def _merge_chunks(directory: str, path: str, size: int) -> int:
+    files = sorted(f for f in os.listdir(directory) if f.startswith("chunk_"))
+    if not files or size <= 0 or any(f != f"chunk_{i:06d}" for i, f in enumerate(files)):
+        raise HTTPException(status_code=400, detail="上传分片不完整，请重新上传")
+    # 兼容使用较小分片的客户端。除末片外分片长度必须一致。
+    width = os.path.getsize(os.path.join(directory, files[0]))
+    if not width or len(files) != (size + width - 1) // width:
+        raise HTTPException(status_code=400, detail="分片数量或文件大小不匹配，请重新上传")
+    partial = f"{path}.{uuid.uuid4().hex}.part"
+    try:
+        with open(partial, "xb") as out:
+            for index, name in enumerate(files):
+                with open(os.path.join(directory, name), "rb") as src:
+                    if os.fstat(src.fileno()).st_size != min(width, size - index * width):
+                        raise HTTPException(status_code=400, detail="分片长度错误，请重新上传")
+                    shutil.copyfileobj(src, out, length=1024 * 1024)
+        if os.path.getsize(partial) != size:
+            raise HTTPException(status_code=400, detail="文件大小与原文件不一致，请重新上传")
+        os.replace(partial, path)
+    finally:
+        if os.path.exists(partial):
+            os.unlink(partial)
+    return len(files)
 
 
 class InitUploadResponse(BaseModel):
@@ -83,6 +126,13 @@ async def init_upload(
             detail="操作配额使用结束，无法继续进行。",
         )
 
+    if file_size <= 0:
+        raise HTTPException(status_code=400, detail="不能上传空文件")
+    if filename != os.path.basename(filename) or filename.splitlines() != [filename] or any(
+        c in filename for c in ("\r", "\n", "\x00", "\\")
+    ):
+        raise HTTPException(status_code=400, detail="文件名无效")
+
     # 验证文件类型
     allowed_ext = {".rds", ".h5seurat", ".h5ad", ".h5", ".rdata", ".loom"}
     ext = os.path.splitext(filename)[1].lower()
@@ -111,9 +161,7 @@ async def init_upload(
     with open(meta_path, "w") as f:
         f.write(f"{filename}\n{file_size}\n{current_user.id}\n")
 
-    chunk_size = 5 * 1024 * 1024  # 5MB
-
-    return InitUploadResponse(upload_id=upload_id, chunk_size=chunk_size)
+    return InitUploadResponse(upload_id=upload_id, chunk_size=CHUNK_SIZE)
 
 
 @router.post("/chunk", response_model=ChunkResponse)
@@ -131,9 +179,14 @@ async def upload_chunk(
     if not os.path.exists(chunk_dir):
         raise HTTPException(status_code=404, detail="Upload ID 不存在")
 
+    _upload_meta(chunk_dir, current_user.id)
+    if chunk_index < 0:
+        raise HTTPException(status_code=400, detail="分片序号无效")
     # 保存分片
     chunk_path = os.path.join(chunk_dir, f"chunk_{chunk_index:06d}")
-    content = await chunk.read()
+    content = await chunk.read(CHUNK_SIZE + 1)
+    if not content or len(content) > CHUNK_SIZE:
+        raise HTTPException(status_code=400, detail="分片大小无效")
 
     with open(chunk_path, "wb") as f:
         f.write(content)
@@ -188,14 +241,7 @@ async def complete_upload(
         finally:
             db_check.close()
 
-    # 读取元数据
-    meta_path = os.path.join(chunk_dir, "_meta.txt")
-    if not os.path.exists(meta_path):
-        raise HTTPException(status_code=400, detail="上传元数据丢失")
-
-    with open(meta_path, "r") as f:
-        lines = f.readlines()
-        original_filename = lines[0].strip()
+    original_filename, total_size = _upload_meta(chunk_dir, current_user.id)
 
     # 确定最终存储路径 — 使用项目的 storage_path 保持一致
     if project_id:
@@ -226,64 +272,34 @@ async def complete_upload(
     # 生成唯一文件名
     ext = os.path.splitext(original_filename)[1].lower()
 
-    # 去重：删除同名文件的旧副本，防止重复上传产生多个 UUID 前缀文件
-    for existing in os.listdir(dest_dir):
-        if existing.endswith(f"_{original_filename}") or existing == original_filename:
-            existing_path = os.path.join(dest_dir, existing)
-            if os.path.isfile(existing_path):
-                os.unlink(existing_path)
-
+    # 每次上传独立落盘，避免同名重传破坏已有样本或正在运行的任务。
     safe_name = f"{uuid.uuid4().hex[:8]}_{original_filename}"
     final_path = os.path.join(dest_dir, safe_name)
+    count = await asyncio.to_thread(_merge_chunks, chunk_dir, final_path, total_size)
+    if ext in {".h5seurat", ".h5", ".rdata", ".loom"}:
+        try:
+            converted_path = await _auto_convert_to_rds(final_path, ext, original_filename)
+            if not os.path.isfile(converted_path) or not os.path.getsize(converted_path):
+                raise RuntimeError("未生成有效的 RDS 文件")
+        except Exception as exc:
+            logger.exception("上传格式转换失败 %s", ext)
+            detail = "格式转换超时，请稍后重试" if isinstance(exc, httpx.TimeoutException) else (
+                f"{ext} 文件格式转换失败，请检查文件内容或联系管理员"
+            )
+            raise HTTPException(status_code=400, detail=detail) from exc
+        finally:
+            os.unlink(final_path)
+        final_path = converted_path
+    shutil.rmtree(chunk_dir, ignore_errors=True)
 
-    # 保存样本分组信息（如果前端提供了）
     if sample_groups:
         try:
             groups_data = json.loads(sample_groups)
             if isinstance(groups_data, dict) and groups_data:
-                groups_path = os.path.join(dest_dir, f"{safe_name}_groups.json")
-                with open(groups_path, "w", encoding="utf-8") as gf:
+                with open(f"{final_path}_groups.json", "w", encoding="utf-8") as gf:
                     json.dump(groups_data, gf, ensure_ascii=False)
-        except Exception:
-            pass  # 分组信息解析失败不影响主流程
-
-    # 按序合并分片
-    chunk_files = sorted(
-        [f for f in os.listdir(chunk_dir) if f.startswith("chunk_")]
-    )
-
-    if not chunk_files:
-        raise HTTPException(status_code=400, detail="没有分片数据")
-
-    total_size = 0
-    with open(final_path, "wb") as out:
-        for cf in chunk_files:
-            chunk_path = os.path.join(chunk_dir, cf)
-            with open(chunk_path, "rb") as inp:
-                data = inp.read()
-                out.write(data)
-                total_size += len(data)
-
-    # 清理临时目录
-    shutil.rmtree(chunk_dir, ignore_errors=True)
-
-    # 非 RDS 格式自动转换
-    NEEDS_CONVERT = {".h5seurat", ".h5", ".rdata", ".loom", ".csv", ".tsv", ".txt"}
-    if ext in NEEDS_CONVERT:
-        try:
-            converted_path = await _auto_convert_to_rds(final_path, ext, original_filename)
-            # 转换成功，删除原始文件
-            if os.path.exists(final_path) and converted_path != final_path:
-                os.unlink(final_path)
-            final_path = converted_path
-        except Exception as e:
-            # 转换失败，清理文件并报错
-            if os.path.exists(final_path):
-                os.unlink(final_path)
-            raise HTTPException(
-                status_code=400,
-                detail=f"格式转换失败: {str(e)}",
-            )
+        except (ValueError, OSError):
+            logger.warning("无法保存上传样本分组", exc_info=True)
 
     # 递增上传配额（仅 super/admin）
     db2 = SessionLocal()
@@ -294,6 +310,7 @@ async def complete_upload(
             db2.commit()
     except Exception:
         db2.rollback()
+        logger.exception("登记上传配额失败")
     finally:
         db2.close()
 
@@ -301,8 +318,8 @@ async def complete_upload(
         status="completed",
         path=final_path,
         filename=original_filename,
-        size_mb=round(total_size / 1024 / 1024, 2),
-        total_chunks=len(chunk_files),
+        size_mb=total_size / 1024 / 1024,
+        total_chunks=count,
     )
 
 
@@ -341,23 +358,7 @@ async def inspect_file(
     if not os.path.exists(chunk_dir):
         raise HTTPException(status_code=404, detail="Upload ID 不存在")
 
-    # 读取元数据
-    meta_path = os.path.join(chunk_dir, "_meta.txt")
-    if not os.path.exists(meta_path):
-        raise HTTPException(status_code=400, detail="上传元数据丢失")
-
-    with open(meta_path, "r") as f:
-        lines = f.readlines()
-        original_filename = lines[0].strip()
-
-    # 合并分片到临时文件
-    chunk_files = sorted(
-        [f for f in os.listdir(chunk_dir) if f.startswith("chunk_")]
-    )
-
-    if not chunk_files:
-        raise HTTPException(status_code=400, detail="没有分片数据")
-
+    original_filename, size = _upload_meta(chunk_dir, current_user.id)
     # 创建临时文件（放在共享卷 _tmp/inspect 中，R 引擎容器也能访问）
     settings = get_settings()
     tmp_dir = settings.inspect_tmp_dir
@@ -365,50 +366,10 @@ async def inspect_file(
     ensure_dir_mode(tmp_dir, 0o777)
 
     ext = os.path.splitext(original_filename)[1].lower()
-    tmp_path = os.path.join(tmp_dir, f"{upload_id}{ext}")
-    with open(tmp_path, "wb") as tmp_file:
-        for cf in chunk_files:
-            chunk_path = os.path.join(chunk_dir, cf)
-            with open(chunk_path, "rb") as inp:
-                tmp_file.write(inp.read())
-
+    tmp_path = os.path.join(tmp_dir, f"{uuid.uuid4().hex}{ext}")
+    await asyncio.to_thread(_merge_chunks, chunk_dir, tmp_path, size)
     try:
-        # 通过 R 引擎解析文件
-        data = await _call_r_engine_inspect(tmp_path, original_filename)
-
-        # R 引擎返回的标量值可能被包装为列表，需要解包
-        def unwrap(val):
-            if isinstance(val, list) and len(val) == 1:
-                return val[0]
-            return val
-
-        # 解包 samples 列表中的嵌套值
-        raw_samples = data.get("samples", [])
-        samples = [
-            SampleInfo(
-                name=unwrap(s.get("name", "")),
-                cell_count=int(unwrap(s.get("cell_count", 0))),
-            )
-            for s in raw_samples
-        ]
-
-        return InspectResponse(
-            filename=unwrap(data["filename"]),
-            # 滚动部署兜底: r-engine 未更新(响应无 n_cells/n_genes)时回退到旧字段, 避免 KeyError→500。
-            # 过渡期注意: h5ad 旧 n_rows 恰=细胞数(正确), 但 RDS/Loom 旧 n_rows=基因数(仍贴反),
-            # 待 r-engine 更新后自动修正。
-            n_cells=int(unwrap(data.get("n_cells", data["n_rows"]))),
-            n_genes=int(unwrap(data.get("n_genes", data["n_cols"]))),
-            n_rows=int(unwrap(data["n_rows"])),
-            n_cols=int(unwrap(data["n_cols"])),
-            genes=data["genes"][:100],
-            gene_ids=data["gene_ids"][:100],
-            file_size_mb=round(float(unwrap(data["file_size_mb"])), 2),
-            metadata_columns=data.get("metadata_columns", []),
-            samples=samples,
-            ensembl_version=unwrap(data.get("ensembl_version", "unknown")),
-        )
-
+        return await _inspect_response(tmp_path, original_filename)
     finally:
         if os.path.exists(tmp_path):
             os.unlink(tmp_path)
@@ -419,9 +380,6 @@ async def _auto_convert_to_rds(input_path: str, ext: str, original_filename: str
     上传完成后自动将非 RDS 格式转换为 RDS。
     返回转换后的 RDS 文件路径。失败时抛出异常。
     """
-    import httpx
-    from app.config import get_settings
-
     settings = get_settings()
 
     # 确定输入格式
@@ -466,9 +424,6 @@ async def _auto_convert_to_rds(input_path: str, ext: str, original_filename: str
 
 async def _call_r_engine_inspect(file_path: str, filename: str) -> dict:
     """调用 R 引擎 /inspect 端点解析文件"""
-    import httpx
-    from app.config import get_settings
-
     settings = get_settings()
     r_engine_url = settings.r_engine_url
 
@@ -493,6 +448,7 @@ async def upload_status(
     if not os.path.exists(chunk_dir):
         raise HTTPException(status_code=404, detail="Upload ID 不存在")
 
+    _upload_meta(chunk_dir, current_user.id)
     chunk_files = [f for f in os.listdir(chunk_dir) if f.startswith("chunk_")]
 
     return {
@@ -531,8 +487,11 @@ async def inspect_file_by_path(
     finally:
         db.close()
 
-    filename = os.path.basename(file_path)
+    filename = re.sub(r"^[0-9a-f]{8}_", "", os.path.basename(file_path))
+    return await _inspect_response(file_path, filename)
 
+
+async def _inspect_response(file_path: str, filename: str) -> InspectResponse:
     try:
         data = await _call_r_engine_inspect(file_path, filename)
 
@@ -561,10 +520,13 @@ async def inspect_file_by_path(
             n_cols=int(unwrap(data["n_cols"])),
             genes=data["genes"][:100],
             gene_ids=data["gene_ids"][:100],
-            file_size_mb=round(float(unwrap(data["file_size_mb"])), 2),
+            file_size_mb=os.path.getsize(file_path) / 1024 / 1024,
             metadata_columns=data.get("metadata_columns", []),
             samples=samples,
             ensembl_version=unwrap(data.get("ensembl_version", "unknown")),
         )
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"解析文件失败: {str(e)}")
+    except httpx.TimeoutException as exc:
+        raise HTTPException(status_code=504, detail="解析超时，请稍后重试") from exc
+    except Exception as exc:
+        logger.exception("文件解析失败 %s", filename)
+        raise HTTPException(status_code=422, detail="无法读取数据，请检查文件格式和表达矩阵") from exc

@@ -11,13 +11,14 @@
 #   BIOC_PACKAGES <- c("ComplexHeatmap")
 #   GITHUB_PACKAGES <- c(SomePkg = "owner/repo@<commit_sha>")
 
-CRAN_PACKAGES <- character()
+CRAN_PACKAGES <- c("hdf5r")
 BIOC_PACKAGES <- character()
 GITHUB_PACKAGES <- character()
 
 # Core packages that must remain loadable in every published r-engine image.
 REQUIRED_BASE_PACKAGES <- c(
   "Seurat",
+  "SeuratDisk",
   "plumber",
   "redux",
   "Matrix",
@@ -50,13 +51,32 @@ extract_github_pkg_name <- function(spec, explicit_name = "") {
 site_lib <- "/usr/local/lib/R/site-library"
 existing_dirs <- if (dir.exists(site_lib)) list.files(site_lib, full.names = TRUE) else character()
 
-missing_cran <- CRAN_PACKAGES[!vapply(CRAN_PACKAGES, requireNamespace, logical(1), quietly = TRUE)]
+# 探测和验证均在新进程中运行。安装进程不能持有即将替换的包的 lazy-load 缓存。
+packages_loadable <- function(packages) {
+  if (!length(packages)) return(logical())
+  request <- tempfile(fileext = ".rds")
+  result <- tempfile(fileext = ".rds")
+  on.exit(unlink(c(request, result)), add = TRUE)
+  saveRDS(list(packages = packages, libraries = .libPaths()), request)
+  code <- paste(
+    "args <- commandArgs(TRUE); request <- readRDS(args[1]);",
+    ".libPaths(request$libraries);",
+    "loaded <- vapply(request$packages, requireNamespace, logical(1), quietly = TRUE);",
+    "saveRDS(loaded, args[2])"
+  )
+  status <- system2(file.path(R.home("bin"), "Rscript"),
+                    c("--vanilla", "-e", shQuote(code), shQuote(request), shQuote(result)))
+  if (status != 0L || !file.exists(result)) stop("R package load check failed in subprocess")
+  readRDS(result)
+}
+
+missing_cran <- CRAN_PACKAGES[!packages_loadable(CRAN_PACKAGES)]
 if (length(missing_cran) > 0L) {
   message("[r-engine] Installing incremental CRAN packages: ", paste(missing_cran, collapse = ", "))
   install.packages(missing_cran, Ncpus = max(1L, min(4L, parallel::detectCores(logical = TRUE))))
 }
 
-missing_bioc <- BIOC_PACKAGES[!vapply(BIOC_PACKAGES, requireNamespace, logical(1), quietly = TRUE)]
+missing_bioc <- BIOC_PACKAGES[!packages_loadable(BIOC_PACKAGES)]
 if (length(missing_bioc) > 0L) {
   message("[r-engine] Installing incremental Bioconductor packages: ", paste(missing_bioc, collapse = ", "))
   BiocManager::install(missing_bioc, ask = FALSE, update = FALSE)
@@ -72,7 +92,7 @@ if (length(GITHUB_PACKAGES) > 0L) {
     spec <- unname(GITHUB_PACKAGES[[i]])
     pkg <- extract_github_pkg_name(spec, gh_names[[i]])
     github_pkg_names <- c(github_pkg_names, pkg)
-    if (!requireNamespace(pkg, quietly = TRUE)) {
+    if (!packages_loadable(pkg)) {
       message("[r-engine] Installing incremental GitHub package ", pkg, " from ", spec)
       remotes::install_github(spec, upgrade = "never", build_vignettes = FALSE)
     }
@@ -92,7 +112,7 @@ if (dir.exists(site_lib)) {
 }
 
 all_required <- unique(c(REQUIRED_BASE_PACKAGES, CRAN_PACKAGES, BIOC_PACKAGES, github_pkg_names))
-loaded_ok <- vapply(all_required, requireNamespace, logical(1), quietly = TRUE)
+loaded_ok <- packages_loadable(all_required)
 if (!all(loaded_ok)) {
   stop(
     "Missing or unloadable R packages after incremental install: ",

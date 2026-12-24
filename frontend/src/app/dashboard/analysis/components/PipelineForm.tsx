@@ -9,24 +9,11 @@ import { createPipeline, listPipelines, type Pipeline } from "../../../lib/pipel
 import { IconQuestion } from "../../../components/Icons";
 import Tooltip from "../../../components/Tooltip";
 import AddSampleDropdown from "../../../components/AddSampleDropdown";
-import UploadedFilesTable, { type SampleRow } from "../../../components/UploadedFilesTable";
+import UploadedFilesTable from "../../../components/UploadedFilesTable";
 import DatasetPicker from "./DatasetPicker";
 import NumberInput from "./NumberInput";
 import { getFeatureCap } from "../utils";
-
-interface UploadedFile {
-  dataset_id?: string;
-  name: string;
-  path: string;
-  metadata_columns?: string[];
-  n_cells?: number;
-  n_genes?: number;
-  n_rows?: number;
-  n_cols?: number;
-  file_size_mb?: number;
-  samples?: { name: string; cell_count: number }[];
-  ensembl_version?: string;
-}
+import { buildUploadSamplePlan, remapUploadSampleGroups, type UploadedFile } from "../../../lib/upload-info";
 
 interface PipelineFormProps {
   projectId: number;
@@ -135,30 +122,13 @@ export default function PipelineForm({ projectId, projectSpecies, token, onSubmi
   // 最大基因数 上限 = 数据集基因总数(见 getFeatureCap)
   const featureCap = getFeatureCap(uploadedFiles);
 
-  // 将 uploadedFiles 展平为样本行
-  const sampleRows: SampleRow[] = uploadedFiles.flatMap(f => {
-    if (f.samples && f.samples.length > 0) {
-      return f.samples.map(s => ({
-        fileName: f.name,
-        filePath: f.path,
-        sampleName: s.name,
-        cellCount: s.cell_count,
-        geneCount: f.n_genes ?? f.n_cols ?? 0,
-        fileSizeMb: f.file_size_mb ?? 0,
-        ensemblVersion: f.ensembl_version ?? "unknown",
-      }));
-    }
-    // 没有样本信息时，整个文件作为一行
-    return [{
-      fileName: f.name,
-      filePath: f.path,
-      sampleName: f.name.replace(/\.(rds|h5ad|h5seurat)$/i, ""),
-      cellCount: f.n_cells ?? f.n_rows ?? 0,
-      geneCount: f.n_genes ?? f.n_cols ?? 0,
-      fileSizeMb: f.file_size_mb ?? 0,
-      ensemblVersion: f.ensembl_version ?? "unknown",
-    }];
-  });
+  const { sampleRows, singleSampleNames } = buildUploadSamplePlan(uploadedFiles);
+
+  const updateUploadedFiles = (next: UploadedFile[]) => {
+    const nextRows = buildUploadSamplePlan(next).sampleRows;
+    onSampleGroupsChange(remapUploadSampleGroups(sampleRows, nextRows, sampleGroups));
+    onUploadedFilesChange(next);
+  };
 
   // 当 metadataColumns 变化时，更新默认分组
   useEffect(() => {
@@ -241,6 +211,8 @@ export default function PipelineForm({ projectId, projectSpecies, token, onSubmi
       } else if (uploadedFiles.length > 1) {
         pipelineParams.qc = { ...pipelineParams.qc, rds_file_paths: uploadedFiles.map(f => f.path) };
       }
+
+      pipelineParams.qc = { ...pipelineParams.qc, single_sample_names: singleSampleNames };
 
       const data: any = {
         project_id: projectId,
@@ -389,11 +361,8 @@ export default function PipelineForm({ projectId, projectSpecies, token, onSubmi
           samples={sampleRows}
           sampleGroups={sampleGroups}
           onGroupChange={(sampleName, group) => onSampleGroupsChange({ ...sampleGroups, [sampleName]: group })}
-          onDelete={(sampleName, filePath) => {
-            const newGroups = { ...sampleGroups };
-            delete newGroups[sampleName];
-            onSampleGroupsChange(newGroups);
-            onUploadedFilesChange(uploadedFiles.filter(f => f.path !== filePath));
+          onDelete={(_sampleName, filePath) => {
+            updateUploadedFiles(uploadedFiles.filter(f => f.path !== filePath));
           }}
           onAddSample={() => setShowAddSample(true)}
           addTriggerRef={addTriggerRef}
@@ -408,12 +377,12 @@ export default function PipelineForm({ projectId, projectSpecies, token, onSubmi
           onFileUploaded={(file) => {
             const exists = uploadedFiles.some(f => f.path === file.path);
             if (!exists) {
-              onUploadedFilesChange([...uploadedFiles, file]);
+              updateUploadedFiles([...uploadedFiles, file]);
             }
           }}
           onFilesSelected={(files) => {
             const newFiles = files.filter(f => !uploadedFiles.some(ef => ef.path === f.path));
-            onUploadedFilesChange([...uploadedFiles, ...newFiles]);
+            updateUploadedFiles([...uploadedFiles, ...newFiles]);
           }}
           projectId={projectId}
           token={token}
@@ -453,7 +422,7 @@ export default function PipelineForm({ projectId, projectSpecies, token, onSubmi
             const exists = uploadedFiles.some(
               (f) => f.path === file.path || (!!file.dataset_id && f.dataset_id === file.dataset_id)
             );
-            if (!exists) onUploadedFilesChange([...uploadedFiles, normalized]);
+            if (!exists) updateUploadedFiles([...uploadedFiles, normalized]);
           }}
         />
       </div>
