@@ -1469,7 +1469,20 @@ out_upgrade=$(
 rc_upgrade=$?
 [ "$rc_upgrade" -eq 0 ] || { fail "U36" "upgrade failed rc=$rc_upgrade"; ok_u36=0; }
 assert_not_contains "U36" "$out_upgrade" "admin123" || ok_u36=0
-[ "$ok_u36" = "1" ] && pass "U36: 仅首次初始化打印默认管理员密码，存量重启与 --upgrade 不再明文打印"
+
+# 存量部署仅缺少某个非管理员密钥、重新触发 setup-wizard 时也不应泄露管理员密码
+rm -f "$sb/secrets/redis-password"
+out_repair=$(
+  cd "$sb" && \
+  env PATH="$sb/fake-bin:$PATH" HOME="$sb/home" \
+    MOCK_ALL_LOCAL_IMAGES=1 \
+    sh ./start.sh --no-pull 2>&1
+)
+rc_repair=$?
+[ "$rc_repair" -eq 0 ] || { fail "U36" "repair missing secret failed rc=$rc_repair"; ok_u36=0; }
+assert_not_contains "U36" "$out_repair" "admin123" || ok_u36=0
+assert_contains "U36" "$out_repair" "沿用数据库现有账号" || ok_u36=0
+[ "$ok_u36" = "1" ] && pass "U36: 仅首次初始化打印默认管理员密码，存量重启、补齐缺失密钥与 --upgrade 均不明文打印"
 
 # ---------------- U37: sccloud-ops.sh upgrade 委托给 start.sh --upgrade ----------------
 sb=$(setup_sandbox u37)
@@ -1485,6 +1498,38 @@ ok_u37=1
 [ "$rc" -eq 0 ] || { fail "U37" "sccloud-ops.sh upgrade failed rc=$rc"; ok_u37=0; }
 assert_contains "U37" "$out" "scCloud 一键安全升级" || ok_u37=0
 [ "$ok_u37" = "1" ] && pass "U37: sccloud-ops.sh upgrade 正确委托给 start.sh --upgrade"
+
+# ---------------- U38: --upgrade --no-pull 直接拒绝，--upgrade --build 允许本地构建升级 ----------------
+sb=$(setup_sandbox u38)
+(cd "$sb" && PATH="$sb/fake-bin:$PATH" sh ./scripts/setup-wizard.sh >/dev/null 2>&1)
+dlog="$sb/docker.log"
+out_nopull=$(
+  cd "$sb" && \
+  env PATH="$sb/fake-bin:$PATH" HOME="$sb/home" \
+    MOCK_DOCKER_LOG="$dlog" MOCK_ALL_LOCAL_IMAGES=1 \
+    sh ./start.sh --upgrade --no-pull --skip-backup --no-git-pull 2>&1
+)
+rc_nopull=$?
+ok_u38=1
+[ "$rc_nopull" -ne 0 ] || { fail "U38" "expected --upgrade --no-pull to fail"; ok_u38=0; }
+assert_contains "U38" "$out_nopull" "不能与 --no-pull 同时使用" || ok_u38=0
+if grep -Eq '^compose .* up' "$dlog" 2>/dev/null; then
+  fail "U38" "--upgrade --no-pull must not call compose up"
+  ok_u38=0
+fi
+
+: > "$dlog"
+out_build=$(
+  cd "$sb" && \
+  env PATH="$sb/fake-bin:$PATH" HOME="$sb/home" \
+    MOCK_DOCKER_LOG="$dlog" MOCK_ALL_LOCAL_IMAGES=1 MOCK_BUILD_RC=0 \
+    sh ./start.sh --upgrade --build --skip-backup --no-git-pull 2>&1
+)
+rc_build=$?
+[ "$rc_build" -eq 0 ] || { fail "U38" "expected --upgrade --build to succeed, got $rc_build"; ok_u38=0; }
+grep -Eq '^compose .* build$' "$dlog" 2>/dev/null || { fail "U38" "expected compose build in --upgrade --build"; ok_u38=0; }
+assert_contains "U38" "$out_build" "服务已就绪" || ok_u38=0
+[ "$ok_u38" = "1" ] && pass "U38: --upgrade --no-pull 在重建前明确拒绝，--upgrade --build 正常构建升级"
 
 echo ""
 printf 'Summary: %d passed, %d failed\n' "$PASS_COUNT" "$FAIL_COUNT"

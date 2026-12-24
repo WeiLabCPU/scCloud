@@ -61,6 +61,11 @@ ensure_secret() {
 mkdir -p "$SECRETS_DIR"
 chmod 700 "$SECRETS_DIR" 2>/dev/null || true
 
+HAD_ENV=0
+[ -f .env ] && HAD_ENV=1
+HAD_BOOT_SECRET=0
+[ -s "$SECRETS_DIR/bootstrap-admin-password" ] && HAD_BOOT_SECRET=1
+
 LEGACY_DB_PASS=""
 LEGACY_DB_ROOT=""
 LEGACY_JWT=""
@@ -212,12 +217,25 @@ $(ok "初始化完成")
 
 密钥目录：${SECRETS_DIR}/ （目录 700；文件 644 供 compose secrets 挂载）
   db-root-password  db-password  jwt-secret  redis-password  bootstrap-admin-password
+EOF
+
+if [ "$HAD_ENV" = "0" ] && [ "$HAD_BOOT_SECRET" = "0" ]; then
+  cat <<EOF
 
 默认管理员（空库首次启动由 backend bootstrap）：
   用户：${DEFAULT_ADMIN_USER}
   密码：${BOOT_SHOW}
 
 $(warn "请尽快登录后修改密码；勿将 secrets/ 提交到 git")
+EOF
+else
+  cat <<EOF
+
+管理员账号：沿用既有配置（首次默认密码保存在 ${SECRETS_DIR}/bootstrap-admin-password；勿将 secrets/ 提交到 git）
+EOF
+fi
+
+cat <<EOF
 
 下一步：
   sh ./start.sh

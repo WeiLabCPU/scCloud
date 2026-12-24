@@ -100,6 +100,10 @@ ok()    { printf '%s %s\n' "$(color '1;32' '✓')" "$*"; }
 warn()  { printf '%s %s\n' "$(color '1;33' '!')" "$*" >&2; }
 die()   { printf '%s %s\n' "$(color '1;31' '✗')" "$*" >&2; exit 1; }
 
+if [ "$DO_UPGRADE" = "1" ] && [ "$DO_PULL" = "0" ] && [ "$DO_BUILD" != "1" ]; then
+  die "升级模式（--upgrade）不能与 --no-pull 同时使用；如需本地源码构建升级，请改用 --upgrade --build"
+fi
+
 now_s() { date +%s; }
 elapsed_str() { printf '%ds' $(($2 - $1)); }
 
@@ -1657,8 +1661,13 @@ fi
 check_arch
 detect_docker_access
 
+had_env=0
+[ -f .env ] && had_env=1
+had_boot_secret=0
+[ -s ./secrets/bootstrap-admin-password ] && had_boot_secret=1
+
 need_wizard=0
-if [ ! -f .env ]; then
+if [ "$had_env" = "0" ]; then
   need_wizard=1
 fi
 for s in db-root-password db-password jwt-secret redis-password bootstrap-admin-password; do
@@ -1670,7 +1679,9 @@ done
 if [ "$need_wizard" = "1" ]; then
   info "运行初始化向导（.env / secrets）..."
   sh ./scripts/setup-wizard.sh || die "setup-wizard 失败"
-  FRESH_INIT=1
+  if [ "$had_env" = "0" ] && [ "$had_boot_secret" = "0" ]; then
+    FRESH_INIT=1
+  fi
 fi
 
 migrate_legacy_ghcr_env
