@@ -61,10 +61,14 @@ ensure_secret() {
 mkdir -p "$SECRETS_DIR"
 chmod 700 "$SECRETS_DIR" 2>/dev/null || true
 
-HAD_ENV=0
-[ -f .env ] && HAD_ENV=1
-HAD_BOOT_SECRET=0
-[ -s "$SECRETS_DIR/bootstrap-admin-password" ] && HAD_BOOT_SECRET=1
+HAD_ANY_STATE=0
+[ -f .env ] && HAD_ANY_STATE=1
+for _s in db-root-password db-password jwt-secret redis-password bootstrap-admin-password; do
+  if [ -s "$SECRETS_DIR/$_s" ]; then
+    HAD_ANY_STATE=1
+    break
+  fi
+done
 
 LEGACY_DB_PASS=""
 LEGACY_DB_ROOT=""
@@ -219,7 +223,7 @@ $(ok "初始化完成")
   db-root-password  db-password  jwt-secret  redis-password  bootstrap-admin-password
 EOF
 
-if [ "$HAD_ENV" = "0" ] && [ "$HAD_BOOT_SECRET" = "0" ]; then
+if [ "$HAD_ANY_STATE" = "0" ]; then
   cat <<EOF
 
 默认管理员（空库首次启动由 backend bootstrap）：

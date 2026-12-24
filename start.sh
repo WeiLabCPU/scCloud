@@ -1666,25 +1666,24 @@ fi
 check_arch
 detect_docker_access
 
-had_env=0
-[ -f .env ] && had_env=1
-had_boot_secret=0
-[ -s ./secrets/bootstrap-admin-password ] && had_boot_secret=1
+had_any_state=0
+[ -f .env ] && had_any_state=1
 
 need_wizard=0
-if [ "$had_env" = "0" ]; then
+if [ ! -f .env ]; then
   need_wizard=1
 fi
 for s in db-root-password db-password jwt-secret redis-password bootstrap-admin-password; do
-  if [ ! -s "./secrets/$s" ]; then
+  if [ -s "./secrets/$s" ]; then
+    had_any_state=1
+  else
     need_wizard=1
-    break
   fi
 done
 if [ "$need_wizard" = "1" ]; then
   info "运行初始化向导（.env / secrets）..."
   sh ./scripts/setup-wizard.sh || die "setup-wizard 失败"
-  if [ "$had_env" = "0" ] && [ "$had_boot_secret" = "0" ]; then
+  if [ "$had_any_state" = "0" ]; then
     FRESH_INIT=1
   fi
 fi

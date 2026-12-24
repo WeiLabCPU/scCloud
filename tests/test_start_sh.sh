@@ -1489,7 +1489,19 @@ rc_repair=$?
 [ "$rc_repair" -eq 0 ] || { fail "U36" "repair missing secret failed rc=$rc_repair"; ok_u36=0; }
 assert_not_contains "U36" "$out_repair" "admin123" || ok_u36=0
 assert_contains "U36" "$out_repair" "沿用数据库现有账号" || ok_u36=0
-[ "$ok_u36" = "1" ] && pass "U36: 仅首次初始化打印默认管理员密码，存量重启、补齐缺失密钥与 --upgrade 均不明文打印"
+# 存量部署即使同时缺少 .env 与 bootstrap-admin-password（但保留其他密钥），也不应误判为全新安装
+rm -f "$sb/.env" "$sb/secrets/bootstrap-admin-password"
+out_repair2=$(
+  cd "$sb" && \
+  env PATH="$sb/fake-bin:$PATH" HOME="$sb/home" \
+    MOCK_ALL_LOCAL_IMAGES=1 \
+    sh ./start.sh --no-pull 2>&1
+)
+rc_repair2=$?
+[ "$rc_repair2" -eq 0 ] || { fail "U36" "repair missing .env+admin secret failed rc=$rc_repair2"; ok_u36=0; }
+assert_not_contains "U36" "$out_repair2" "admin123" || ok_u36=0
+assert_contains "U36" "$out_repair2" "沿用数据库现有账号" || ok_u36=0
+[ "$ok_u36" = "1" ] && pass "U36: 仅首次初始化打印默认管理员密码，存量重启、补齐缺失配置/密钥与 --upgrade 均不明文打印"
 
 # ---------------- U37: sccloud-ops.sh upgrade 委托给 start.sh --upgrade ----------------
 sb=$(setup_sandbox u37)
