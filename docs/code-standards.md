@@ -29,6 +29,7 @@
 | **提交前跑全量测试** | 提交前在仓库根目录运行 `sh ./scripts/run-checks.sh`；修改了 `backend/`、`frontend/` 或 `r-engine/` 时，必须在对应运行时中完整执行各自套件，不可只挑单个测试文件跑过即算完成。 |
 | **`main` 变红立即修或建单** | 主干 CI 出现红色失败时优先排查修复或开单跟进，不带病继续堆叠新功能 PR。 |
 | **UI 交互变更验收** | 涉及前端交互与可视化布局变更时，按 [`.claude/skills/frontend-ui-test/SKILL.md`](../.claude/skills/frontend-ui-test/SKILL.md) 执行真实页面点击核验；若环境不允许，须在 PR `Not run` 中说明具体未验证路径，并为状态序列化、返回导航、错误与重复提交等风险补充自动化行为覆盖。路由或服务端测试不等价于 UI 交互验证。 |
+| **升级状态机与回滚证据** | 部署升级需将任务检查、数据库备份、入口隔离、重建、就绪确认及失败恢复视为完整状态机；对每个失败阶段验证安全后置条件和入口恢复。命令 Mock 仅证明脚本决策，不证明 MariaDB 权限、备份内容或可恢复性；这些声明须用隔离 MariaDB 实际导出并验证恢复。 |
 
 ---
 
@@ -100,4 +101,6 @@
 | 行为修复和条件脚本分支必须由真实执行路径验证触发条件、关键副作用及回退边界，不能以源码字符串断言代替 | Level 3 行为单测 | [`tests/test_ui_preview_run_behavior.py`](../tests/test_ui_preview_run_behavior.py)；PR 验收还须记录 `Break it on purpose` 结果 |
 | 跨端数据集/计算资源改动必须核验配置路径、真实资产、失败/并发边界与 UI 数据流，不得以占位资产或后端路由测试替代端到端验证 | Level 4 文字规范 | PR 审查判断；涉及可观测边界时补充行为测试，并记录 UI `Not run` 与 `Break it on purpose` 结果 |
 | Pipeline 单步骤重跑必须续跑失效下游、隔离跨 Pipeline 冲突，并在并发取消下保持终态；覆盖重跑生命周期与 UI 取消跟踪 | Level 3 行为单测 | [`backend/tests/test_pipeline_rerun.py`](../backend/tests/test_pipeline_rerun.py)（补充支持行锁数据库的竞态验证）+ ProgressTracker 取消终态行为验证；PR 验收记录 `Not run` 与反证结果 |
+| 部署升级状态转换、失败补偿和恢复证据须覆盖关键行为；数据库备份声明另需真实隔离数据库验证 | Level 3 行为 + 隔离集成验证 | [`tests/test_start_sh.sh`](../tests/test_start_sh.sh) 升级失败路径行为用例 + 隔离 MariaDB routines 导出与恢复验证；命令 Mock 不得作为数据库恢复证据 |
 | 跨端 JSON/UI 语义完备性、Grep 盲区穿透与 `Break it on purpose` 自觉 | Level 4 文字规范 | PR 审查判断（二次违背时强制升级进 Level 2/3 测试套件） |
+
