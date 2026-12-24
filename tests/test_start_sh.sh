@@ -1578,6 +1578,7 @@ out_db_override=$(
 )
 rc_db_override=$?
 [ "$rc_db_override" -eq 0 ] || { fail "U39" "expected explicit --force-upgrade --skip-backup to proceed, got $rc_db_override"; ok_u39=0; }
+assert_contains "U39" "$out_db_override" "服务已就绪" || ok_u39=0
 [ "$ok_u39" = "1" ] && pass "U39: 数据库未运行时 --upgrade 强制拦截，仅同时显式 --force-upgrade --skip-backup 才放行"
 
 echo ""
