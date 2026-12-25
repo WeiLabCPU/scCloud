@@ -3,8 +3,28 @@ suppressPackageStartupMessages(library(monocle))
 code <- as.list(parse("r-engine/R/data_summary.R"))
 for (expr in code) {
   if (is.call(expr) && identical(expr[[1]], as.name("<-")) &&
-      identical(expr[[2]], as.name("ensure_monocle_vgam_compat"))) eval(expr)
+      as.character(expr[[2]]) %in% c("ensure_monocle_vgam_compat", "RunMonocle")) eval(expr)
 }
+# Exercise the real entry point before any direct initialization. Stop at its
+# first progress callback so no project object or full analysis is needed.
+set.seed(23)
+entry_data <- data.frame(Pseudotime = seq(0, 1, length.out = 80))
+entry_data$expression <- rnbinom(80, mu = exp(1 + 2 * entry_data$Pseudotime), size = 2)
+entry_model <- suppressWarnings(VGAM::vglm(expression ~ Pseudotime,
+                                          family = VGAM::negbinomial(), data = entry_data))
+entry_checked <- FALSE
+tryCatch({
+  RunMonocle(NULL, progress_callback = function(pct, msg) {
+    prediction <- getFromNamespace("responseMatrix", "monocle")(
+      list(gene = entry_model), newdata = entry_data)
+    stopifnot(identical(dim(prediction), c(1L, 80L)), all(is.finite(prediction)))
+    entry_checked <<- TRUE
+    stop("monocle entry prediction checked")
+  })
+}, error = function(e) {
+  if (!identical(conditionMessage(e), "monocle entry prediction checked")) stop(e)
+})
+stopifnot(entry_checked)
 ensure_monocle_vgam_compat()
 ns <- asNamespace("monocle")
 response <- get("responseMatrix", ns)
