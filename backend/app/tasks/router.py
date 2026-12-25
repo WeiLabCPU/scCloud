@@ -274,9 +274,33 @@ async def _run_task_background(task_id: str, step: str, payload: dict):
                 task.error_msg = str(e)[:1000]
                 db.commit()
         # 同步可能已经启动下游任务；放在执行异常处理之外，只调用一次。
-        # 同步异常向外传播，避免将已完成的计算改成失败或重复派发下游。
         if task:
-            await _sync_pipeline_after_rerun(db, task)
+            pipeline_id, finished_step = task.pipeline_id, task.step
+            try:
+                await _sync_pipeline_after_rerun(db, task)
+            except Exception as e:
+                db.rollback()
+                pipeline = (
+                    db.query(Pipeline)
+                    .filter(Pipeline.id == pipeline_id)
+                    .populate_existing()
+                    .with_for_update()
+                    .first()
+                )
+                if pipeline and pipeline.status == "running":
+                    active = db.query(Task.id).filter(
+                        Task.pipeline_id == pipeline_id,
+                        Task.id != task_id,
+                        Task.status.in_(["pending", "running"]),
+                    ).first()
+                    if not active:
+                        pipeline.status = "failed"
+                        pipeline.current_step = finished_step
+                        pipeline.error_step = finished_step
+                        pipeline.error_msg = f"流程收尾失败（原任务状态已保留）: {e}"[:1000]
+                        db.commit()
+                # 保留活动下游、已完成/取消的流程和计算结果；异常仍可观测。
+                raise
     finally:
         db.close()
 

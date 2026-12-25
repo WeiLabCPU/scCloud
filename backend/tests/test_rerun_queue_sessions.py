@@ -11,6 +11,7 @@ from uuid import uuid4
 import pytest
 from sqlalchemy import create_engine, text
 from sqlalchemy.engine import make_url
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import sessionmaker
 
 from app.db import models
@@ -42,7 +43,7 @@ def rerun_sessions(request, sqlite_session, monkeypatch):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("role", ["admin", "super"])
 @pytest.mark.parametrize("downstream", [False, True])
-@pytest.mark.parametrize("outcome", ["completed", "failed", "cancelled", "completed_after_cancel", "sync_before_effect", "sync_after_effect"])
+@pytest.mark.parametrize("outcome", ["completed", "failed", "cancelled", "completed_after_cancel", "sync_before_effect", "sync_before_dispatch", "sync_after_effect", "sync_after_cancel"])
 async def test_queue_rerun_reads_terminal_state_and_releases_connection(
     rerun_sessions, monkeypatch, tmp_path, downstream, outcome, role,
 ):
@@ -93,6 +94,8 @@ async def test_queue_rerun_reads_terminal_state_and_releases_connection(
             return key, json.dumps(result).encode()
 
     async def run_steps(received_id, steps, db, pipeline):
+        if outcome == "sync_before_dispatch":
+            raise RuntimeError("test finalization before dispatch")
         scheduled.append((received_id, list(steps)))
         if outcome == "sync_after_effect":
             # The downstream launch is already durable before finalization fails.
@@ -111,7 +114,17 @@ async def test_queue_rerun_reads_terminal_state_and_releases_connection(
         sync_attempts += 1
         if outcome == "sync_before_effect":
             raise RuntimeError("test finalization before side effects")
+        if outcome == "sync_after_cancel":
+            with factory() as other:
+                pipeline = other.get(Pipeline, pipeline_id)
+                pipeline.status = "cancelled"
+                pipeline.current_step = None
+                other.commit()
         await sync_pipeline(db, task)
+        if outcome == "sync_after_cancel":
+            raise RuntimeError("test finalization after cancellation")
+        if outcome == "sync_before_dispatch" and not downstream:
+            raise RuntimeError("test finalization after completion")
         if outcome == "sync_after_effect" and not downstream:
             raise RuntimeError("test finalization after completion")
 
@@ -129,7 +142,12 @@ async def test_queue_rerun_reads_terminal_state_and_releases_connection(
     monkeypatch.setattr("asyncio.sleep", resource_wait)
     monkeypatch.setattr(executor, "_run_steps", run_steps)
 
-    if outcome.startswith("sync_"):
+    if outcome == "sync_after_cancel":
+        # MariaDB can report a snapshot write conflict before the injected error;
+        # either error must remain observable while the committed cancel survives.
+        with pytest.raises((RuntimeError, OperationalError)):
+            await router._run_task_background(task_id, "monocle", {"project_path": str(tmp_path), "params": {}})
+    elif outcome.startswith("sync_"):
         with pytest.raises(RuntimeError, match="test finalization"):
             await router._run_task_background(task_id, "monocle", {"project_path": str(tmp_path), "params": {}})
     else:
@@ -140,15 +158,25 @@ async def test_queue_rerun_reads_terminal_state_and_releases_connection(
         expected = "completed" if outcome.startswith("sync_") else (
             "cancelled" if outcome == "completed_after_cancel" else outcome)
         assert task.status == expected
-        pipeline_expected = "running" if outcome == "sync_before_effect" or (
-            outcome == "sync_after_effect" and downstream) else expected
+        if outcome == "sync_before_effect" or (outcome == "sync_before_dispatch" and downstream):
+            pipeline_expected = "failed"
+        elif outcome == "sync_after_effect" and downstream:
+            pipeline_expected = "running"
+        elif outcome == "sync_after_cancel":
+            pipeline_expected = "cancelled"
+        else:
+            pipeline_expected = expected
         assert pipeline.status == pipeline_expected
         if expected == "completed":
             assert task.progress == 100
-            assert pipeline.error_step is None and pipeline.error_msg is None
+            if pipeline_expected != "failed":
+                assert pipeline.error_step is None and pipeline.error_msg is None
         elif expected == "failed":
             assert pipeline.error_step == "monocle"
             assert "test model error" in pipeline.error_msg
+        if pipeline_expected == "failed" and outcome.startswith("sync_"):
+            assert pipeline.error_step == "monocle"
+            assert "test finalization" in pipeline.error_msg
         if pipeline_expected == "completed":
             assert pipeline.completed_at is not None
         if pipeline_expected == "running":
