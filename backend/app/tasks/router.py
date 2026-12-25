@@ -266,9 +266,10 @@ async def _run_task_background(task_id: str, step: str, payload: dict):
         db.refresh(task)
         await _sync_pipeline_after_rerun(db, task)
     except Exception as e:
-        # 确保失败时更新状态
+        # 使用新事务读取已由桥接层写入的终态，保留成功或主动取消。
+        db.rollback()
         task = db.query(Task).filter(Task.id == task_id).first()
-        if task and task.status != "failed":
+        if task and task.status not in ("completed", "failed", "cancelled"):
             task.status = "failed"
             task.error_msg = str(e)[:1000]
             db.commit()

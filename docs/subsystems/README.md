@@ -39,6 +39,7 @@
 - **真值源码**：
   - 编排与 WS：[`backend/app/tasks/router.py`](../../backend/app/tasks/router.py)、[`backend/app/pipeline/executor.py`](../../backend/app/pipeline/executor.py)、[`backend/app/ws/router.py`](../../backend/app/ws/router.py)
   - R 桥接、准入与进度同步：[`backend/app/utils/r_bridge.py`](../../backend/app/utils/r_bridge.py)、[`backend/app/utils/admission.py`](../../backend/app/utils/admission.py)、[`backend/app/utils/progress_syncer.py`](../../backend/app/utils/progress_syncer.py)
+- 重任务等待资源或队列结果前须释放数据库事务，并缓存任务 ID，避免旧快照遮蔽独立 Session 写入的终态；重跑收尾保留已接受的取消。真实队列路径回归及可选隔离 MariaDB 验证见 [`test_rerun_queue_sessions.py`](../../backend/tests/test_rerun_queue_sessions.py)。
 - **关键约束**：秒级只读重绘必须归入 `QUICK_STEPS`（走 `r_engine_quick_url`）；重任务队列长等待后更新 DB 须新建短寿命 Session（`_finalize_task(..., skip_if_cancelled=True)`），防止覆盖用户主动 `cancelled` 状态。
 
 ### 子系统 E：R 单细胞计算引擎与可中止 Worker

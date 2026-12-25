@@ -238,11 +238,16 @@ async def _run_via_queue(
     import time as _t
     from app.utils import admission
 
+    task_id = str(task.id)
+
     # ── 内存准入(admission control) ── 估算权重: 超单 worker 封顶 → 直接拒(再多并发也跑不动)
     # admin 跳过内存准入
     from app.db.models import User as _U
     _adm = db.query(_U).filter(_U.id == task.user_id).first()
-    _is_admin = _adm and _adm.role == "admin"
+    _is_admin = bool(_adm and _adm.role == "admin")
+    # 角色查询已开启事务。等待 R/资源前释放连接与 REPEATABLE READ 快照；
+    # 后续仅使用缓存的 ID，避免 ORM 属性读取重新开启事务。
+    db.rollback()
     weight = admission.estimate_weight_gb(endpoint, payload.get("project_path"))
     if not _is_admin and weight > settings.worker_mem_cap_gb:
         raise Exception(
@@ -255,14 +260,14 @@ async def _run_via_queue(
     try:
         if _is_admin:
             reserved = True
-            logger.info(f"[admission] task={task.id} admin bypass, skipping reservation")
+            logger.info(f"[admission] task={task_id} admin bypass, skipping reservation")
         else:
             _dl = _t.monotonic() + settings.admission_wait_grace_sec
             while not await admission.try_reserve(
-                    r, str(task.id), weight, settings, settings.r_engine_timeout):
+                    r, task_id, weight, settings, settings.r_engine_timeout):
                 if _t.monotonic() >= _dl:
                     raise Exception("服务器资源紧张, 请稍后重试")
-                if await r.exists(f"scc:cancel:{task.id}"):
+                if await r.exists(f"scc:cancel:{task_id}"):
                     raise Exception("任务已被取消")
                 try:
                     task.progress_message = "排队等待内存资源..."
@@ -272,28 +277,28 @@ async def _run_via_queue(
                 await asyncio.sleep(3)
             reserved = True
             _bud = await admission.dynamic_budget_gb(r, settings)
-            logger.info(f"[admission] task={task.id} {endpoint} 预约 {weight}GB / 动态预算 {_bud:.0f}GB")
+            logger.info(f"[admission] task={task_id} {endpoint} 预约 {weight}GB / 动态预算 {_bud:.0f}GB")
 
         job = {
             "step": endpoint,
             "project_path": payload.get("project_path"),
             "params": payload.get("params", {}),
-            "task_id": str(task.id),
+            "task_id": task_id,
         }
         # 清掉上一轮可能残留的取消标志/结果, 避免误判
-        await r.delete(f"scc:cancel:{task.id}", f"scc:result:{task.id}")
+        await r.delete(f"scc:cancel:{task_id}", f"scc:result:{task_id}")
         await r.lpush("scc:heavyqueue", json.dumps(job))
-        logger.info(f"[queue] task={task.id} step={endpoint} 已入队, 等 worker 执行...")
+        logger.info(f"[queue] task={task_id} step={endpoint} 已入队, 等 worker 执行...")
 
         # 阻塞等结果; brpop 自身 timeout 控总时长, socket_timeout=None 保证不被 5s 掐断。
-        popped = await r.brpop(f"scc:result:{task.id}", timeout=int(settings.r_engine_timeout))
+        popped = await r.brpop(f"scc:result:{task_id}", timeout=int(settings.r_engine_timeout))
         if not popped:
             raise Exception("worker 超时无响应(可能无空闲 worker 或子进程卡死)")
         raw = popped[1]
         result = json.loads(raw.decode() if isinstance(raw, (bytes, bytearray)) else raw)
     finally:
         if reserved:
-            await admission.release(r, str(task.id))
+            await admission.release(r, task_id)
         try:
             await r.aclose()
         except Exception:
@@ -305,7 +310,7 @@ async def _run_via_queue(
     if isinstance(result, dict):
         # 被中途 kill: worker 回写 {status: cancelled} → 置 cancelled(全新 session, 同收尾), 让上层不覆盖
         if result.get("status") == "cancelled":
-            _finalize_task(str(task.id), status="cancelled")
+            _finalize_task(task_id, status="cancelled")
             raise Exception("任务已被取消")
         # worker 级失败(run_job 崩溃/OOM, 无结果文件) → {status: error, error: ...}
         if result.get("status") == "error":
