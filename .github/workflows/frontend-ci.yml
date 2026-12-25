@@ -40,7 +40,7 @@ jobs:
       - name: Typecheck (next typegen + tsc)
         run: npx next typegen && npx tsc --noEmit
 
-      - name: Upload sample naming and group mapping tests
+      - name: Upload sample mapping and submission state tests
         run: npm run test:upload
 
       - name: Build production bundle
