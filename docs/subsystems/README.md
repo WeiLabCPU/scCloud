@@ -46,6 +46,7 @@
 - **真值源码**：
   - API 与队列执行器：[`r-engine/plumber.R`](../../r-engine/plumber.R)、[`r-engine/worker.R`](../../r-engine/worker.R)、[`r-engine/run_job.R`](../../r-engine/run_job.R)、[`r-engine/reap.c`](../../r-engine/reap.c)
   - 核心算法模块：[`r-engine/R/scenic.R`](../../r-engine/R/scenic.R)、[`r-engine/R/data_summary.R`](../../r-engine/R/data_summary.R)、[`r-engine/R/data_plot.R`](../../r-engine/R/data_plot.R)、[`r-engine/R/utils.R`](../../r-engine/R/utils.R)
+  - Monocle 2 在拟时序入口通过 `ensure_monocle_vgam_compat()` 兼容 VGAM 的多模型家族标识，拟合与预测中的家族判断归约为单个布尔值；真实模型和热图回归见 [`tests/r/test_monocle.R`](../../tests/r/test_monocle.R)。
   - 镜像构建定义：[`r-engine/Dockerfile`](../../r-engine/Dockerfile)（digest 底座分层构建）、[`r-engine/extra_packages.R`](../../r-engine/extra_packages.R)（增量 R 包声明与校验）、[`r-engine/Dockerfile.base`](../../r-engine/Dockerfile.base)（全量底座重建）、[`r-engine/install_packages.R`](../../r-engine/install_packages.R)
 - **关键约束**：`docker-compose.yml` 默认将 `plumber.R` 与 `R/` bind-mount 至运行中容器，而新 R 包依赖只存在于镜像中；新增 R 包须写入 `r-engine/extra_packages.R`，由 `r-engine-ci.yml` 在 PR 阶段构建实测并由 `docker-publish.yml` 在合入 `main` 后自动发布 `ghcr.io/weilabcpu/sccloud-r-engine`。
 
