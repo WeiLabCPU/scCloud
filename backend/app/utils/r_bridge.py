@@ -248,7 +248,8 @@ async def _run_via_queue(
     # 角色查询已开启事务。等待 R/资源前释放连接与 REPEATABLE READ 快照；
     # 后续仅使用缓存的 ID，避免 ORM 属性读取重新开启事务。
     db.rollback()
-    weight = admission.estimate_weight_gb(endpoint, payload.get("project_path"))
+    inputs = admission.input_paths_from_params(payload.get("params", {})) if endpoint == "qc" else None
+    weight = admission.estimate_weight_gb(endpoint, payload.get("project_path"), input_paths=inputs)
     if not _is_admin and weight > settings.worker_mem_cap_gb:
         raise Exception(
             f"数据过大：{endpoint} 预计需 ~{weight:.0f}GB, 超过单任务内存上限 "

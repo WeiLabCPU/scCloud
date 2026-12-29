@@ -8,7 +8,7 @@
     "start": "next start",
     "lint": "eslint",
     "typecheck": "next typegen && tsc --noEmit",
-    "test:upload": "node --test tests/upload-info.test.cjs"
+    "test:upload": "node --test tests/upload-info.test.cjs tests/upload-submission.test.cjs"
   },
   "dependencies": {
     "@deck.gl/core": "^9.3.0",

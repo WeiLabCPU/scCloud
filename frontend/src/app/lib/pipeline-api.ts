@@ -47,12 +47,14 @@ export interface Pipeline {
 
 export async function createPipeline(
   token: string,
-  data: PipelineParams
+  data: PipelineParams,
+  signal?: AbortSignal
 ): Promise<{ pipeline_id: string; status: string; message: string }> {
   return apiFetch("/api/pipeline", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(data),
+    signal,
   });
 }
 

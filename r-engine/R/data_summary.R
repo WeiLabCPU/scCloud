@@ -323,6 +323,35 @@ clusterCols <- c("#D51F26", "#272E6A", "#208A42", "#89288F", "#F47D2B", "#FEE500
                  "#FF0000", "#00A08A", "#F2AD00", "#F98400", "#5BBCD6")
 
 
+# Monocle 2 的备用 VGAM 模型可能同时标记 negbinomial 和 VGAMcategorical。
+# 仅将两个内部函数的模型家族条件收口为标量；保留拟合和预测算法本身。
+ensure_monocle_vgam_compat <- function() {
+  scalar_family_conditions <- function(expr) {
+    if (identical(expr[[1]], as.name("if"))) {
+      condition <- expr[[2]]
+      if (is.call(condition) &&
+          as.character(condition[[1]]) %in% c("%in%", "==") &&
+          (identical(condition[[2]], quote(x@family@vfamily)) ||
+           identical(condition[[2]], quote(expressionFamily@vfamily)))) {
+        expr[[2]] <- call("any", condition)
+      }
+    }
+    for (i in seq_along(expr)[-1L]) {
+      if (is.call(expr[[i]])) expr[[i]] <- scalar_family_conditions(expr[[i]])
+    }
+    expr
+  }
+  for (name in c("responseMatrix", "fit_model_helper")) {
+    original <- getFromNamespace(name, "monocle")
+    fixed <- original
+    body(fixed) <- scalar_family_conditions(body(original))
+    if (!identical(body(original), body(fixed))) {
+      assignInNamespace(name, fixed, ns = "monocle")
+    }
+  }
+  invisible(NULL)
+}
+
 #' Monocle 2 拟时序分析
 #'
 #' @param pro Seurat 对象（需含 RNA counts + CellType）
@@ -340,6 +369,7 @@ RunMonocle <- function(pro, group_beam = "CellType", group_traj = "CellType",
                        mean_expr = 0.3, qvalue1 = 1e-5, reverse = FALSE,
                        progress_callback = NULL) {
   suppressMessages(library(monocle))
+  ensure_monocle_vgam_compat()
   send_msg <- function(pct, msg) {
     if (!is.null(progress_callback)) progress_callback(pct, msg)
     else message(sprintf("[%d%%] %s", pct, msg))

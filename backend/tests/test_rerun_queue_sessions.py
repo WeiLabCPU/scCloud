@@ -131,7 +131,7 @@ async def test_queue_rerun_reads_terminal_state_and_releases_connection(
     monkeypatch.setattr(router, "_sync_pipeline_after_rerun", sync_with_transient_error)
     monkeypatch.setattr(models, "SessionLocal", tracked_session)
     monkeypatch.setattr("redis.asyncio.from_url", lambda *args, **kwargs: Queue())
-    monkeypatch.setattr(admission, "estimate_weight_gb", lambda *args: 1)
+    monkeypatch.setattr(admission, "estimate_weight_gb", lambda *args, **kwargs: 1)
     monkeypatch.setattr(admission, "release", AsyncMock())
     monkeypatch.setattr(admission, "try_reserve", AsyncMock(side_effect=[False, True]))
     monkeypatch.setattr(admission, "dynamic_budget_gb", AsyncMock(return_value=128))

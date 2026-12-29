@@ -13,6 +13,7 @@
   - 流水线与内置数据集 API：[`frontend/src/app/lib/pipeline-api.ts`](../../frontend/src/app/lib/pipeline-api.ts)、[`frontend/src/app/lib/datasets-api.ts`](../../frontend/src/app/lib/datasets-api.ts)
   - 同源路由代理配置：[`frontend/next.config.ts`](../../frontend/next.config.ts)
   - 主分析与结果视图：[`frontend/src/app/dashboard/analysis/page.tsx`](../../frontend/src/app/dashboard/analysis/page.tsx)、[`frontend/src/app/components/ResultViewer.tsx`](../../frontend/src/app/components/ResultViewer.tsx)、[`frontend/src/app/components/AnnotateResult.tsx`](../../frontend/src/app/components/AnnotateResult.tsx)、[`frontend/src/app/components/charts/DeckScatterPlot.tsx`](../../frontend/src/app/components/charts/DeckScatterPlot.tsx)
+  - 上传表单的提交状态由 [`upload-submission.ts`](../../frontend/src/app/lib/upload-submission.ts) 管理：换文件或项目时清除旧错误并使旧请求失效。纯状态测试与样本分组测试通过 `npm run test:upload` 纳入前端 CI，浏览器回归保留为手工验证。
 - **关键约束**：禁止绕开 `api.ts` 在组件层直接读写 `access_token` 等鉴权键；禁止依赖外网字体 CDN，须使用本地 `@fontsource/*`。
 
 ### 子系统 B：后端鉴权、配置与多租户磁盘隔离
@@ -40,6 +41,7 @@
   - 编排与 WS：[`backend/app/tasks/router.py`](../../backend/app/tasks/router.py)、[`backend/app/pipeline/executor.py`](../../backend/app/pipeline/executor.py)、[`backend/app/ws/router.py`](../../backend/app/ws/router.py)
   - R 桥接、准入与进度同步：[`backend/app/utils/r_bridge.py`](../../backend/app/utils/r_bridge.py)、[`backend/app/utils/admission.py`](../../backend/app/utils/admission.py)、[`backend/app/utils/progress_syncer.py`](../../backend/app/utils/progress_syncer.py)
 - 重任务等待资源或队列结果前须释放数据库事务，并缓存任务 ID，避免旧快照遮蔽独立 Session 写入的终态；重跑收尾保留已接受的取消，流程同步仅执行一次，防止同步异常后重复派发已启动的下游任务；同步失败且没有活动任务时将流程置为失败，保留已运行的下游和已接受的取消状态。真实队列路径回归及可选隔离 MariaDB 验证见 [`test_rerun_queue_sessions.py`](../../backend/tests/test_rerun_queue_sessions.py)。
+- 全流程预检和 QC 入队按本次选择的输入文件估算，忽略历史结果及未选择的上传文件。解析计数按文件大小和修改时间校验版本，换文件即重新判定；未更换输入的后续步骤继续使用已完成 QC 的统计。
 - **关键约束**：秒级只读重绘必须归入 `QUICK_STEPS`（走 `r_engine_quick_url`）；重任务队列长等待后更新 DB 须新建短寿命 Session（`_finalize_task(..., skip_if_cancelled=True)`），防止覆盖用户主动 `cancelled` 状态。
 
 ### 子系统 E：R 单细胞计算引擎与可中止 Worker
@@ -47,6 +49,7 @@
 - **真值源码**：
   - API 与队列执行器：[`r-engine/plumber.R`](../../r-engine/plumber.R)、[`r-engine/worker.R`](../../r-engine/worker.R)、[`r-engine/run_job.R`](../../r-engine/run_job.R)、[`r-engine/reap.c`](../../r-engine/reap.c)
   - 核心算法模块：[`r-engine/R/scenic.R`](../../r-engine/R/scenic.R)、[`r-engine/R/data_summary.R`](../../r-engine/R/data_summary.R)、[`r-engine/R/data_plot.R`](../../r-engine/R/data_plot.R)、[`r-engine/R/utils.R`](../../r-engine/R/utils.R)
+  - Monocle 2 在拟时序入口通过 `ensure_monocle_vgam_compat()` 兼容 VGAM 的多模型家族标识，拟合与预测中的家族判断归约为单个布尔值；真实模型和热图回归见 [`tests/r/test_monocle.R`](../../tests/r/test_monocle.R)。
   - 镜像构建定义：[`r-engine/Dockerfile`](../../r-engine/Dockerfile)（digest 底座分层构建）、[`r-engine/extra_packages.R`](../../r-engine/extra_packages.R)（增量 R 包声明与校验）、[`r-engine/Dockerfile.base`](../../r-engine/Dockerfile.base)（全量底座重建）、[`r-engine/install_packages.R`](../../r-engine/install_packages.R)
 - **关键约束**：`docker-compose.yml` 默认将 `plumber.R` 与 `R/` bind-mount 至运行中容器，而新 R 包依赖只存在于镜像中；新增 R 包须写入 `r-engine/extra_packages.R`，由 `r-engine-ci.yml` 在 PR 阶段构建实测并由 `docker-publish.yml` 在合入 `main` 后自动发布 `ghcr.io/weilabcpu/sccloud-r-engine`。
 
