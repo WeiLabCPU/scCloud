@@ -323,6 +323,35 @@ clusterCols <- c("#D51F26", "#272E6A", "#208A42", "#89288F", "#F47D2B", "#FEE500
                  "#FF0000", "#00A08A", "#F2AD00", "#F98400", "#5BBCD6")
 
 
+# Monocle 2 的备用 VGAM 模型可能同时标记 negbinomial 和 VGAMcategorical。
+# 仅将两个内部函数的模型家族条件收口为标量；保留拟合和预测算法本身。
+ensure_monocle_vgam_compat <- function() {
+  scalar_family_conditions <- function(expr) {
+    if (identical(expr[[1]], as.name("if"))) {
+      condition <- expr[[2]]
+      if (is.call(condition) &&
+          as.character(condition[[1]]) %in% c("%in%", "==") &&
+          (identical(condition[[2]], quote(x@family@vfamily)) ||
+           identical(condition[[2]], quote(expressionFamily@vfamily)))) {
+        expr[[2]] <- call("any", condition)
+      }
+    }
+    for (i in seq_along(expr)[-1L]) {
+      if (is.call(expr[[i]])) expr[[i]] <- scalar_family_conditions(expr[[i]])
+    }
+    expr
+  }
+  for (name in c("responseMatrix", "fit_model_helper")) {
+    original <- getFromNamespace(name, "monocle")
+    fixed <- original
+    body(fixed) <- scalar_family_conditions(body(original))
+    if (!identical(body(original), body(fixed))) {
+      assignInNamespace(name, fixed, ns = "monocle")
+    }
+  }
+  invisible(NULL)
+}
+
 #' Monocle 2 拟时序分析
 #'
 #' @param pro Seurat 对象（需含 RNA counts + CellType）
@@ -340,6 +369,7 @@ RunMonocle <- function(pro, group_beam = "CellType", group_traj = "CellType",
                        mean_expr = 0.3, qvalue1 = 1e-5, reverse = FALSE,
                        progress_callback = NULL) {
   suppressMessages(library(monocle))
+  ensure_monocle_vgam_compat()
   send_msg <- function(pct, msg) {
     if (!is.null(progress_callback)) progress_callback(pct, msg)
     else message(sprintf("[%d%%] %s", pct, msg))
@@ -1034,6 +1064,44 @@ select_soft_power_threshold <- function(power_table, sft_threshold = 0.8) {
   return(selected)
 }
 
+# Count assigned modules, not unused factor levels or unassigned genes.
+wgcna_modules <- function(modules) {
+  names_by_gene <- as.character(modules$module)
+  mods <- unique(names_by_gene[!is.na(names_by_gene) & nzchar(names_by_gene) & names_by_gene != "grey"])
+  if (!length(mods)) stop("未识别到有效共表达模块，请检查数据或调整分析参数")
+  mods
+}
+
+score_wgcna_modules <- function(obj, modules, mods, n_genes, method) {
+  if (length(mods) > 1L) {
+    return(hdWGCNA::ModuleExprScore(obj, n_genes = n_genes, method = method))
+  }
+
+  # hdWGCNA 0.3.3 drops a one-column score frame twice. Keep its kME
+  # ranking (including ties), scoring engines and SetModuleScores contract.
+  members <- modules[modules$module %in% mods, , drop = FALSE]
+  kme <- paste0("kME_", mods)
+  genes <- dplyr::slice_max(members, order_by = .data[[kme]], n = n_genes,
+                            with_ties = TRUE, na_rm = TRUE)$gene_name
+  if (!length(genes)) stop("模块没有可用于评分的基因")
+  features <- setNames(list(as.character(genes)), mods)
+  # Avoid overwriting an existing Feature1 or <module>_UCell in input metadata.
+  score_name <- "scCloudWGCNAScore"
+  while (any(endsWith(colnames(obj[[]]), score_name)) ||
+         paste0(score_name, "1") %in% colnames(obj[[]])) {
+    score_name <- paste0(score_name, "X")
+  }
+  scored <- switch(method,
+    Seurat = Seurat::AddModuleScore(obj, features = features, name = score_name),
+    UCell = UCell::AddModuleScore_UCell(obj, features = features, name = score_name),
+    stop("不支持的模块评分方法"))
+  added <- setdiff(colnames(scored[[]]), colnames(obj[[]]))
+  if (length(added) != 1L) stop("未生成唯一的模块评分列，请检查已有评分列名")
+  scores <- scored[[]][, added, drop = FALSE]
+  colnames(scores) <- mods
+  hdWGCNA::SetModuleScores(obj, scores)
+}
+
 # Keep the panel size stable as rows are added. Limit raster size for large networks.
 wgcna_plot_grid <- function(n) {
   stopifnot(n >= 1L)
@@ -1167,7 +1235,7 @@ RunWGCNA <- function(seurat_obj, outdir, minFraction = 0.05, interestType,
       width = 900, height = 600, res = 100)
   PlotDendrogram(seurat_obj, main = paste0(interestType, " Dendrogram"))
   dev.off()
-  Result$modules <- seurat_obj@misc[[interestType]]$wgcna_modules
+  wgcna_modules(GetModules(seurat_obj))  # Fail before eigengenes if all genes are grey.
 
   send_msg(65, "计算模块特征基因...")
   seurat_obj <- ScaleData(seurat_obj, features = VariableFeatures(seurat_obj))
@@ -1175,37 +1243,36 @@ RunWGCNA <- function(seurat_obj, outdir, minFraction = 0.05, interestType,
   samples <- seurat_obj@meta.data$Sample
   if (anyNA(samples) || any(!nzchar(trimws(samples)))) stop("Sample 列包含缺失或空白样本名")
   use_harmony <- length(unique(samples)) > 1L
+  Result$harmonized <- use_harmony
   me_features <- if (use_harmony) "hMEs" else "MEs"
   seurat_obj <- ModuleEigengenes(seurat_obj, group.by.vars = if (use_harmony) "Sample" else NULL)
-  MEs <- GetMEs(seurat_obj, harmonized = FALSE)
-  Result$MEs <- MEs
-  if (use_harmony) Result$hMEs <- GetMEs(seurat_obj, harmonized = TRUE)
-  active_MEs <- if (use_harmony) Result$hMEs else MEs
 
   send_msg(75, "计算模块连通性...")
   seurat_obj <- ModuleConnectivity(seurat_obj, group.by = "CellType",
                                      group_name = interestType, harmonized = use_harmony)
   seurat_obj <- ResetModuleNames(seurat_obj, new_name = paste0(interestType, "-M"))
+  # Read eigengenes after renaming so score, CSV and RDS columns agree.
   modules <- GetModules(seurat_obj)
+  mods <- wgcna_modules(modules)
+  Result$n_modules <- length(mods)
+  Result$modules <- modules
+  MEs <- GetMEs(seurat_obj, harmonized = FALSE)
+  Result$MEs <- MEs
+  if (use_harmony) Result$hMEs <- GetMEs(seurat_obj, harmonized = TRUE)
+  active_MEs <- if (use_harmony) Result$hMEs else MEs
+
   Result$module_assignment <- modules
   hub_df <- GetHubGenes(seurat_obj, n_hubs = n_hubs)
   Result$hub_genes <- hub_df
 
   send_msg(85, "模块评分...")
-  seurat_obj <- ModuleExprScore(seurat_obj, n_genes = n_genes_score,
-                                   method = ModuleScore)
+  seurat_obj <- score_wgcna_modules(seurat_obj, modules, mods, n_genes_score, ModuleScore)
   Result$seurat_obj_scored <- seurat_obj
 
   send_msg(90, "生成可视化...")
-  # DotPlot uses the original columns saved before ResetModuleNames. Feature
-  # plots and kME rankings use the renamed modules in the current object.
-  dot_features <- setdiff(colnames(active_MEs), "grey")
+  # Use the renamed eigengenes selected above for both plots and saved outputs.
   seurat_obj@meta.data <- cbind(seurat_obj@meta.data, active_MEs)
-  plot_mods <- unique(as.character(modules$module))
-  plot_mods <- plot_mods[!is.na(plot_mods) & nzchar(plot_mods) & plot_mods != "grey"]
-  if (length(plot_mods) > 0L) {
-    save_wgcna_module_plots(seurat_obj, outdir, interestType, plot_mods, me_features, dot_features)
-  }
+  save_wgcna_module_plots(seurat_obj, outdir, interestType, mods, me_features, mods)
 
   send_msg(95, "保存结果...")
   if (use_harmony) {

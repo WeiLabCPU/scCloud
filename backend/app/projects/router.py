@@ -454,7 +454,7 @@ async def get_gene_expression(
 
 # ===== 项目文件列表 =====
 
-DATA_EXTENSIONS = {".rds", ".h5ad", ".h5seurat", ".rdata", ".h5"}
+DATA_EXTENSIONS = {".rds", ".h5ad", ".h5seurat", ".rdata", ".h5", ".loom"}
 
 
 
@@ -498,7 +498,7 @@ async def list_project_files(
             continue
         fpath = os.path.join(uploaded_dir, fname)
         if os.path.isfile(fpath):
-            size_mb = round(os.path.getsize(fpath) / 1024 / 1024, 2)
+            size_mb = os.path.getsize(fpath) / 1024 / 1024
             # 去掉 UUID 前缀，显示原始文件名
             display_name = fname[9:] if len(fname) > 9 and fname[8] == "_" else fname
             files.append(ProjectFile(filename=display_name, path=fpath, size_mb=size_mb))

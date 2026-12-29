@@ -43,6 +43,10 @@
 
 默认拉取与 CI 自动发布均使用组织命名空间 `ghcr.io/weilabcpu/...`（`sccloud-frontend`、`sccloud-backend`、`sccloud-r-engine` 均已设为 Public 并关联 `WeiLabCPU/scCloud`，支持匿名拉取）。`start.sh` 与 `scripts/setup-wizard.sh` 会将旧 `.env` 中的 `ghcr.io/zyzhou-saffron/*` 或 `ghcr.io/cangiolo/*` 自动迁移至 `ghcr.io/weilabcpu/*`。
 
+国内节点直连 GHCR 较慢时，可在 `.env` 中配置 `GHCR_MIRROR`（支持逗号分隔主备多个镜像站，如 `GHCR_MIRROR=ghcr.nju.edu.cn,ghcr.1ms.run,ghcr.chenby.cn,ghcr.dockerproxy.net`）或传参 `sh ./start.sh --mirror <hosts>`（拉取后自动 `docker tag` 回 `ghcr.io/weilabcpu/*`，无需重启 `dockerd`，前序镜像站异常时按序切换并在全失败后自动回退直连）。
+
+日常线上升级请运行 `sh ./start.sh --upgrade`（或 `sh ./scripts/sccloud-ops.sh upgrade`）：脚本会依次检查当前无 `pending/running` 任务、将数据库热备到 `./data/backups/`、快进同步 `main` 代码、忽略旧离线 R 包并拉取最新镜像、记录升级前镜像快照、重启并校验 `r-engine-worker` 的 `BRPOP scc:heavyqueue` 就绪状态。后端容器启动阶段统一在 `backend/app/main.py` 单次执行 Alembic 迁移，失败直接中止启动（不再静默吞错）。
+
 包建议 Public。可选 ACR：Variables/Secrets 配 `ALIYUN_ACR_*`，CI 用 `buildx imagetools` mirror（backend 多架构，frontend 仅 amd64）。
 
 推 R 镜像时加 OCI label，才会出现在仓库 Packages 页：
@@ -61,6 +65,12 @@ LABEL org.opencontainers.image.source="https://github.com/WeiLabCPU/scCloud"
 4. `release` 事件触发 docker-publish，FE/BE 推 semver tag  
 
 不要在 main 上手改 `version.txt` 与 release-please 抢跑。未合 Release PR 就不算发过版。
+
+## WGCNA 结果验收
+
+使用 [WGCNA 流程测试](../tests/r/test_wgcna.R) 覆盖样本数和模块数的四种组合，并运行 [评分测试](../tests/r/test_wgcna_scores.R) 核对 Seurat 和 UCell 结果。有效模块按实际分配的模块名去重，排除缺失值、空名和 `grey`。只有一个模块时仍按所选方法评分并导出，仅跳过模块间相关性热图。没有有效模块时，该细胞类型分析失败。单样本时，跳过 Harmony 批次校正，使用并导出 MEs，不生成 hMEs 文件。
+
+批量任务至少有一种细胞类型成功时保留可用结果。部分成功时，结果 JSON 的 `status` 为 `partial`，`failures` 按细胞类型给出原因，前端在结果页显示提示。任务执行状态仍为已完成，便于查看和下载结果。全部失败时，R 接口报错，任务标记为失败。
 
 ## R 引擎镜像
 

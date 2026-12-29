@@ -40,6 +40,7 @@ user_projects/
 r-engine/r-library/
 data/cellmakers-raw/
 data/projects/
+data/backups/
 
 # IDE
 .vscode/

@@ -2490,6 +2490,7 @@ function MarkerExprResult({ data, taskId, task }: { data: Record<string, unknown
 
 /** WGCNA 结果组件 */
 function WGCNAResult({ data, taskId }: { data: Record<string, unknown> | null; taskId?: string }) {
+  const [activeTab, setActiveTab] = React.useState<"plots" | "data">("plots");
   if (!data) {
     return (
       <div className="text-center py-8" style={{ color: "var(--clr-text-faint)" }}>
@@ -2500,7 +2501,14 @@ function WGCNAResult({ data, taskId }: { data: Record<string, unknown> | null; t
 
   const rawPlotPaths = data.plot_paths as Record<string, unknown> | undefined;
   const rawDataPaths = data.data_paths as Record<string, unknown> | undefined;
-  const stats = data.stats as { cell_type?: string; soft_power?: number; n_modules?: number; n_hub_genes?: number } | undefined;
+  type WGCNAStats = {
+    cell_type?: string;
+    soft_power: number;
+    n_modules: number;
+    n_hub_genes: number;
+    harmonized?: boolean | boolean[];
+  };
+  const stats = data.stats as WGCNAStats | Record<string, WGCNAStats> | undefined;
 
   const plotPaths: Record<string, string> | undefined = rawPlotPaths
     ? Object.fromEntries(
@@ -2529,6 +2537,8 @@ function WGCNAResult({ data, taskId }: { data: Record<string, unknown> | null; t
       'SoftPower': '软阈值选择',
       'Dendrogram': '模块树状图',
       'modules_kME': '模块 kME 排名',
+      'modules_MEs': '模块特征图',
+      'modules_MEs_DotPlot': '模块表达点图',
       'modules_hMEs': '模块特征图',
       'modules_hMEs_DotPlot': '模块表达点图',
       'modules_cor': '模块相关性热图',
@@ -2537,9 +2547,9 @@ function WGCNAResult({ data, taskId }: { data: Record<string, unknown> | null; t
     // 或旧格式: CellType_PlotType.ext
     const nameOnly = filename.replace(/\.[^.]+$/, '');
     for (const [key, label] of Object.entries(labels)) {
-      if (nameOnly.includes(key)) {
+      if (nameOnly.endsWith("_" + key)) {
         // 提取 key 之前的部分作为细胞类型（跳过 proj_wgcna_ 时间戳前缀）
-        const beforeKey = nameOnly.split(key)[0].replace(/_$/, '');
+        const beforeKey = nameOnly.slice(0, -key.length - 1);
         // 去掉 proj_wgcna_YYYYMMDDHHMMSS_ 前缀，保留细胞类型
         const ct = beforeKey.replace(/^.*?_wgcna_\d{14}_/, '');
         return ct ? ct + ' — ' + label : label;
@@ -2553,16 +2563,22 @@ function WGCNAResult({ data, taskId }: { data: Record<string, unknown> | null; t
   const plotEntries = plotPaths ? Object.entries(plotPaths) : [];
   const dataEntries = dataPaths ? Object.entries(dataPaths) : [];
 
-  const [activeTab, setActiveTab] = React.useState<'plots' | 'data'>('plots');
+  const failures = Object.entries(data.failures ?? {});
 
-  // 解析多细胞类型 stats
-  const isMultiCell = stats && typeof Object.values(stats)[0] === 'object';
-  const statEntries: { ct: string; soft_power: number; n_modules: number; n_hub_genes: number }[] = isMultiCell
-    ? Object.entries(stats).map(([ct, s]) => ({ ct, ...(s as any) }))
-    : [{ ct: (stats as any)?.cell_type || '—', soft_power: (stats as any)?.soft_power ?? 0, n_modules: (stats as any)?.n_modules ?? 0, n_hub_genes: (stats as any)?.n_hub_genes ?? 0 }];
+  // 兼容旧任务的扁平统计和当前按细胞类型分组的统计。
+  const statEntries: (WGCNAStats & { ct: string })[] = !stats ? []
+    : typeof stats.n_modules === "number"
+      ? [{ ...(stats as WGCNAStats), ct: String(stats.cell_type || "—") }]
+      : Object.entries(stats as Record<string, WGCNAStats>).map(([ct, values]) => ({ ...values, ct }));
 
   return (
     <div className="space-y-4">
+      {failures.length > 0 && (
+        <div role="status" className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900">
+          <strong>WGCNA 部分完成，以下细胞类型分析失败</strong>
+          {failures.map(([ct, message]) => <p key={ct}>{ct} · {String(message)}</p>)}
+        </div>
+      )}
       {/* 统计摘要卡片 — 每个细胞类型一组 */}
       {statEntries.map((s) => (
         <div key={s.ct}>
@@ -2579,6 +2595,16 @@ function WGCNAResult({ data, taskId }: { data: Record<string, unknown> | null; t
               </div>
             ))}
           </div>
+          {(Array.isArray(s.harmonized) ? s.harmonized[0] : s.harmonized) === false && (
+            <p className="mt-2 text-sm" style={{ color: 'var(--clr-text-muted)' }}>
+              样本数不足 2 个，已使用未经 Harmony 校正的模块特征值（MEs）。
+            </p>
+          )}
+          {Number(s.n_modules) === 1 && (
+            <p className="mt-2 rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900">
+              {s.ct} 仅识别出 1 个有效模块，已完成评分。模块间相关性分析至少需要 2 个模块，因此未生成相关性热图。
+            </p>
+          )}
         </div>
       ))}
       {statEntries.length > 1 && <div className="border-t" style={{ borderColor: 'var(--clr-border)' }} />}

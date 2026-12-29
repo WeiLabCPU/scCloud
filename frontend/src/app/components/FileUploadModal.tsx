@@ -7,21 +7,8 @@
 import React, { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { IconUpload } from "./Icons";
-import { authedFetch } from "../lib/api";
-
-interface FileInfo {
-  filename: string;
-  n_cells?: number;
-  n_genes?: number;
-  n_rows: number;
-  n_cols: number;
-  genes: string[];
-  gene_ids: string[];
-  file_size_mb: number;
-  metadata_columns: string[];
-  samples?: { name: string; cell_count: number }[];
-  ensembl_version?: string;
-}
+import { authedFetch, inspectFileByPath, type InspectResult } from "../lib/api";
+import { formatUploadSize } from "../lib/upload-info";
 
 interface FileUploadModalProps {
   isOpen: boolean;
@@ -44,8 +31,8 @@ export default function FileUploadModal({
   const [statusText, setStatusText] = useState<string>("");
   const [inspecting, setInspecting] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [fileInfo, setFileInfo] = useState<FileInfo | null>(null);
-  const [uploadedFile, setUploadedFile] = useState<{ name: string; path: string } | null>(null);
+  const [fileInfo, setFileInfo] = useState<InspectResult | null>(null);
+  const [uploadedFile, setUploadedFile] = useState<{ name: string; path: string; file_size_mb: number } | null>(null);
   const [dragging, setDragging] = useState(false);
   const [confirmingClose, setConfirmingClose] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -114,8 +101,29 @@ export default function FileUploadModal({
     return () => window.removeEventListener("keydown", handleKeyDown);
   }, [isOpen, uploadProgress, inspecting, onClose]);
 
+  const inspectUpload = async (path: string, controller = new AbortController()) => {
+    abortRef.current = controller;
+    setInspecting(true);
+    setError(null);
+    setFileInfo(null);
+    try {
+      const info = await inspectFileByPath(path, controller.signal);
+      if (!controller.signal.aborted) setFileInfo(info);
+    } catch (e) {
+      if (!controller.signal.aborted) {
+        const reason = e instanceof Error && e.message.length < 180 ? e.message : "请检查格式或稍后重试";
+        setError(`文件解析失败，${reason}。可以直接重新解析，无需重复上传。`);
+      }
+    } finally {
+      if (abortRef.current === controller) {
+        abortRef.current = null;
+        setInspecting(false);
+      }
+    }
+  };
+
   const handleFileUpload = async (file: File) => {
-    const CHUNK = 5 * 1024 * 1024; // 5MB per chunk
+    if (!file.size) { setError("不能上传空文件"); return; }
     if (abortRef.current) {
       abortRef.current.abort();
     }
@@ -139,7 +147,8 @@ export default function FileUploadModal({
         signal: controller.signal,
       });
       if (!initRes.ok) { const errData = await initRes.json().catch(() => ({})); throw new Error(errData.detail || "初始化上传失败"); }
-      const { upload_id } = (await initRes.json()) as { upload_id: string };
+      const { upload_id, chunk_size: CHUNK } = await initRes.json();
+      if (!Number.isSafeInteger(CHUNK) || CHUNK <= 0) throw new Error("无效的上传分片大小");
 
       // 2. 分片上传
       const totalChunks = Math.max(1, Math.ceil(file.size / CHUNK));
@@ -183,67 +192,35 @@ export default function FileUploadModal({
         const errData = await completeRes.json().catch(() => ({}));
         throw new Error(errData.detail || "合并文件失败");
       }
-      const { path: filePath } = (await completeRes.json()) as { path: string };
-
-      setUploadProgress(90);
-      setUploadedFile({ name: file.name, path: filePath });
-
-      // 4. 解析文件信息（不阻塞上传，失败时用户仍可使用文件）
-      setInspecting(true);
-      setStatusText("正在解析文件元数据...");
-      try {
-        const inspectForm = new FormData();
-        inspectForm.append("file_path", filePath);
-        const inspectRes = await authedFetch("/api/upload/inspect-path", {
-          method: "POST",
-          body: inspectForm,
-          signal: controller.signal,
-        });
-        if (inspectRes.ok && !controller.signal.aborted) {
-          const info = (await inspectRes.json()) as FileInfo;
-          setFileInfo(info);
-        }
-      } catch (inspectErr) {
-        if (inspectErr instanceof DOMException && inspectErr.name === "AbortError") {
-          throw inspectErr;
-        }
-        // inspect 失败不影响上传结果
-      }
-
-      if (!controller.signal.aborted) {
-        setUploadProgress(100);
-        setStatusText("完成");
-        setTimeout(() => setUploadProgress(null), 500);
-      }
+      const { path, size_mb } = await completeRes.json();
+      if (controller.signal.aborted) return;
+      const file_size_mb = size_mb > 0 ? size_mb : file.size / 1024 ** 2;
+      setUploadedFile({ name: file.name, path, file_size_mb });
+      setUploadProgress(null);
+      setStatusText("");
+      await inspectUpload(path, controller);
     } catch (e) {
-      if ((e instanceof DOMException && e.name === "AbortError") || controller.signal.aborted) {
-        setUploadProgress(null);
-        setStatusText("");
-      } else {
+      if (!controller.signal.aborted) {
         setError(e instanceof Error ? e.message : "上传失败");
         setUploadProgress(null);
         setStatusText("");
       }
     } finally {
-      if (abortRef.current === controller) {
-        abortRef.current = null;
-      }
-      setInspecting(false);
+      if (abortRef.current === controller) abortRef.current = null;
     }
   };
 
   const handleConfirm = () => {
-    if (uploadedFile) {
+    if (uploadedFile && fileInfo && !inspecting) {
       const payload = {
         ...uploadedFile,
-        metadata_columns: fileInfo?.metadata_columns,
-        n_cells: fileInfo?.n_cells,
-        n_genes: fileInfo?.n_genes,
-        n_rows: fileInfo?.n_rows,
-        n_cols: fileInfo?.n_cols,
-        file_size_mb: fileInfo?.file_size_mb,
-        samples: fileInfo?.samples,
-        ensembl_version: fileInfo?.ensembl_version,
+        metadata_columns: fileInfo.metadata_columns,
+        n_cells: fileInfo.n_cells,
+        n_genes: fileInfo.n_genes,
+        n_rows: fileInfo.n_rows,
+        n_cols: fileInfo.n_cols,
+        samples: fileInfo.samples,
+        ensembl_version: fileInfo.ensembl_version,
       };
       resetAllState();
       onFileUploaded(payload);
@@ -495,7 +472,7 @@ export default function FileUploadModal({
                   </span>
                 </div>
                 <div className="text-sm" style={{ color: "var(--clr-text-muted)" }}>
-                  {fileInfo ? `${fileInfo.filename} (${fileInfo.file_size_mb} MB)` : uploadedFile.name}
+                  {uploadedFile.name}（{formatUploadSize(uploadedFile.file_size_mb)}）
                 </div>
               </div>
 
@@ -670,9 +647,18 @@ export default function FileUploadModal({
                 >
                   重新上传
                 </button>
+                {!fileInfo && !inspecting && (
+                  <button type="button" onClick={() => inspectUpload(uploadedFile.path)}
+                    className="flex-1 px-4 py-2.5 rounded-lg text-sm font-semibold text-white"
+                    style={{ background: "var(--clr-amber)" }}>
+                    重新解析
+                  </button>
+                )}
                 <button
+                  type="button"
+                  disabled={!fileInfo || inspecting}
                   onClick={handleConfirm}
-                  className="flex-1 px-4 py-2.5 rounded-lg text-sm font-semibold text-white transition-all"
+                  className="flex-1 px-4 py-2.5 rounded-lg text-sm font-semibold text-white transition-all disabled:opacity-50 disabled:cursor-not-allowed"
                   style={{ background: "var(--clr-amber)" }}
                 >
                   确认使用此文件

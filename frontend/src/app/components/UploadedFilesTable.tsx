@@ -5,15 +5,16 @@
  */
 "use client";
 
+import { formatUploadSize } from "../lib/upload-info";
 import React, { useState } from "react";
 
 export interface SampleRow {
   fileName: string;
   filePath: string;
   sampleName: string;
-  cellCount: number;
-  geneCount: number;
-  fileSizeMb: number;
+  cellCount?: number;
+  geneCount?: number;
+  fileSizeMb?: number;
   ensemblVersion: string;
 }
 
@@ -82,13 +83,13 @@ export default function UploadedFilesTable({
                   {s.sampleName}
                 </td>
                 <td className="px-3 py-2 text-xs text-right" style={{ color: "var(--clr-text)", fontFamily: "var(--font-mono)" }}>
-                  {s.cellCount.toLocaleString()}
+                  {s.cellCount?.toLocaleString() ?? "未解析"}
                 </td>
                 <td className="px-3 py-2 text-xs text-right" style={{ color: "var(--clr-text)", fontFamily: "var(--font-mono)" }}>
-                  {s.geneCount.toLocaleString()}
+                  {s.geneCount?.toLocaleString() ?? "未解析"}
                 </td>
                 <td className="px-3 py-2 text-xs text-right" style={{ color: "var(--clr-text-muted)", fontFamily: "var(--font-mono)" }}>
-                  {s.fileSizeMb} MB
+                  {formatUploadSize(s.fileSizeMb)}
                 </td>
                 <td className="px-3 py-2 text-xs" style={{ color: s.ensemblVersion !== "unknown" ? "var(--clr-amber-dark)" : "var(--clr-text-faint)" }}>
                   {s.ensemblVersion === "unknown" ? "—" : s.ensemblVersion}
@@ -173,7 +174,8 @@ export default function UploadedFilesTable({
           共 {samples.length} 个样本，{new Set(samples.map(s => s.filePath)).size} 个文件
         </span>
         <span>
-          {samples.reduce((sum, s) => sum + s.cellCount, 0).toLocaleString()} 细胞
+          {samples.some(s => s.cellCount == null) ? "细胞数待解析" :
+            `${samples.reduce((sum, s) => sum + (s.cellCount ?? 0), 0).toLocaleString()} 细胞`}
         </span>
       </div>
       )}

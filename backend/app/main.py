@@ -1,7 +1,7 @@
 import asyncio
 import logging
-
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -17,18 +17,55 @@ data_cleanup = DataCleanup()
 logger = logging.getLogger(__name__)
 
 
-def _run_alembic_upgrade():
-    """启动时自动执行最新 alembic 迁移，保证生产 DB schema 与 model 一致。"""
-    try:
-        from alembic.config import Config
-        from alembic import command
+def _build_alembic_config(connection=None):
+    """构造指向仓库/容器内 alembic.ini 的配置，且不覆盖宿主日志器。"""
+    from alembic.config import Config
 
-        alembic_cfg = Config("/app/alembic.ini")
-        command.upgrade(alembic_cfg, "head")
-        logger.info("[alembic] migrations upgraded to head")
-    except Exception as e:
-        # 记录但不阻塞启动；create_all 仍会尝试建表
-        logger.warning(f"[alembic] upgrade failed: {e}")
+    alembic_ini = Path(__file__).resolve().parents[1] / "alembic.ini"
+    alembic_cfg = Config(str(alembic_ini))
+    alembic_cfg.set_main_option("script_location", str(alembic_ini.parent / "alembic"))
+    alembic_cfg.attributes["configure_logger"] = False
+    if connection is not None:
+        alembic_cfg.attributes["connection"] = connection
+    return alembic_cfg
+
+
+def _init_database_schema(target_engine=None) -> str:
+    """单次初始化或升级数据库表结构；任何迁移失败直接抛错中止启动。
+
+    - 全新空库（尚无任何已知业务表与 alembic_version）：先建全量表再 stamp 到 head。
+    - 存量库（已有业务表或 alembic_version）：先严格执行 Alembic upgrade head，再补建新增模型表。
+    """
+    from alembic import command
+    from sqlalchemy import inspect
+
+    db_engine = target_engine or engine
+    existing_tables = set(inspect(db_engine).get_table_names())
+    known_tables = set(Base.metadata.tables.keys()) | {"alembic_version"}
+
+    if not (existing_tables & known_tables):
+        Base.metadata.create_all(bind=db_engine)
+        try:
+            with db_engine.begin() as conn:
+                alembic_cfg = _build_alembic_config(connection=conn)
+                command.stamp(alembic_cfg, "head")
+        except Exception:
+            logger.exception("[alembic] fresh database stamp failed; aborting startup")
+            raise
+        logger.info("[alembic] fresh database initialized and stamped to head")
+        return "stamped"
+
+    try:
+        with db_engine.begin() as conn:
+            alembic_cfg = _build_alembic_config(connection=conn)
+            command.upgrade(alembic_cfg, "head")
+    except Exception:
+        logger.exception("[alembic] migration failed; aborting startup")
+        raise
+
+    Base.metadata.create_all(bind=db_engine)
+    logger.info("[alembic] migrations upgraded to head")
+    return "upgraded"
 
 
 def _cleanup_stale_tasks():
@@ -89,8 +126,7 @@ def _bootstrap_admin_if_empty():
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """应用生命周期 — 启动时执行迁移、创建数据库表并启动后台服务。"""
-    _run_alembic_upgrade()
-    Base.metadata.create_all(bind=engine)
+    _init_database_schema()
     _bootstrap_admin_if_empty()
     _cleanup_stale_tasks()
     try:

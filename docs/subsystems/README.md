@@ -13,21 +13,26 @@
   - 流水线与内置数据集 API：[`frontend/src/app/lib/pipeline-api.ts`](../../frontend/src/app/lib/pipeline-api.ts)、[`frontend/src/app/lib/datasets-api.ts`](../../frontend/src/app/lib/datasets-api.ts)
   - 同源路由代理配置：[`frontend/next.config.ts`](../../frontend/next.config.ts)
   - 主分析与结果视图：[`frontend/src/app/dashboard/analysis/page.tsx`](../../frontend/src/app/dashboard/analysis/page.tsx)、[`frontend/src/app/components/ResultViewer.tsx`](../../frontend/src/app/components/ResultViewer.tsx)、[`frontend/src/app/components/AnnotateResult.tsx`](../../frontend/src/app/components/AnnotateResult.tsx)、[`frontend/src/app/components/charts/DeckScatterPlot.tsx`](../../frontend/src/app/components/charts/DeckScatterPlot.tsx)
+  - 上传表单的提交状态由 [`upload-submission.ts`](../../frontend/src/app/lib/upload-submission.ts) 管理：换文件或项目时清除旧错误并使旧请求失效。纯状态测试与样本分组测试通过 `npm run test:upload` 纳入前端 CI，浏览器回归保留为手工验证。
 - **关键约束**：禁止绕开 `api.ts` 在组件层直接读写 `access_token` 等鉴权键；禁止依赖外网字体 CDN，须使用本地 `@fontsource/*`。
 
 ### 子系统 B：后端鉴权、配置与多租户磁盘隔离
-- **职责**：FastAPI 入口生命周期（Alembic 迁移、首启管理员初始化、卡死任务清理）、JWT 鉴权、管理员配额治理、用户目录规范化与过期数据回收。
+- **职责**：FastAPI 入口生命周期（单次强失败 Alembic 迁移、首启管理员初始化、卡死任务清理）、JWT 鉴权、管理员配额治理、用户目录规范化与过期数据回收。
 - **真值源码**：
-  - 入口与配置：[`backend/app/main.py`](../../backend/app/main.py)、[`backend/app/config.py`](../../backend/app/config.py)
+  - 入口与配置：[`backend/app/main.py`](../../backend/app/main.py)、[`backend/app/config.py`](../../backend/app/config.py)、[`backend/alembic/env.py`](../../backend/alembic/env.py)
   - 鉴权与管理路由：[`backend/app/auth/deps.py`](../../backend/app/auth/deps.py)、[`backend/app/auth/router.py`](../../backend/app/auth/router.py)、[`backend/app/admin/router.py`](../../backend/app/admin/router.py)、[`backend/app/projects/router.py`](../../backend/app/projects/router.py)
   - 路径与清理（唯一收口）：[`backend/app/utils/storage_paths.py`](../../backend/app/utils/storage_paths.py)、[`backend/app/utils/data_cleanup.py`](../../backend/app/utils/data_cleanup.py)
-- **关键约束**：目录归属校验须兼顾新目录 `users/{username}_u{id}`、游客升级前历史目录与旧版 `{id}` 目录；大文件禁止写 `/tmp`（仅 `128MB tmpfs`）。
+- **关键约束**：目录归属校验须兼顾新目录 `users/{username}_u{id}`、游客升级前历史目录与旧版 `{id}` 目录；大文件禁止写 `/tmp`（仅 `128MB tmpfs`）；数据库迁移仅在 `main.py` 单次执行且失败即中止启动，不得用 `|| true` 或吞异常掩盖，且 `alembic/env.py` 须保留宿主日志器。
 
 ### 子系统 C：分片上传、格式转换与内置数据集分发
 - **职责**：大体积单细胞数据分片上传、H5AD/10x 等格式转换与 Seurat `.rds` 校验，以及内置公开示例数据集目录检索与向用户项目导入。
 - **真值源码**：
   - 上传、转换与数据集路由：[`backend/app/upload/router.py`](../../backend/app/upload/router.py)、[`backend/app/convert/router.py`](../../backend/app/convert/router.py)、[`backend/app/datasets/router.py`](../../backend/app/datasets/router.py)
   - 数据集目录与内置资产：[`backend/app/datasets/catalog.json`](../../backend/app/datasets/catalog.json)、[`r-engine/data/datasets`](../../r-engine/data/datasets)
+  - 文件确认与解析由 [上传弹窗](../../frontend/src/app/components/FileUploadModal.tsx)、[R 读取器](../../r-engine/plumber.R) 和 [AnnData 读取脚本](../../r-engine/R/read_anndata.py) 共同处理。H5AD、RDS 保留原文件，10X H5、H5Seurat、RData 和 Loom 转为 RDS。上传时显示原文件大小，从项目重新选择时显示磁盘文件大小。解析成功后才能确认，解析失败可按路径重试。
+  - [R 引擎镜像](../../r-engine/Dockerfile) 和 Worker 共用 [Python 依赖](../../r-engine/requirements-upload.txt)，并检查 hdf5r 和 SeuratDisk 能否加载。修改依赖需重建两个服务，使用 [六格式回归测试](../../tests/r/test_upload_formats.R) 验证矩阵方向及数据。
+  - 多文件中仅含一个样本的文件按文件名区分，同名时追加序号，文件内已有多个样本时保留原始分组。[前端样本计划](../../frontend/src/app/lib/upload-info.ts) 的名称随 QC 参数 `single_sample_names` 传给 R，添加或移除文件时同步迁移用户分组，保证显示和计算一致。
+  - [增量包脚本](../../r-engine/extra_packages.R) 在独立 R 进程中探测及验证依赖，安装进程不保留被替换包的加载缓存。对应行为测试见 [包加载测试](../../tests/r/test_package_loading.R) 与 [多文件质控测试](../../tests/r/test_qc_samples.R)。
 - **关键约束**：分片暂存与 inspect 合并目录必须落在 `settings.upload_chunk_dir` / `settings.inspect_tmp_dir`；内置小型 `.rds` 须确保 Dockerfile 纳入镜像并保留只读挂载分发路径。
 
 ### 子系统 D：任务编排、内存准入与 R 双通道桥接
@@ -35,6 +40,7 @@
 - **真值源码**：
   - 编排与 WS：[`backend/app/tasks/router.py`](../../backend/app/tasks/router.py)、[`backend/app/pipeline/executor.py`](../../backend/app/pipeline/executor.py)、[`backend/app/ws/router.py`](../../backend/app/ws/router.py)
   - R 桥接、准入与进度同步：[`backend/app/utils/r_bridge.py`](../../backend/app/utils/r_bridge.py)、[`backend/app/utils/admission.py`](../../backend/app/utils/admission.py)、[`backend/app/utils/progress_syncer.py`](../../backend/app/utils/progress_syncer.py)
+- 全流程预检和 QC 入队按本次选择的输入文件估算，忽略历史结果及未选择的上传文件。解析计数按文件大小和修改时间校验版本，换文件即重新判定；未更换输入的后续步骤继续使用已完成 QC 的统计。
 - **关键约束**：秒级只读重绘必须归入 `QUICK_STEPS`（走 `r_engine_quick_url`）；重任务队列长等待后更新 DB 须新建短寿命 Session（`_finalize_task(..., skip_if_cancelled=True)`），防止覆盖用户主动 `cancelled` 状态。
 
 ### 子系统 E：R 单细胞计算引擎与可中止 Worker
@@ -42,6 +48,7 @@
 - **真值源码**：
   - API 与队列执行器：[`r-engine/plumber.R`](../../r-engine/plumber.R)、[`r-engine/worker.R`](../../r-engine/worker.R)、[`r-engine/run_job.R`](../../r-engine/run_job.R)、[`r-engine/reap.c`](../../r-engine/reap.c)
   - 核心算法模块：[`r-engine/R/scenic.R`](../../r-engine/R/scenic.R)、[`r-engine/R/data_summary.R`](../../r-engine/R/data_summary.R)、[`r-engine/R/data_plot.R`](../../r-engine/R/data_plot.R)、[`r-engine/R/utils.R`](../../r-engine/R/utils.R)
+  - Monocle 2 在拟时序入口通过 `ensure_monocle_vgam_compat()` 兼容 VGAM 的多模型家族标识，拟合与预测中的家族判断归约为单个布尔值；真实模型和热图回归见 [`tests/r/test_monocle.R`](../../tests/r/test_monocle.R)。
   - 镜像构建定义：[`r-engine/Dockerfile`](../../r-engine/Dockerfile)（digest 底座分层构建）、[`r-engine/extra_packages.R`](../../r-engine/extra_packages.R)（增量 R 包声明与校验）、[`r-engine/Dockerfile.base`](../../r-engine/Dockerfile.base)（全量底座重建）、[`r-engine/install_packages.R`](../../r-engine/install_packages.R)
 - **关键约束**：`docker-compose.yml` 默认将 `plumber.R` 与 `R/` bind-mount 至运行中容器，而新 R 包依赖只存在于镜像中；新增 R 包须写入 `r-engine/extra_packages.R`，由 `r-engine-ci.yml` 在 PR 阶段构建实测并由 `docker-publish.yml` 在合入 `main` 后自动发布 `ghcr.io/weilabcpu/sccloud-r-engine`。
 

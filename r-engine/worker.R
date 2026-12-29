@@ -50,13 +50,18 @@ pid_finished <- function(p) {
   list(done = TRUE, status = st)
 }
 
+redact_redis_url <- function(url) {
+  if (is.null(url) || length(url) == 0 || !nzchar(url)) return("")
+  sub("^(rediss?://[^/:@]*:).+@", "\\1***@", url)
+}
+
 redis_url <- Sys.getenv("REDIS_URL", "redis://127.0.0.1:6380/0")
 QUEUE  <- "scc:heavyqueue"
 worker_id <- Sys.getenv("WORKER_ID", as.character(Sys.getpid()))
 
 connect <- function() redux::hiredis(url = redis_url)
 r <- connect()
-message("[worker ", worker_id, "] started; BRPOP ", QUEUE, " @ ", redis_url)
+message("[worker ", worker_id, "] started; BRPOP ", QUEUE, " @ ", redact_redis_url(redis_url))
 
 repeat {
   job <- tryCatch(r$BRPOP(QUEUE, 5), error = function(e) {
