@@ -85,21 +85,26 @@ for (n in c(1, 5)) {
 unlink(out, recursive = TRUE)
 cat("WGCNA panel layout and occupied image area passed\n")
 
-# Exercise the cap without allocating a 64-megapixel raster in CI.
-# Physical panel dimensions must survive the drop in resolution.
+# Read the actual PNGs. The near-square grids hit the area cap, while
+# the tall single-cell-type DotPlot hits the edge cap first.
 n <- 101L
 mods <- paste0("M", seq_len(n))
-png <- function(filename, width, height, res) {
-  if (endsWith(filename, "_kME.png")) {
-    stopifnot(width == 8000, height == 7893, res == 142,
-              abs(width / res / 9 - 1000 / 160) < 0.02,
-              abs(height / res / 12 - 740 / 160) < 0.02)
-  }
-  grDevices::pdf(NULL, width = width / res, height = height / res)
-}
 PlotKMEs <- function(obj, ncol, ...) {
   stopifnot(ncol == 9L, wgcna_plot_grid(n)$rows == 12L)
   panel
 }
-save_wgcna_module_plots(obj, tempdir(), "Large", mods, "MEs", mods)
+dir.create(out)
+save_wgcna_module_plots(obj, out, "Large", mods, "MEs", mods)
+original <- list(kME = c(9000, 8880), hMEs = c(7290, 9480),
+                 cor = c(3200, 3200), hMEs_DotPlot = c(1000, 8945))
+for (key in names(original)) {
+  img <- png::readPNG(file.path(out, paste0("Large_modules_", key, ".png")),
+                      native = TRUE, info = TRUE)
+  size <- c(ncol(img), nrow(img))
+  dpi <- round(attr(img, "info")$dpi)
+  cat(key, "PNG:", size, "pixels at", dpi, "dpi\n")
+  stopifnot(prod(size) <= 8e6, max(size) <= 8000, length(dpi) == 2L, all(dpi > 0),
+            all(abs(size / dpi - original[[key]] / 160) < 0.03))
+}
+unlink(out, recursive = TRUE)
 cat("WGCNA large-grid scaling passed\n")

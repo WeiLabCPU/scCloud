@@ -1134,11 +1134,14 @@ save_wgcna_module_plots <- function(seurat_obj, outdir, interestType, mods, me_f
   grid <- wgcna_plot_grid(n)
   draw_png <- function(suffix, width, height, draw) {
     size <- c(width, height)
-    # Scale text and margins with the device when a large grid hits the pixel cap.
-    scale <- min(1, 8000 / max(size))
-    size <- round(size * scale)
+    # Bound both the longest edge and raster memory, including near-square grids.
+    scale <- min(1, 8000 / max(size), sqrt(8e6 / prod(size)))
+    # Match the device's integer DPI so text and margins keep their physical size.
+    # Round down to stay within both caps, even at the minimum of 1 dpi.
+    res <- max(1, floor(160 * scale))
+    size <- pmax(1, floor(size * min(scale, res / 160)))
     png(file.path(outdir, paste0(interestType, "_modules_", suffix, ".png")),
-        width = size[1], height = size[2], res = max(1, round(160 * scale)))
+        width = size[1], height = size[2], res = res)
     on.exit(dev.off())
     force(draw)
   }
