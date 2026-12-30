@@ -1,5 +1,29 @@
 # Changelog
 
+## [1.3.0](https://github.com/WeiLabCPU/scCloud/compare/v1.2.0...v1.3.0) (2026-12-30)
+
+
+### Features
+
+* **deploy:** add one-click upgrade, GHCR mirror pull, and fail-fast DB migrations ([#169](https://github.com/WeiLabCPU/scCloud/issues/169)) ([df187e9](https://github.com/WeiLabCPU/scCloud/commit/df187e96b10d226a0af2f2f7e1b50ca528acaa00))
+
+
+### Bug Fixes
+
+* **monocle:** 修复 VGAM 多家族判断导致的拟时序热图失败 ([#170](https://github.com/WeiLabCPU/scCloud/issues/170)) ([9d842df](https://github.com/WeiLabCPU/scCloud/commit/9d842df100a094d4636b3f8f49924e26b11955fd))
+* **pipeline:** 修复重跑完成后流程状态未推进 ([#171](https://github.com/WeiLabCPU/scCloud/issues/171)) ([8530132](https://github.com/WeiLabCPU/scCloud/commit/85301324658cd4fd4fb2201057e3e2863eef877e))
+* **upload:** 修复六种数据格式上传解析及多文件合并问题 ([#167](https://github.com/WeiLabCPU/scCloud/issues/167)) ([2fd990b](https://github.com/WeiLabCPU/scCloud/commit/2fd990b721ff7b49e4aa779dfa6dffd07c5df6e8))
+* **upload:** 更换输入后重新预检内存并清除旧提醒 ([#168](https://github.com/WeiLabCPU/scCloud/issues/168)) ([f1743cb](https://github.com/WeiLabCPU/scCloud/commit/f1743cbd988c63540b6f907ef02695e4588e0e6d))
+* **wgcna:** 优化单模块及多模块绘图布局与导出图片比例 ([#165](https://github.com/WeiLabCPU/scCloud/issues/165)) ([bb37d05](https://github.com/WeiLabCPU/scCloud/commit/bb37d05288b3ac131670bceb3fccf3fc5534dad8))
+
+
+### Documentation
+
+* **lessons:** nightly review through 8530132 ([20751d3](https://github.com/WeiLabCPU/scCloud/commit/20751d3036a82aad6e3a4051d77b9e94b3faf3e5))
+* **lessons:** nightly review through 9d842df ([7af7a1e](https://github.com/WeiLabCPU/scCloud/commit/7af7a1e475ed53cab8f12cee621fc49527af14ed))
+* **lessons:** nightly review through df187e9 ([7856170](https://github.com/WeiLabCPU/scCloud/commit/7856170864388b50865525ccca8aa8121aaa5a8e))
+* **lessons:** nightly review through f412d0e ([13ce91d](https://github.com/WeiLabCPU/scCloud/commit/13ce91d2de85e0edb6ed1d9bf7d275167bb5931c))
+
 ## [1.2.0](https://github.com/WeiLabCPU/scCloud/compare/v1.1.0...v1.2.0) (2026-12-22)
 
 
