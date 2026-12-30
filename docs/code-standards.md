@@ -100,7 +100,7 @@
 | R 引擎固定 digest 底座分层构建、增量包校验与容器启动探活（`/health` + `BRPOP`） | Level 2 静态 + Level 3 容器冒烟 | [`tests/test_static_contracts.py`](../tests/test_static_contracts.py) (`test_r_engine_layered_build_contract`) + [`.github/workflows/r-engine-ci.yml`](../.github/workflows/r-engine-ci.yml) |
 | 行为修复和条件脚本分支必须由真实执行路径验证触发条件、关键副作用及回退边界，不能以源码字符串断言代替 | Level 3 行为单测 | [`tests/test_ui_preview_run_behavior.py`](../tests/test_ui_preview_run_behavior.py)；PR 验收还须记录 `Break it on purpose` 结果 |
 | 跨端数据集/计算资源改动必须核验配置路径、真实资产、失败/并发边界与 UI 数据流，不得以占位资产或后端路由测试替代端到端验证 | Level 4 文字规范 | PR 审查判断；涉及可观测边界时补充行为测试，并记录 UI `Not run` 与 `Break it on purpose` 结果 |
-| Pipeline 单步骤重跑必须续跑失效下游、隔离跨 Pipeline 冲突，并在并发取消下保持终态；覆盖重跑生命周期与 UI 取消跟踪 | Level 3 行为单测 | [`backend/tests/test_pipeline_rerun.py`](../backend/tests/test_pipeline_rerun.py)（补充支持行锁数据库的竞态验证）+ ProgressTracker 取消终态行为验证；PR 验收记录 `Not run` 与反证结果 |
+| Pipeline 单步骤重跑必须续跑失效下游、隔离跨 Pipeline 冲突，并在并发取消下保持终态；覆盖重跑生命周期与 UI 取消跟踪 | Level 3 行为单测 | [`backend/tests/test_pipeline_rerun.py`](../backend/tests/test_pipeline_rerun.py) + [`backend/tests/test_rerun_queue_sessions.py`](../backend/tests/test_rerun_queue_sessions.py)（真实队列等待、状态收尾及可选支持 REPEATABLE READ 的隔离 MariaDB 验证）+ ProgressTracker 取消终态行为验证；PR 验收记录 `Not run` 与反证结果 |
 | 部署升级状态转换、失败补偿和恢复证据须覆盖关键行为；数据库备份声明另需真实隔离数据库验证 | Level 3 行为 + 隔离集成验证 | [`tests/test_start_sh.sh`](../tests/test_start_sh.sh) 升级失败路径行为用例 + 隔离 MariaDB routines 导出与恢复验证；命令 Mock 不得作为数据库恢复证据 |
 | 跨端 JSON/UI 语义完备性、Grep 盲区穿透与 `Break it on purpose` 自觉 | Level 4 文字规范 | PR 审查判断（二次违背时强制升级进 Level 2/3 测试套件） |
 | 跨端文件/数据准入与 UI 当前输入状态的真实端到端闭环，涵盖兄弟部署配置、当前所选文件、失败/并发边界与过期响应 | Level 4 文字规范 | PR 审查判断；真实上传到消费端无法运行时明确列入 `Not run`；可观测状态边界用行为单测验证，不以模拟 API 声称真实部署链路已验证 |
