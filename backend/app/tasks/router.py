@@ -256,24 +256,51 @@ async def _run_task_background(task_id: str, step: str, payload: dict):
         if not task:
             return
 
-        await call_r_engine(
-            endpoint=step,
-            payload=payload,
-            task=task,
-            db=db,
-            timeout=STEP_TIMEOUT_OVERRIDES.get(step),
-        )
-        db.refresh(task)
-        await _sync_pipeline_after_rerun(db, task)
-    except Exception as e:
-        # 确保失败时更新状态
-        task = db.query(Task).filter(Task.id == task_id).first()
-        if task and task.status != "failed":
-            task.status = "failed"
-            task.error_msg = str(e)[:1000]
-            db.commit()
+        try:
+            await call_r_engine(
+                endpoint=step,
+                payload=payload,
+                task=task,
+                db=db,
+                timeout=STEP_TIMEOUT_OVERRIDES.get(step),
+            )
+            db.refresh(task)
+        except Exception as e:
+            # 使用新事务读取已由桥接层写入的终态，保留成功或主动取消。
+            db.rollback()
+            task = db.query(Task).filter(Task.id == task_id).first()
+            if task and task.status not in ("completed", "failed", "cancelled"):
+                task.status = "failed"
+                task.error_msg = str(e)[:1000]
+                db.commit()
+        # 同步可能已经启动下游任务；放在执行异常处理之外，只调用一次。
         if task:
-            await _sync_pipeline_after_rerun(db, task)
+            pipeline_id, finished_step = task.pipeline_id, task.step
+            try:
+                await _sync_pipeline_after_rerun(db, task)
+            except Exception as e:
+                db.rollback()
+                pipeline = (
+                    db.query(Pipeline)
+                    .filter(Pipeline.id == pipeline_id)
+                    .populate_existing()
+                    .with_for_update()
+                    .first()
+                )
+                if pipeline and pipeline.status == "running":
+                    active = db.query(Task.id).filter(
+                        Task.pipeline_id == pipeline_id,
+                        Task.id != task_id,
+                        Task.status.in_(["pending", "running"]),
+                    ).first()
+                    if not active:
+                        pipeline.status = "failed"
+                        pipeline.current_step = finished_step
+                        pipeline.error_step = finished_step
+                        pipeline.error_msg = f"流程收尾失败（原任务状态已保留）: {e}"[:1000]
+                        db.commit()
+                # 保留活动下游、已完成/取消的流程和计算结果；异常仍可观测。
+                raise
     finally:
         db.close()
 

@@ -40,6 +40,7 @@
 - **真值源码**：
   - 编排与 WS：[`backend/app/tasks/router.py`](../../backend/app/tasks/router.py)、[`backend/app/pipeline/executor.py`](../../backend/app/pipeline/executor.py)、[`backend/app/ws/router.py`](../../backend/app/ws/router.py)
   - R 桥接、准入与进度同步：[`backend/app/utils/r_bridge.py`](../../backend/app/utils/r_bridge.py)、[`backend/app/utils/admission.py`](../../backend/app/utils/admission.py)、[`backend/app/utils/progress_syncer.py`](../../backend/app/utils/progress_syncer.py)
+- 重任务等待资源或队列结果前须释放数据库事务，并缓存任务 ID，避免旧快照遮蔽独立 Session 写入的终态；重跑收尾保留已接受的取消，流程同步仅执行一次，防止同步异常后重复派发已启动的下游任务；同步失败且没有活动任务时将流程置为失败，保留已运行的下游和已接受的取消状态。真实队列路径回归及可选隔离 MariaDB 验证见 [`test_rerun_queue_sessions.py`](../../backend/tests/test_rerun_queue_sessions.py)。
 - 全流程预检和 QC 入队按本次选择的输入文件估算，忽略历史结果及未选择的上传文件。解析计数按文件大小和修改时间校验版本，换文件即重新判定；未更换输入的后续步骤继续使用已完成 QC 的统计。
 - **关键约束**：秒级只读重绘必须归入 `QUICK_STEPS`（走 `r_engine_quick_url`）；重任务队列长等待后更新 DB 须新建短寿命 Session（`_finalize_task(..., skip_if_cancelled=True)`），防止覆盖用户主动 `cancelled` 状态。
 
