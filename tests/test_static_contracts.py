@@ -459,6 +459,47 @@ def check_compose_r_engine_data_mounts(compose_text: str) -> list[str]:
     return errors
 
 
+def check_nginx_and_r_cache_contracts(
+    nginx_main_text: str,
+    compose_text: str,
+    server_compose_text: str,
+    publish_wf_text: str,
+    r_dockerfile_text: str,
+) -> list[str]:
+    """Ensure Nginx caps worker_processes + stop_grace_period and r-engine uses GHCR registry cache."""
+    errors: list[str] = []
+    m_workers = re.search(r"^\s*worker_processes\s+([0-9]+|auto)\s*;", nginx_main_text, re.MULTILINE)
+    if not m_workers or m_workers.group(1) == "auto" or int(m_workers.group(1)) > 16:
+        errors.append(
+            "nginx/nginx.main.conf must set an explicit small numeric `worker_processes` (<= 16, not `auto`) "
+            "so high-core hosts do not hit pids_limit: 128 or stall nginx shutdown."
+        )
+    for fname, body in (
+        ("docker-compose.yml", compose_text),
+        ("docker-compose.server.yml", server_compose_text),
+    ):
+        if "./nginx/nginx.main.conf:/etc/nginx/nginx.conf:ro" not in body:
+            errors.append(
+                f"{fname} must mount './nginx/nginx.main.conf:/etc/nginx/nginx.conf:ro' on the nginx/web service."
+            )
+        if not re.search(r"^\s*stop_grace_period:\s*\S+", body, re.MULTILINE):
+            errors.append(
+                f"{fname} must set `stop_grace_period:` on the nginx/web service to cap upgrade downtime."
+            )
+    if "cache_mode: registry" not in publish_wf_text or "type=registry,ref=${BASE}:buildcache" not in publish_wf_text:
+        errors.append(
+            ".github/workflows/docker-publish.yml must enable GHCR registry cache (`cache_mode: registry` + `type=registry,ref=${BASE}:buildcache`) for r-engine."
+        )
+    data_pos = r_dockerfile_text.find("COPY --chown=rengine:rengine data/ /app/data/")
+    r_code_pos = r_dockerfile_text.find("COPY --chown=rengine:rengine R/ /app/R/")
+    if data_pos == -1 or r_code_pos == -1 or data_pos > r_code_pos:
+        errors.append(
+            "r-engine/Dockerfile must place `COPY --chown=rengine:rengine data/ /app/data/` before `COPY --chown=rengine:rengine R/ /app/R/` "
+            "so editing R scripts preserves the data layer cache."
+        )
+    return errors
+
+
 class StaticContractsTest(unittest.TestCase):
     def test_governance_routing_and_links(self) -> None:
         claude_text = (REPO_ROOT / "CLAUDE.md").read_text(encoding="utf-8")
@@ -634,6 +675,30 @@ class StaticContractsTest(unittest.TestCase):
         self.assertTrue(any("docker-publish.yml" in e for e in r_errs))
         self.assertTrue(any("r-engine-ci.yml" in e for e in r_errs))
 
+        # 8. Nginx worker cap & r-engine registry cache positive & negative checks
+        good_nginx = "user nginx;\nworker_processes 4;\n"
+        good_comp = "volumes:\n  - ./nginx/nginx.main.conf:/etc/nginx/nginx.conf:ro\nstop_grace_period: 5s\n"
+        good_pub_cache = "cache_mode: registry\ntype=registry,ref=${BASE}:buildcache\n"
+        good_df_order = "COPY --chown=rengine:rengine data/ /app/data/\nCOPY --chown=rengine:rengine R/ /app/R/\n"
+        self.assertEqual(
+            check_nginx_and_r_cache_contracts(
+                good_nginx, good_comp, good_comp, good_pub_cache, good_df_order
+            ),
+            [],
+        )
+        bad_opt_errs = check_nginx_and_r_cache_contracts(
+            "worker_processes auto;\n",
+            "volumes:\n  - ./nginx/nginx.bridge.conf:/etc/nginx/conf.d/default.conf:ro\n",
+            "volumes:\n  - ./nginx/nginx.conf:/etc/nginx/conf.d/default.conf:ro\n",
+            "use_gha_cache: false\n",
+            "COPY --chown=rengine:rengine R/ /app/R/\nCOPY --chown=rengine:rengine data/ /app/data/\n",
+        )
+        self.assertTrue(any("worker_processes" in e for e in bad_opt_errs))
+        self.assertTrue(any("docker-compose.yml" in e for e in bad_opt_errs))
+        self.assertTrue(any("docker-compose.server.yml" in e for e in bad_opt_errs))
+        self.assertTrue(any("buildcache" in e for e in bad_opt_errs))
+        self.assertTrue(any("r-engine/Dockerfile" in e for e in bad_opt_errs))
+
     def test_ci_workflow_separates_gate_and_static_contracts(self) -> None:
         ci_text = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
         self.assertEqual(check_ci_workflow_split(ci_text), [])
@@ -654,6 +719,16 @@ class StaticContractsTest(unittest.TestCase):
         bad_errs = check_compose_r_engine_data_mounts(bad_compose)
         self.assertTrue(any("/app/data/ref" in e for e in bad_errs))
         self.assertTrue(any("cistarget" in e for e in bad_errs))
+
+    def test_nginx_and_r_engine_cache_contracts(self) -> None:
+        errors = check_nginx_and_r_cache_contracts(
+            nginx_main_text=(REPO_ROOT / "nginx" / "nginx.main.conf").read_text(encoding="utf-8"),
+            compose_text=(REPO_ROOT / "docker-compose.yml").read_text(encoding="utf-8"),
+            server_compose_text=(REPO_ROOT / "docker-compose.server.yml").read_text(encoding="utf-8"),
+            publish_wf_text=(REPO_ROOT / ".github" / "workflows" / "docker-publish.yml").read_text(encoding="utf-8"),
+            r_dockerfile_text=(REPO_ROOT / "r-engine" / "Dockerfile").read_text(encoding="utf-8"),
+        )
+        self.assertEqual(errors, [], "\n".join(errors))
 
     def test_promoted_lints_module_integrity(self) -> None:
         lint_path = REPO_ROOT / "tests" / "test_promoted_lints.py"

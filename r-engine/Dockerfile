@@ -44,13 +44,13 @@ COPY reap.c /app/reap.c
 RUN R CMD SHLIB -o /app/reap.so /app/reap.c \
     && chown rengine:rengine /app/reap.c /app/reap.o /app/reap.so
 
+# ===== 数据资源（放在高频变动的 R 代码层之前，确保改 R 脚本时复用此层缓存；保留底座 /app/data/ref）=====
+COPY --chown=rengine:rengine data/ /app/data/
+
 # ===== 应用代码（清理旧 /app/R 避免删除文件残留）=====
 RUN rm -rf /app/R && mkdir -p /app/R && chown rengine:rengine /app/R
 COPY --chown=rengine:rengine plumber.R worker.R run_job.R /app/
 COPY --chown=rengine:rengine R/ /app/R/
-
-# ===== 数据资源（覆盖更新仓库内置数据，保留底座中预置的 /app/data/ref）=====
-COPY --chown=rengine:rengine data/ /app/data/
 
 USER rengine
 

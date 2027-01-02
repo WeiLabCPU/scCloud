@@ -24,7 +24,9 @@ services:
     restart: unless-stopped
     depends_on: [frontend, backend]
     volumes:
+      - ./nginx/nginx.main.conf:/etc/nginx/nginx.conf:ro
       - ./nginx/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    stop_grace_period: 5s
 
   # ---- 前端 (Next.js :3000) ----
   frontend:

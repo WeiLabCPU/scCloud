@@ -76,7 +76,7 @@ while [ "$#" -gt 0 ]; do
     -h|--help)
       cat <<'EOF'
 用法: sh ./start.sh [选项]
-  --upgrade          一键安全升级（查活跃任务 → 备库 → 同步 Git → 忽略旧离线包拉最新镜像 → 重建并验证 worker）
+  --upgrade          一键安全升级（查活跃任务 → 备库 → 同步 Git → 忽略旧离线包拉最新镜像 → 重建并验证 worker；活跃任务拦截退出码 75；SCCLOUD_DB_BACKUP_KEEP 默认保留最近 14 份备份）
   --force-upgrade    配合 --upgrade 使用：存在 pending/running 任务时仍强制升级
   --skip-backup      配合 --upgrade 使用：跳过升级前自动数据库备份
   --no-git-pull      配合 --upgrade 使用：跳过 git pull --ff-only（仅拉镜像与重建容器）
@@ -99,6 +99,10 @@ info()  { printf '%s %s\n' "$(color '1;36' '•')" "$*"; }
 ok()    { printf '%s %s\n' "$(color '1;32' '✓')" "$*"; }
 warn()  { printf '%s %s\n' "$(color '1;33' '!')" "$*" >&2; }
 die()   { printf '%s %s\n' "$(color '1;31' '✗')" "$*" >&2; exit 1; }
+die_with_code() { code=$1; shift; printf '%s %s\n' "$(color '1;31' '✗')" "$*" >&2; exit "$code"; }
+
+EXIT_ACTIVE_TASKS=75
+DEFAULT_DB_BACKUP_KEEP=14
 
 if [ "$DO_UPGRADE" = "1" ] && [ "$DO_PULL" = "0" ] && [ "$DO_BUILD" != "1" ]; then
   die "升级模式（--upgrade）不能与 --no-pull 同时使用；如需本地源码构建升级，请改用 --upgrade --build"
@@ -117,6 +121,7 @@ USE_ROOTLESS_OVERLAY=0
 COMPOSE_DISPLAY="docker compose --env-file .env"
 PULL_LOG_FILE=""
 PULL_RC_FILE=""
+PULL_WORK_DIR=""
 PROXY_MISMATCH=0
 SHELL_PROXY_DISPLAY=""
 FRESH_INIT=0
@@ -131,6 +136,7 @@ EFFECTIVE_GHCR_MIRROR=""
 cleanup_tmp() {
   [ -n "$PULL_LOG_FILE" ] && rm -f "$PULL_LOG_FILE" 2>/dev/null || true
   [ -n "$PULL_RC_FILE" ] && rm -f "$PULL_RC_FILE" 2>/dev/null || true
+  [ -n "$PULL_WORK_DIR" ] && rm -rf "$PULL_WORK_DIR" 2>/dev/null || true
 }
 trap cleanup_tmp EXIT
 
@@ -775,7 +781,7 @@ check_disk_space() {
 check_rootless_mounts() {
   [ "$IS_ROOTLESS" = "1" ] || return 0
   bad_mounts=""
-  for p in ./nginx/nginx.bridge.conf ./r-engine/plumber.R ./r-engine/worker.R ./r-engine/run_job.R ./r-engine/R ./r-engine/data; do
+  for p in ./nginx/nginx.main.conf ./nginx/nginx.bridge.conf ./r-engine/plumber.R ./r-engine/worker.R ./r-engine/run_job.R ./r-engine/R ./r-engine/data; do
     [ -e "$p" ] || continue
     # shellcheck disable=SC2012
     perm=$(ls -ld "$p" 2>/dev/null | awk '{print $1}')
@@ -822,9 +828,13 @@ check_docker_proxy() {
 
   if [ -n "$shell_proxy" ] && [ -z "$daemon_http" ] && [ -z "$daemon_https" ]; then
     PROXY_MISMATCH=1
-    warn "检测到终端已设置代理（${shell_proxy}），但 Docker daemon 未配置代理！"
-    warn "Docker 拉取镜像不会自动继承终端的 http_proxy/https_proxy；若直连外网受限，拉取将超时。"
-    print_proxy_hint
+    if [ "$DO_DOCTOR" != "1" ] && [ -n "$EFFECTIVE_GHCR_MIRROR" ]; then
+      info "检测到终端代理（${shell_proxy}）未同步到 Docker daemon；已配置 GHCR_MIRROR（${EFFECTIVE_GHCR_MIRROR}），跳过代理指引（拉取失败时将自动提示）"
+    else
+      warn "检测到终端已设置代理（${shell_proxy}），但 Docker daemon 未配置代理！"
+      warn "Docker 拉取镜像不会自动继承终端的 http_proxy/https_proxy；若直连外网受限，拉取将超时。"
+      print_proxy_hint
+    fi
   fi
 }
 
@@ -1040,9 +1050,38 @@ check_no_active_tasks() {
       warn "检测到 ${active_cnt} 个进行中/排队中的分析任务，已按 --force-upgrade 强制升级（重启后端会将这些任务标记为失败）"
       return 0
     fi
-    die "检测到 ${active_cnt} 个正在运行或排队中的任务（pending/running），已中止升级。请等待任务完成，或加 --force-upgrade 强制升级。"
+    die_with_code "$EXIT_ACTIVE_TASKS" "检测到 ${active_cnt} 个正在运行或排队中的任务（pending/running），已中止升级。请等待任务完成，或加 --force-upgrade 强制升级。"
   fi
   ok "活跃任务检查通过（当前 0 个 pending/running 任务）"
+  return 0
+}
+
+prune_old_db_backups() {
+  keep="${SCCLOUD_DB_BACKUP_KEEP:-$DEFAULT_DB_BACKUP_KEEP}"
+  case "$keep" in
+    ''|*[!0-9]*)
+      warn "SCCLOUD_DB_BACKUP_KEEP='${keep}' 不是有效非负整数，改用默认值 ${DEFAULT_DB_BACKUP_KEEP}"
+      keep="$DEFAULT_DB_BACKUP_KEEP"
+      ;;
+  esac
+  [ "$keep" -gt 0 ] || return 0
+  [ -d ./data/backups ] || return 0
+
+  list_tmp=$(mktemp "${TMPDIR:-/tmp}/sccloud-bklist.XXXXXX") || return 0
+  find ./data/backups -maxdepth 1 -type f -name 'sccloud-*.sql' 2>/dev/null | sort -r > "$list_tmp"
+  idx=0
+  pruned=0
+  while IFS= read -r bf; do
+    [ -n "$bf" ] && [ -f "$bf" ] || continue
+    idx=$((idx + 1))
+    if [ "$idx" -gt "$keep" ]; then
+      rm -f "$bf" 2>/dev/null && pruned=$((pruned + 1))
+    fi
+  done < "$list_tmp"
+  rm -f "$list_tmp" 2>/dev/null || true
+  if [ "$pruned" -gt 0 ]; then
+    info "已清理 ${pruned} 份旧数据库备份（保留最近 ${keep} 份）"
+  fi
   return 0
 }
 
@@ -1088,6 +1127,7 @@ backup_database_before_upgrade() {
   mv "$backup_tmp" "$backup_file" || die "保存数据库备份文件失败：${backup_file}"
   LAST_DB_BACKUP="$backup_file"
   ok "升级前数据库备份完成：${LAST_DB_BACKUP}"
+  prune_old_db_backups
   return 0
 }
 
@@ -1277,6 +1317,9 @@ pull_image_with_optional_mirror() {
           info "通过镜像站拉取：${mirror_ref} → ${img}"
           if run_docker pull "$mirror_ref"; then
             run_docker tag "$mirror_ref" "$img" || return 1
+            if [ "$mirror_ref" != "$img" ]; then
+              run_docker rmi "$mirror_ref" >/dev/null 2>&1 || true
+            fi
             return 0
           fi
           warn "镜像站 ${mirror_host} 拉取 ${mirror_ref} 失败，尝试下一个候选源..."
@@ -1308,16 +1351,30 @@ run_pull_once() {
   fi
 
   if [ -n "$EFFECTIVE_GHCR_MIRROR" ]; then
-    info "使用 GHCR 镜像站 ${EFFECTIVE_GHCR_MIRROR} 拉取业务镜像（无需重启 Docker daemon）..."
-    (
-      rc=0
-      pull_image_with_optional_mirror "$fe_img_now" "$EFFECTIVE_GHCR_MIRROR" 2>&1 || rc=1
-      pull_image_with_optional_mirror "$be_img_now" "$EFFECTIVE_GHCR_MIRROR" 2>&1 || rc=1
-      if [ "$skip_r_offline" != "1" ]; then
-        pull_image_with_optional_mirror "$r_img_now" "$EFFECTIVE_GHCR_MIRROR" 2>&1 || rc=1
-      else
-        info "本地已加载离线 R 镜像包，跳过远端拉取 r-engine（3.15GB）"
-      fi
+    info "使用 GHCR 镜像站 ${EFFECTIVE_GHCR_MIRROR} 并行拉取业务镜像（无需重启 Docker daemon）..."
+    [ -n "$PULL_WORK_DIR" ] && rm -rf "$PULL_WORK_DIR" 2>/dev/null || true
+    PULL_WORK_DIR=$(mktemp -d "${TMPDIR:-/tmp}/sccloud-pull-jobs.XXXXXX")
+    rc=0
+    pull_image_with_optional_mirror "$fe_img_now" "$EFFECTIVE_GHCR_MIRROR" >"${PULL_WORK_DIR}/fe.log" 2>&1 &
+    pid_fe=$!
+    pull_image_with_optional_mirror "$be_img_now" "$EFFECTIVE_GHCR_MIRROR" >"${PULL_WORK_DIR}/be.log" 2>&1 &
+    pid_be=$!
+    pid_re=""
+    if [ "$skip_r_offline" != "1" ]; then
+      pull_image_with_optional_mirror "$r_img_now" "$EFFECTIVE_GHCR_MIRROR" >"${PULL_WORK_DIR}/re.log" 2>&1 &
+      pid_re=$!
+    else
+      info "本地已加载离线 R 镜像包，跳过远端拉取 r-engine（3.15GB）" >"${PULL_WORK_DIR}/re.log" 2>&1
+    fi
+    wait "$pid_fe" || rc=1
+    wait "$pid_be" || rc=1
+    if [ -n "$pid_re" ]; then
+      wait "$pid_re" || rc=1
+    fi
+    {
+      for _plog in "${PULL_WORK_DIR}/fe.log" "${PULL_WORK_DIR}/be.log" "${PULL_WORK_DIR}/re.log"; do
+        [ -f "$_plog" ] && cat "$_plog"
+      done
 
       missing_base=""
       image_exists_locally "${NGINX_IMAGE:-$DEFAULT_NGINX_IMAGE}" || missing_base="${missing_base} web"
@@ -1331,7 +1388,9 @@ run_pull_once() {
         info "基础镜像（web / db / redis 固定 digest）均已在本地缓存，跳过重复拉取"
       fi
       echo "$rc" > "$PULL_RC_FILE"
-    ) | tee "$PULL_LOG_FILE"
+    } | tee "$PULL_LOG_FILE"
+    rm -rf "$PULL_WORK_DIR" 2>/dev/null || true
+    PULL_WORK_DIR=""
   elif [ "$skip_r_offline" = "1" ]; then
     info "本地已加载离线 R 镜像包，跳过远端拉取 r-engine（3.15GB），仅拉取其余轻量组件（约 450MB）..."
     info "拉取轻量组件镜像（${COMPOSE_DISPLAY} pull web frontend backend db redis）..."
@@ -1901,11 +1960,16 @@ if [ "$DO_UPGRADE" = "1" ] && [ "$FORCE_UPGRADE" != "1" ]; then
     run_compose stop web || die "无法暂停 web 入口，已中止升级。"
     web_paused_for_upgrade=1
   fi
-  if ! (check_no_active_tasks); then
+  recheck_rc=0
+  (check_no_active_tasks) || recheck_rc=$?
+  if [ "$recheck_rc" != "0" ]; then
     if [ "$web_paused_for_upgrade" = "1" ]; then
       run_compose start web || warn "无法自动恢复 web 入口，请手动执行 ${COMPOSE_DISPLAY} start web"
     fi
-    die "重建前复查发现活跃任务，已恢复 web 入口并中止升级。"
+    if [ "$recheck_rc" = "$EXIT_ACTIVE_TASKS" ]; then
+      die_with_code "$EXIT_ACTIVE_TASKS" "重建前复查发现活跃任务，已恢复 web 入口并中止升级。"
+    fi
+    die "重建前复查活跃任务失败，已恢复 web 入口并中止升级。"
   fi
 fi
 
