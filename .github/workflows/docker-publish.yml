@@ -140,19 +140,19 @@ jobs:
             platforms: linux/amd64
             build-args: |
               BACKEND_URL=http://backend:8000
-            use_gha_cache: true
+            cache_mode: gha
           - component: backend
             context: ./backend
             image: sccloud-backend
             platforms: linux/amd64,linux/arm64
             build-args: ""
-            use_gha_cache: true
+            cache_mode: gha
           - component: r-engine
             context: ./r-engine
             image: sccloud-r-engine
             platforms: linux/amd64
             build-args: ""
-            use_gha_cache: false
+            cache_mode: registry
     steps:
       - name: Decide whether to build
         id: skip
@@ -236,6 +236,17 @@ jobs:
             echo "EOF"
           } >> "$GITHUB_OUTPUT"
 
+          if [ "${{ matrix.cache_mode }}" = "gha" ]; then
+            echo "cache_from=type=gha,scope=${{ matrix.component }}" >> "$GITHUB_OUTPUT"
+            echo "cache_to=type=gha,mode=max,scope=${{ matrix.component }}" >> "$GITHUB_OUTPUT"
+          elif [ "${{ matrix.cache_mode }}" = "registry" ]; then
+            echo "cache_from=type=registry,ref=${BASE}:buildcache" >> "$GITHUB_OUTPUT"
+            echo "cache_to=type=registry,ref=${BASE}:buildcache,mode=max,image-manifest=true,oci-mediatypes=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "cache_from=" >> "$GITHUB_OUTPUT"
+            echo "cache_to=" >> "$GITHUB_OUTPUT"
+          fi
+
           echo "Tags:"
           echo "${BASE}:latest"
           echo "${BASE}:${SHA}"
@@ -255,8 +266,8 @@ jobs:
           tags: ${{ steps.tags.outputs.list }}
           labels: |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
-          cache-from: ${{ matrix.use_gha_cache && format('type=gha,scope={0}', matrix.component) || '' }}
-          cache-to: ${{ matrix.use_gha_cache && format('type=gha,mode=max,scope={0}', matrix.component) || '' }}
+          cache-from: ${{ steps.tags.outputs.cache_from }}
+          cache-to: ${{ steps.tags.outputs.cache_to }}
           provenance: false
 
       - name: Mirror to Aliyun ACR

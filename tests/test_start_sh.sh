@@ -64,6 +64,7 @@ setup_sandbox() {
   cp "$REPO_ROOT/docker-compose.yml" "$sb/docker-compose.yml"
   cp "$REPO_ROOT/docker-compose.rootless.yml" "$sb/docker-compose.rootless.yml"
   chmod +x "$sb/start.sh" "$sb/scripts/setup-wizard.sh" "$sb/scripts/sccloud-ops.sh"
+  cp "$REPO_ROOT/nginx/nginx.main.conf" "$sb/nginx/nginx.main.conf"
   printf 'server {}\n' > "$sb/nginx/nginx.bridge.conf"
   printf '# stub\n' > "$sb/r-engine/plumber.R"
   printf '# stub\n' > "$sb/r-engine/worker.R"
@@ -207,6 +208,15 @@ fi
 
 if [ "${1:-}" = "pull" ]; then
   ref="${2:-}"
+  if [ -n "${MOCK_PULL_OVERLAP_DIR:-}" ]; then
+    mkdir -p "$MOCK_PULL_OVERLAP_DIR"
+    slot_file="${MOCK_PULL_OVERLAP_DIR}/active.$$"
+    : > "$slot_file"
+    sleep 1
+    active_now=$(find "$MOCK_PULL_OVERLAP_DIR" -maxdepth 1 -name 'active.*' 2>/dev/null | wc -l | tr -d ' ')
+    printf '%s\n' "$active_now" >> "${MOCK_PULL_OVERLAP_DIR}/counts.log"
+    rm -f "$slot_file"
+  fi
   if [ -n "${MOCK_PULL_FAIL_PATTERN:-}" ] && printf '%s' "$ref" | grep -Eq -- "$MOCK_PULL_FAIL_PATTERN"; then
     echo "Error pulling ${ref}: dial tcp 1.2.3.4:443: i/o timeout" >&2
     exit 1
@@ -1208,8 +1218,11 @@ ok_u29=1
 [ "$rc" -eq 0 ] || { fail "U29" "expected exit 0, got $rc"; ok_u29=0; }
 grep -Fxq 'pull ghcr.nju.edu.cn/weilabcpu/sccloud-frontend:latest' "$dlog" || { fail "U29" "frontend mirror pull missing"; ok_u29=0; }
 grep -Fxq 'tag ghcr.nju.edu.cn/weilabcpu/sccloud-frontend:latest ghcr.io/weilabcpu/sccloud-frontend:latest' "$dlog" || { fail "U29" "frontend retag missing"; ok_u29=0; }
+grep -Fxq 'rmi ghcr.nju.edu.cn/weilabcpu/sccloud-frontend:latest' "$dlog" || { fail "U29" "frontend temporary mirror tag cleanup missing"; ok_u29=0; }
 grep -Fxq 'pull ghcr.nju.edu.cn/weilabcpu/sccloud-backend:latest' "$dlog" || { fail "U29" "backend mirror pull missing"; ok_u29=0; }
+grep -Fxq 'rmi ghcr.nju.edu.cn/weilabcpu/sccloud-backend:latest' "$dlog" || { fail "U29" "backend temporary mirror tag cleanup missing"; ok_u29=0; }
 grep -Fxq 'pull ghcr.nju.edu.cn/weilabcpu/sccloud-r-engine:latest' "$dlog" || { fail "U29" "r-engine mirror pull missing"; ok_u29=0; }
+grep -Fxq 'rmi ghcr.nju.edu.cn/weilabcpu/sccloud-r-engine:latest' "$dlog" || { fail "U29" "r-engine temporary mirror tag cleanup missing"; ok_u29=0; }
 if grep -Eq '^compose .* pull' "$dlog" 2>/dev/null; then
   fail "U29" "cached pinned base images should not trigger compose pull"
   ok_u29=0
@@ -1287,7 +1300,7 @@ out_block=$(
 )
 rc_block=$?
 ok_u31=1
-[ "$rc_block" -ne 0 ] || { fail "U31" "expected --upgrade to block when active tasks > 0"; ok_u31=0; }
+[ "$rc_block" -eq 75 ] || { fail "U31" "expected --upgrade to exit 75 when active tasks > 0, got $rc_block"; ok_u31=0; }
 assert_contains "U31" "$out_block" "检测到 2 个正在运行或排队中的任务" || ok_u31=0
 if grep -Eq '^compose .* (pull|up)' "$dlog" 2>/dev/null; then
   fail "U31" "blocked --upgrade must not pull or restart containers"
@@ -1588,7 +1601,7 @@ out_db_down=$(
     sh ./start.sh --upgrade --no-git-pull 2>&1
 )
 rc_db_down=$?
-[ "$rc_db_down" -ne 0 ] || { fail "U39" "expected --upgrade to fail when db is stopped"; ok_u39=0; }
+[ "$rc_db_down" -eq 1 ] || { fail "U39" "expected --upgrade to exit 1 when db is stopped, got $rc_db_down"; ok_u39=0; }
 assert_contains "U39" "$out_db_down" "无法确认是否存在活跃任务" || ok_u39=0
 if grep -Eq '^compose .* (pull|up)' "$dlog" 2>/dev/null; then
   fail "U39" "must not pull or compose up when db is stopped"
@@ -1639,7 +1652,7 @@ out_u40=$(
 )
 rc_u40=$?
 ok_u40=1
-[ "$rc_u40" -ne 0 ] || { fail "U40" "expected upgrade to abort when second active-task check sees new task"; ok_u40=0; }
+[ "$rc_u40" -eq 75 ] || { fail "U40" "expected upgrade to exit 75 when second active-task check sees new task, got $rc_u40"; ok_u40=0; }
 assert_contains "U40" "$out_u40" "暂停 web 入口并复查活跃任务" || ok_u40=0
 assert_contains "U40" "$out_u40" "已恢复 web 入口并中止升级" || ok_u40=0
 grep -Eq '^compose .* stop web$' "$dlog" 2>/dev/null || { fail "U40" "expected compose stop web before recheck"; ok_u40=0; }
@@ -1662,6 +1675,142 @@ rc_u40_upfail=$?
 assert_contains "U40" "$out_u40_upfail" "尝试自动恢复原 web 入口" || ok_u40=0
 grep -Eq '^compose .* start web$' "$dlog" 2>/dev/null || { fail "U40" "expected compose start web when compose up -d fails"; ok_u40=0; }
 [ "$ok_u40" = "1" ] && pass "U40: 重建前暂停 web 并二次复查任务，遇新任务或 compose up 失败均自动恢复 web"
+
+# ---------------- U41: GHCR 镜像站三业务镜像并行拉取，且任一失败能正确透传失败状态 ----------------
+sb=$(setup_sandbox u41)
+dlog="$sb/docker.log"
+dyn_imgs="$sb/dyn_images"
+overlap_dir="$sb/pull-overlap"
+base_three="nginx:alpine@sha256:db35bfc6b2951e7f8a72db5db120288c127ffaeeb4a6d4b95a26fead017d5913 mariadb:11@sha256:2439dcd7d14010ecd1ff7a4e1c5abe8e208c34fe35290744deeeaac3569043c3 redis:7-alpine@sha256:ff02b58f971e7d7d156a1267e283fcbbeee91773b6aa36c49dac28ecfe28eadf"
+out_u41=$(
+  cd "$sb" && \
+  env PATH="$sb/fake-bin:$PATH" HOME="$sb/home" \
+    MOCK_DOCKER_LOG="$dlog" \
+    MOCK_LOCAL_IMAGES="$base_three" \
+    MOCK_DYNAMIC_IMAGES_FILE="$dyn_imgs" \
+    MOCK_PULL_OVERLAP_DIR="$overlap_dir" \
+    sh ./start.sh --mirror ghcr.nju.edu.cn 2>&1
+)
+rc_u41=$?
+ok_u41=1
+[ "$rc_u41" -eq 0 ] || { fail "U41" "expected parallel mirror pull to succeed, got $rc_u41"; ok_u41=0; }
+max_conc=$(sort -rn "${overlap_dir}/counts.log" 2>/dev/null | head -n 1 || echo 0)
+[ "${max_conc:-0}" -ge 2 ] || { fail "U41" "expected parallel pull concurrency >= 2, observed max=${max_conc:-0}"; ok_u41=0; }
+assert_contains "U41" "$out_u41" "并行拉取业务镜像" || ok_u41=0
+
+# 并行拉取中仅 r-engine 失败（且 --upgrade 禁止本地旧缓存兜底），必须返回非零且不重建容器
+: > "$dlog"
+: > "$dyn_imgs"
+out_u41_fail=$(
+  cd "$sb" && \
+  env PATH="$sb/fake-bin:$PATH" HOME="$sb/home" \
+    MOCK_DOCKER_LOG="$dlog" \
+    MOCK_ALL_LOCAL_IMAGES=1 \
+    MOCK_PULL_FAIL_PATTERN='sccloud-r-engine' \
+    sh ./start.sh --upgrade --skip-backup --no-git-pull --mirror ghcr.nju.edu.cn 2>&1
+)
+rc_u41_fail=$?
+[ "$rc_u41_fail" -ne 0 ] || { fail "U41" "expected partial parallel pull failure to abort --upgrade"; ok_u41=0; }
+assert_contains "U41" "$out_u41_fail" "升级模式要求远端拉取最新镜像成功" || ok_u41=0
+if grep -Eq '^compose .* up' "$dlog" 2>/dev/null; then
+  fail "U41" "must not run compose up when one parallel pull failed"
+  ok_u41=0
+fi
+[ "$ok_u41" = "1" ] && pass "U41: GHCR 镜像站三业务镜像真正并行拉取，且任一并行任务失败即中止升级"
+
+# ---------------- U42: --upgrade 数据库备份自动轮转清理（保留快照与无关文件，支持 KEEP=0 禁用） ----------------
+sb=$(setup_sandbox u42)
+(cd "$sb" && PATH="$sb/fake-bin:$PATH" sh ./scripts/setup-wizard.sh >/dev/null 2>&1)
+mkdir -p "$sb/data/backups"
+printf 'old1\n' > "$sb/data/backups/sccloud-sccloud_v2-20261201-090000.sql"
+printf 'old2\n' > "$sb/data/backups/sccloud-sccloud_v2-20261202-090000.sql"
+printf 'old3\n' > "$sb/data/backups/sccloud-sccloud_v2-20261203-090000.sql"
+printf 'old4\n' > "$sb/data/backups/sccloud-sccloud_v2-20261204-090000.sql"
+printf 'keep me\n' > "$sb/data/backups/manual-note.txt"
+out_u42=$(
+  cd "$sb" && \
+  env PATH="$sb/fake-bin:$PATH" HOME="$sb/home" \
+    MOCK_ALL_LOCAL_IMAGES=1 \
+    SCCLOUD_DB_BACKUP_KEEP=3 \
+    sh ./start.sh --upgrade --no-git-pull 2>&1
+)
+rc_u42=$?
+ok_u42=1
+[ "$rc_u42" -eq 0 ] || { fail "U42" "expected upgrade with backup pruning to succeed, got $rc_u42"; ok_u42=0; }
+assert_contains "U42" "$out_u42" "已清理 2 份旧数据库备份（保留最近 3 份）" || ok_u42=0
+sql_cnt=$(find "$sb/data/backups" -maxdepth 1 -type f -name 'sccloud-*.sql' | wc -l | tr -d ' ')
+[ "$sql_cnt" -eq 3 ] || { fail "U42" "expected 3 SQL backups remaining, got $sql_cnt"; ok_u42=0; }
+[ ! -e "$sb/data/backups/sccloud-sccloud_v2-20261201-090000.sql" ] || { fail "U42" "oldest backup 20261201 should be pruned"; ok_u42=0; }
+[ ! -e "$sb/data/backups/sccloud-sccloud_v2-20261202-090000.sql" ] || { fail "U42" "second oldest backup 20261202 should be pruned"; ok_u42=0; }
+[ -f "$sb/data/backups/sccloud-sccloud_v2-20261203-090000.sql" ] || { fail "U42" "recent backup 20261203 should be kept"; ok_u42=0; }
+[ -f "$sb/data/backups/sccloud-sccloud_v2-20261204-090000.sql" ] || { fail "U42" "recent backup 20261204 should be kept"; ok_u42=0; }
+[ -f "$sb/data/backups/last-upgrade-snapshot.env" ] || { fail "U42" "snapshot file must be preserved"; ok_u42=0; }
+[ -f "$sb/data/backups/manual-note.txt" ] || { fail "U42" "unrelated file must be preserved"; ok_u42=0; }
+
+# KEEP=0 时禁用清理
+printf 'old0\n' > "$sb/data/backups/sccloud-sccloud_v2-20261130-090000.sql"
+out_u42_zero=$(
+  cd "$sb" && \
+  env PATH="$sb/fake-bin:$PATH" HOME="$sb/home" \
+    MOCK_ALL_LOCAL_IMAGES=1 \
+    SCCLOUD_DB_BACKUP_KEEP=0 \
+    sh ./start.sh --upgrade --no-git-pull 2>&1
+)
+rc_u42_zero=$?
+[ "$rc_u42_zero" -eq 0 ] || { fail "U42" "expected upgrade with KEEP=0 to succeed, got $rc_u42_zero"; ok_u42=0; }
+[ -f "$sb/data/backups/sccloud-sccloud_v2-20261130-090000.sql" ] || { fail "U42" "KEEP=0 must not prune old backups"; ok_u42=0; }
+assert_not_contains "U42" "$out_u42_zero" "已清理" || ok_u42=0
+[ "$ok_u42" = "1" ] && pass "U42: --upgrade 按 SCCLOUD_DB_BACKUP_KEEP 轮转清理旧 SQL 备份，保留快照且 KEEP=0 禁用清理"
+
+# ---------------- U43: 配置 GHCR_MIRROR 时降噪代理警告，--doctor 与拉取失败仍输出完整指引 ----------------
+sb=$(setup_sandbox u43)
+base_three="nginx:alpine@sha256:db35bfc6b2951e7f8a72db5db120288c127ffaeeb4a6d4b95a26fead017d5913 mariadb:11@sha256:2439dcd7d14010ecd1ff7a4e1c5abe8e208c34fe35290744deeeaac3569043c3 redis:7-alpine@sha256:ff02b58f971e7d7d156a1267e283fcbbeee91773b6aa36c49dac28ecfe28eadf"
+dyn_imgs="$sb/dyn_images"
+ok_u43=1
+
+# 1) 正常走镜像站成功：单行提示，不刷 15 行 sccloud-proxy.conf 指引
+out_u43_ok=$(
+  cd "$sb" && \
+  env PATH="$sb/fake-bin:$PATH" HOME="$sb/home" \
+    HTTPS_PROXY="http://127.0.0.1:7890" \
+    MOCK_DOCKER_ROOTLESS=1 MOCK_DOCKER_HTTP_PROXY="" MOCK_DOCKER_HTTPS_PROXY="" \
+    MOCK_LOCAL_IMAGES="$base_three" \
+    MOCK_DYNAMIC_IMAGES_FILE="$dyn_imgs" \
+    sh ./start.sh --mirror ghcr.nju.edu.cn 2>&1
+)
+rc_u43_ok=$?
+[ "$rc_u43_ok" -eq 0 ] || { fail "U43" "expected mirror run with shell proxy to succeed, got $rc_u43_ok"; ok_u43=0; }
+assert_contains "U43" "$out_u43_ok" "跳过代理指引" || ok_u43=0
+assert_not_contains "U43" "$out_u43_ok" "sccloud-proxy.conf" || ok_u43=0
+
+# 2) --doctor 体检仍展示完整代理错位告警
+out_u43_doc=$(
+  cd "$sb" && \
+  env PATH="$sb/fake-bin:$PATH" HOME="$sb/home" \
+    HTTPS_PROXY="http://127.0.0.1:7890" \
+    MOCK_DOCKER_ROOTLESS=1 MOCK_DOCKER_HTTP_PROXY="" MOCK_DOCKER_HTTPS_PROXY="" \
+    MOCK_ALL_LOCAL_IMAGES=1 \
+    sh ./start.sh --doctor --mirror ghcr.nju.edu.cn 2>&1
+)
+rc_u43_doc=$?
+[ "$rc_u43_doc" -eq 0 ] || { fail "U43" "expected --doctor with mirror to succeed, got $rc_u43_doc"; ok_u43=0; }
+assert_contains "U43" "$out_u43_doc" "Docker daemon 未配置代理" || ok_u43=0
+assert_contains "U43" "$out_u43_doc" "sccloud-proxy.conf" || ok_u43=0
+
+# 3) 真正拉取超时失败时，诊断仍输出完整 sccloud-proxy.conf 指引
+out_u43_fail=$(
+  cd "$sb" && \
+  env PATH="$sb/fake-bin:$PATH" HOME="$sb/home" \
+    HTTPS_PROXY="http://127.0.0.1:7890" \
+    MOCK_DOCKER_ROOTLESS=1 MOCK_DOCKER_HTTP_PROXY="" MOCK_DOCKER_HTTPS_PROXY="" \
+    MOCK_LOCAL_IMAGES="$base_three" \
+    MOCK_PULL_FAIL_PATTERN='.*' \
+    sh ./start.sh --mirror ghcr.nju.edu.cn </dev/null 2>&1
+)
+rc_u43_fail=$?
+[ "$rc_u43_fail" -ne 0 ] || { fail "U43" "expected pull failure to exit non-zero"; ok_u43=0; }
+assert_contains "U43" "$out_u43_fail" "sccloud-proxy.conf" || ok_u43=0
+[ "$ok_u43" = "1" ] && pass "U43: 已配 GHCR_MIRROR 时正常启动降噪为单行提示，--doctor 与拉取失败仍输出完整代理指引"
 
 echo ""
 printf 'Summary: %d passed, %d failed\n' "$PASS_COUNT" "$FAIL_COUNT"

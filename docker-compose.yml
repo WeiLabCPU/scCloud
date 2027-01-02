@@ -36,7 +36,9 @@ services:
     ports:
       - "${WEB_BIND_ADDRESS:-0.0.0.0}:${WEB_PORT:-8080}:8080"
     volumes:
+      - ./nginx/nginx.main.conf:/etc/nginx/nginx.conf:ro
       - ./nginx/nginx.bridge.conf:/etc/nginx/conf.d/default.conf:ro
+    stop_grace_period: 5s
     tmpfs:
       - /var/cache/nginx:rw,noexec,nosuid,size=32m,mode=1777
       - /var/run:rw,noexec,nosuid,size=8m,mode=1777
